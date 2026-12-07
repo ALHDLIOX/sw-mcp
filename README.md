@@ -22,6 +22,10 @@ Local products belong under `output/<part-or-task>/`: `model/` for native models
 
 工具调用成功，不代表任务真的完成；需要 Review 的任务会经过结果验证后再交付。
 
+当前发布版本为 **v2.2.0**。本版交付 SolidWorks 实时执行预览、AutoCAD 中文字体与 DXF 制图检查报告，以及 Codex 只读权限、筋特征、可选实例附着回退和孔失败诊断改进。工程阶段复核继续保留。技能 ZIP、MCPB、CAD Studio 安装版与便携版使用同版运行时。下载和升级见 [v2.2.0 发布说明](docs/releases/v2.2.0.md)。
+
+CAD Studio 会对各生产执行器统一检查交付文件是否为本轮新增或内容已变化；旧文件拒绝交付，证据不足转为待复核。扫描范围、兼容性与验证方法见[本轮交付门禁](references/delivery-freshness.md)。
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![GitHub Release](https://img.shields.io/github/v/release/wzyn20051216/solidworks-automation-skill)](https://github.com/wzyn20051216/solidworks-automation-skill/releases)
@@ -61,7 +65,7 @@ AI 负责理解意图、查证 API、规划步骤；Execution Core 保证执行�
 | Python | 3.10+（本机真机验收使用 3.12） | `python -V` |
 | Node.js | 20+（工作台、MCP 注册与 Skill 安装器） | `node -v` |
 | Git | 任意较新版本（安装器通过 `git clone` / `git pull` 获取与更新仓库） | `git --version` |
-| SolidWorks | 2024 或 2026，需合法许可 | `python scripts/cad_doctor.py` |
+| SolidWorks | 原生建模需本机安装并许可；按能力查看 [已验证版本](capabilities.yaml) | `python scripts/cad_doctor.py` |
 | AutoCAD | 可选，仅 DWG/DXF 子技能需要 | — |
 
 安装 Python 依赖：
@@ -121,6 +125,8 @@ npx github:ALHDLIOX/sw-mcp --target claude
 若 `npx` 在当前网络环境不可用，改用下方 Option 2 的克隆方式，再执行 `node install.js`。
 
 ### Option 2 — MCP
+
+支持 MCPB 的 Windows 桌面客户端可导入发布页的标准 `.mcpb` 扩展。若当前发行尚未附带该文件，也可从 Git 检出构建。首次安装、`uv` 准备和构建方法见 [MCPB 扩展说明](mcp-server/README.md#windows-mcpb-扩展)。
 
 ```powershell
 git clone https://github.com/ALHDLIOX/sw-mcp.git
@@ -240,9 +246,9 @@ Artifacts + Evidence
    不要直接引用维护者的验收结论。
 3. **L2 通过 ≠ 治理闭环。** 必需检查只保护 `main`；指向特性分支的 PR（含 stacked PR）不受该规则约束。
 
-原生 SolidWorks 操作当前以 **2026** 为支持与验收目标。方案 B 保留现有执行架构，修复失败状态、原生阵列、草图可编辑性和文档归属，并提供可选 HTTP 与可验证的产物取回。
+近期原生 SolidWorks 回归以 **2026 SP1.1** 为基线，部分能力另有 **2024** 真机记录。以 [能力清单](capabilities.yaml) 中对应能力的 `verified_versions`、等级和限制为准；未列出的版本需单独验证。环境诊断只检查安装和运行条件，工程功能按实际任务验收。
 
-**完整模式暴露 68 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
+**完整模式暴露 73 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
 `sw_describe_tool` / `sw_call_tool`）。原有命名工具保持兼容；发现模式
 按需检索；写操作经过策略检查，审批行为与信任边界取决于配置。模式切换、审批与回滚见
 [`mcp-server/README.md`](mcp-server/README.md)。
@@ -258,6 +264,12 @@ Artifacts + Evidence
 | Drawing | GB/T 工程图、尺寸链、孔表、BOM | `verified` + `pilot` |
 | Export | STEP / STL / IGES / PDF / DXF / DWG | `verified` |
 | Motion | 运动算例、旋转马达、结果门禁 | `pilot` |
+| Design Audit | 中性文档设计规则、基线对比、丝杠/皮带电机扭矩初筛 | `pilot` |
+| Drilling Panel | 面板孔位识别、基准及图纸规格候选 | `pilot` |
+| Tolerances | 已显示尺寸公差只读提取，CSV 输出 | `pilot` |
+| Rename Preview / Copy | 属性改名预览；受限独立零件和单配置嵌套装配复制到新名称 | `pilot` |
+| Sprocket | 近似链轮几何演示实体，非生产齿形 | `pilot` |
+| Spring | 开放端等螺距圆线弹簧实体 | `pilot` |
 | FEA | CalculiX 线性/非线性求解编排与审计 | `pilot` |
 | DFM / Routing | 制造复核、路由复核 | `pilot` |
 | Surface / Mold | 受限 Loft/Sweep/Thicken、模具计划 | `pilot` |
@@ -273,7 +285,7 @@ Artifacts + Evidence
 | `pilot` | 已实现但仍需人工复核 |
 | `blocked` | 当前环境或能力不允许自动交付 |
 
-真机基线：SolidWorks 2024 / 2026、AutoCAD 2024。未验证能力不会被包装成无人值守交付。
+SolidWorks 按上述能力清单核对。AutoCAD 真机证据覆盖对应的 2024 能力；试点功能保留人工复核。
 
 - 完整能力矩阵（每个能力的精确等级/版本/限制）→ [`capabilities.yaml`](capabilities.yaml)
 - 领域工作流 → [`subskills/`](subskills/) · [`SUBSKILLS.md`](SUBSKILLS.md)
@@ -309,6 +321,14 @@ Artifacts + Evidence
 | Capability Matrix | [`capabilities.yaml`](capabilities.yaml) |
 | Subskills | [`SUBSKILLS.md`](SUBSKILLS.md) |
 | API / Backend | [`references/`](references/) |
+| Design audit / drive sizing | [`references/design-rule-check.md`](references/design-rule-check.md) · [`references/drive-sizing.md`](references/drive-sizing.md) |
+| Drilling panel analysis | [`subskills/solidworks-engineering-drawing/references/drilling-panel-gdt.md`](subskills/solidworks-engineering-drawing/references/drilling-panel-gdt.md) |
+| Native GD&T / structured drawing generation (SW2026 pilot) | [`subskills/solidworks-engineering-drawing/references/native-gdt.md`](subskills/solidworks-engineering-drawing/references/native-gdt.md) |
+| Common datums / projected zones / extended GD&T (SW2026 pilot) | [`subskills/solidworks-engineering-drawing/references/gdt-extended-options.md`](subskills/solidworks-engineering-drawing/references/gdt-extended-options.md) |
+| Tolerance extraction | [`references/tolerance-extraction.md`](references/tolerance-extraction.md) |
+| Rename preview | [`references/rename-preview.md`](references/rename-preview.md) |
+| Approximate sprocket | [`references/sprocket.md`](references/sprocket.md) |
+| Open helical spring | [`references/spring.md`](references/spring.md) |
 | Troubleshooting | [`references/troubleshooting.md`](references/troubleshooting.md) |
 
 ---

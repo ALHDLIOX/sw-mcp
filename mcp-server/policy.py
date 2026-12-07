@@ -25,6 +25,7 @@ class Effect(str, Enum):
 
 _READ: frozenset[str] = frozenset({
     "cadstudio_resolve_backend",
+    "cadstudio_list_drc_rules",
     "cadstudio_routing_preflight",
     "cadstudio_fea_preflight",
     "cadstudio_read_artifact",
@@ -32,6 +33,7 @@ _READ: frozenset[str] = frozenset({
     "solidworks_health_check",
     "solidworks_lookup_api",
     "solidworks_list_edges",
+    "solidworks_list_dimensions",
     "solidworks_mass_properties",
     "solidworks_bounding_box",
     "solidworks_interference_check",
@@ -46,6 +48,7 @@ _READ: frozenset[str] = frozenset({
 _WRITE: frozenset[str] = frozenset({
     "solidworks_connect",
     "cadstudio_check_dfm",
+    "cadstudio_check_drc",
     "cadstudio_check_routing",
     "cadstudio_review_advanced_geometry",
     "solidworks_inspect_drawing",
@@ -80,6 +83,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_create_configuration",
     "solidworks_activate_configuration",
     "solidworks_update_dimension",
+    "solidworks_extrude_sketch",
     "solidworks_set_custom_properties",
     "solidworks_export_assembly_bom",
     "solidworks_review_active",
@@ -99,12 +103,14 @@ _DESTRUCTIVE: frozenset[str] = frozenset({
     "solidworks_close_documents",
     "solidworks_pack_and_go",
     "solidworks_batch_export_files",
+    "solidworks_delete_feature",
 })
 
 _NOTES: dict[str, str] = {
     "solidworks_health_check": "start_solidworks=true 时会启动或连接 SolidWorks，需审批。",
     "solidworks_lookup_api": "默认查询官方文档并按需配置依赖；直读失败且无缓存时使用匿名 Parallel，仅发送公开 API 标识及版本；offline=true 或 auto_install=false 可禁止安装。",
     "cadstudio_check_dfm": "会将检查报告写入输出路径。",
+    "cadstudio_check_drc": "会将设计规则检查报告写入输出路径。",
     "cadstudio_check_routing": "会将检查报告写入输出路径。",
     "cadstudio_review_advanced_geometry": "会将预检报告写入输出路径。",
     "solidworks_inspect_drawing": "会生成工程图预览和报告。",
@@ -118,6 +124,7 @@ _NOTES: dict[str, str] = {
     "solidworks_batch_export_files": "批量落盘，可能覆盖已有输出。",
     "solidworks_run_fea": "会启动本地求解器进程并写结果文件。",
     "solidworks_run_fea_convergence": "会连续启动多次求解器。",
+    "solidworks_delete_feature": "会删除特征树中的一个特征并重建文档。",
 }
 
 _EFFECTS: dict[str, Effect] = {
@@ -135,7 +142,8 @@ _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_save_document", "solidworks_close_documents", "solidworks_add_coincident_mate",
     "solidworks_add_distance_mate", "solidworks_add_concentric_mate", "solidworks_set_appearance",
     "solidworks_export_active", "solidworks_create_configuration", "solidworks_activate_configuration",
-    "solidworks_update_dimension", "solidworks_set_custom_properties", "solidworks_export_assembly_bom",
+    "solidworks_update_dimension", "solidworks_extrude_sketch", "solidworks_delete_feature",
+    "solidworks_set_custom_properties", "solidworks_export_assembly_bom",
     "solidworks_pack_and_go", "solidworks_review_active", "solidworks_create_hole_feature",
     "solidworks_add_rotary_motor", "solidworks_build_round_sweeps", "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",

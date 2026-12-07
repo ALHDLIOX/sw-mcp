@@ -20,8 +20,19 @@ sw = win32com.client.Dispatch("SldWorks.Application.32")  # SW 2024
 错误: pywintypes.com_error: (-2147221021, '操作不可用', None, None)
 ```
 
-**原因**: SolidWorks 未运行
-**解决**: 先手动启动 SolidWorks，或使用 `Dispatch` 启动新实例
+**原因**: SolidWorks 可能未运行，也可能已有可响应实例但当前会话无法从运行对象表（ROT）取得它。先核对进程、版本和桌面状态，不反复启动新实例。
+
+已有唯一、版本明确的目标实例，且本机已确认版本化 `Dispatch` 可返回同一实例时，可在执行进程环境中显式设置 `SW_ATTACH_EXISTING_DISPATCH=1`，再调用 `connect_solidworks(version=2024)`（年份按实际版本填写）。MCP客户端需将此变量传给服务进程并重连；未设置或值不为 `1` 时仍保留原来的禁止重复构造行为。
+
+回退仍先等待ROT，随后核对返回PID、实际版本及前后进程清单；不符合就停止，不进行后续建模，也不取得退出既有实例的所有权。**这不是保证构造器绝不启动新实例**：不同版本或安装环境可能返回其他进程。身份不符时不会擅自退出该进程，应先检查实例清单和未保存文档，再决定如何处理；不要自动重试。此选项不修复Windows的ROT机制，目标不唯一、未知版本及清单变化仍拒绝附着。
+
+`visible` 只控制本轮新启动的实例，附着不会修改已有窗口状态。SW2024 的贡献者记录见[原始 ROT 回退验证](https://github.com/wzyn20051216/solidworks-automation-skill/blob/main/docs/rot-sw2024-regression.md)；本轮独立的 SW2026 直接 API、MCP stdio、可见/隐藏窗口及未保存文档验收见[SW2026 验收](https://github.com/wzyn20051216/solidworks-automation-skill/blob/main/docs/rot-sw2026-regression.md)。验收文档与手工测试位于源码仓库，运行时包不包含 `docs/` 和 `tests/`。
+
+### 通孔切除返回空（Issue #82）
+
+圆孔 `FeatureCut4` 返回空时，直接 API 保留 `SolidWorks 未创建特征` 错误前缀，并附加只读诊断；MCP 返回 `error_code=SW_HOLE_NOT_CREATED`、`diagnostics` 和 `retryable=false`。诊断是失败后的状态：选择数、是否仍在编辑草图、实体数、草图实体/轮廓数、请求的平面和深度；读取失败的字段为 null，不能当作不存在。
+
+保留失败草图，检查选择、草图平面、切除方向及其与实体的相交关系；不要自动重试或反向切除。SW2026 SP1.1 的新建、重开、独立 MCP 及已有孔板回归通过；#82 原报告的 SW2024 build 32.5.0 场景尚未验证，不能因此宣称已修复。原生报告、源码回归入口和采集方法见[通孔回归与诊断](https://github.com/wzyn20051216/solidworks-automation-skill/blob/main/docs/hole-reopen-regression.md)。
 
 ### Python 32/64 位不匹配
 
@@ -818,8 +829,13 @@ sw.UserControl = True
 | 2024 | 32 | SldWorks.Application.32 |
 | 2025 | 33 | SldWorks.Application.33 |
 | 2026 | 34 | SldWorks.Application.34 |
+| 2027 | 35 | SldWorks.Application.35（未验证） |
 
 公式: `修订号 = (年份 - 2000) + 8`
+
+## 宿主版本门禁
+
+孔工具、PDF 导出和原生 wire 工具会读取当前 `RevisionNumber` 并与 `capabilities.yaml` 的已验证年份（2024、2026）比对。未验证版本返回 `status: blocked`、`error_code: SW_HOST_VERSION_UNVERIFIED`，不会继续写入或用通用错误掩盖；`get_capability_status` 同时暴露 `host_version`、`host_version_verified` 和 `host_version_unverified`。不要修改清单绕过门禁；拿到新版本证据后再加入 `verified_versions`。记录见[SW2027 回归处理](https://github.com/wzyn20051216/solidworks-automation-skill/blob/main/docs/sw2027-regression.md)。
 
 ## 许可证与加载项边界
 

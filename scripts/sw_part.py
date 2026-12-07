@@ -8,9 +8,11 @@ from contextlib import contextmanager
 
 try:
     from .sw_connect import get_com_member
+    from .sw_live_preview import preview_checkpoint
     from .sw_preflight import import_com_dependencies
 except ImportError:
     from sw_connect import get_com_member
+    from sw_live_preview import preview_checkpoint
     from sw_preflight import import_com_dependencies
 
 
@@ -515,6 +517,7 @@ def end_sketch(model):
     """
     sketch_ref = _capture_sketch_ref(model, source="end_sketch")
     model.SketchManager.InsertSketch(True)
+    preview_checkpoint(model)
     return _cache_sketch_ref(model, _refresh_sketch_ref(sketch_ref))
 
 
@@ -747,7 +750,7 @@ def extrude_boss(model, sketch_name, depth, direction=True, merge=True, start_of
         start_offset: 从草图法向偏移起点（米）；负数反向，默认保持原行为
     """
     _ensure_sketch_selected(model, sketch_name)
-    return model.FeatureManager.FeatureExtrusion3(
+    feature = model.FeatureManager.FeatureExtrusion3(
         True,         # Sd: 单向拉伸
         False,        # Flip
         direction,    # Dir: 拉伸方向
@@ -772,6 +775,9 @@ def extrude_boss(model, sketch_name, depth, direction=True, merge=True, start_of
         abs(start_offset),
         start_offset < 0
     )
+    if feature is not None:
+        preview_checkpoint(model)
+    return feature
 
 
 def extrude_cut(model, sketch_name, depth, direction=True, flip=False, both_directions=False):
@@ -794,7 +800,7 @@ def extrude_cut(model, sketch_name, depth, direction=True, flip=False, both_dire
     else:
         end_condition = 0  # swEndCondBlind
 
-    return model.FeatureManager.FeatureCut4(
+    feature = model.FeatureManager.FeatureCut4(
         not both_directions, bool(flip), bool(direction),  # Sd, Flip, Dir
         end_condition, end_condition if both_directions else 0, depth, depth if both_directions else 0,
         False, False, False, False, 0.0, 0.0,
@@ -802,6 +808,32 @@ def extrude_cut(model, sketch_name, depth, direction=True, flip=False, both_dire
         True, True, False, False,  # assembly-scope flags -> False for part docs
         False, 0, 0, False, False
     )
+    if feature is not None:
+        preview_checkpoint(model)
+    return feature
+
+
+def extrude_cut_midplane(model, sketch_name, total_depth, direction=True, flip=False):
+    """
+    中面切除（两侧对称切除）
+
+    参数:
+        total_depth: 总深度（米），每侧为 total_depth/2
+        direction: True=反转默认方向
+        flip: True=切除轮廓外侧
+    """
+    _ensure_sketch_selected(model, sketch_name)
+    feature = model.FeatureManager.FeatureCut4(
+        True, bool(flip), bool(direction),  # Sd, Flip, Dir
+        6, 0, total_depth, 0.0,            # T1=swEndCondMidPlane, T2, D1, D2
+        False, False, False, False, 0.0, 0.0,
+        False, False, False, False, False,
+        True, True, False, False,
+        False, 0, 0, False, False
+    )
+    if feature is not None:
+        preview_checkpoint(model)
+    return feature
 
 
 def extrude_midplane(model, sketch_name, total_depth):
@@ -990,9 +1022,26 @@ def rib(model, sketch_name, thickness, direction=True):
     参数:
         sketch_name: 筋轮廓草图名称
         thickness: 筋厚度（米）
-        direction: 拉伸方向
+        direction: 是否采用双侧厚度（Is2Sided）；历史参数名保留，不表示材料方向
+
+    返回:
+        本次新增的 Rib 特征；未创建时返回 None。InsertRib 本身返回 VOID。
     """
+    def rib_features():
+        features = {}
+        feature = get_com_member(model, "FirstFeature")
+        while feature is not None:
+            if get_com_member(feature, "GetTypeName2") == "Rib":
+                features[str(feature.Name)] = feature
+            feature = get_com_member(feature, "GetNextFeature")
+        return features
+
     _ensure_sketch_selected(model, sketch_name)
-    return model.FeatureManager.InsertRib(
-        direction, False, thickness, 0, False, False, False, 0, False
+    previous = set(rib_features())
+    model.FeatureManager.InsertRib(
+        direction, False, thickness, 0, False, False, False, 0, False, False
     )
+    created = [feature for name, feature in rib_features().items() if name not in previous]
+    if len(created) > 1:
+        raise RuntimeError("InsertRib 后新增多个筋特征，无法确定本次结果")
+    return created[0] if created else None
