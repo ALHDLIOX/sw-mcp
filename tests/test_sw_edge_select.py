@@ -387,7 +387,7 @@ def test_select_edges_reports_partial_failures():
 
 
 def test_describe_convexity_tolerates_missing_faces():
-    """@brief 凸凹判定失败时返回 None，调用方据此放行而不误排除。"""
+    """@brief 凸凹判定失败时返回 None。"""
 
     class NoFaces(FakeEdge):
         def GetTwoAdjacentFaces2(self):
@@ -593,3 +593,18 @@ def test_convexity_non_planar_face_returns_none():
     cylinder = types.SimpleNamespace(GetSurface=lambda: types.SimpleNamespace(IsPlane=lambda: False))
     edge = _edge_between((.02, 0, -.01), (.02, 0, .01), [cylinder, top])
     assert sw_edge_select.describe_convexity(edge) is None
+
+
+def test_convexity_filter_rejects_undeterminable_edges():
+    # 318 实测：孔口圆边判不了凸凹，原来会被 concave_only 一并选中去倒圆。
+    hole_rim = FakeEdge((.01, 0, 0), (.01, 0, 0), is_circle=True, diameter_m=.005)
+    hole_rim.GetTwoAdjacentFaces2 = lambda: []
+    wall = FakePlanarFace((0, 0, -.01), (0, .01, .01), (1, 0, 0))
+    floor = FakePlanarFace((0, 0, -.01), (.02, 0, .01), (0, 1, 0))
+    inner = _edge_between((0, 0, -.01), (0, 0, .01), [wall, floor])
+    selected, rejected = sw_edge_select.filter_edges([
+        {"index": 0, "edge": hole_rim, "is_circle": True, "convexity": None},
+        {"index": 1, "edge": inner, "is_circle": False, "direction": (0, 0, 1), "convexity": None},
+    ], concave_only=True)
+    assert [item["index"] for item in selected] == [1]
+    assert "凸凹无法判定" in rejected[0]["reasons"][0]

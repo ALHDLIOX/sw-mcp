@@ -104,11 +104,13 @@ solidworks_fillet      { "radius_mm": 4, "axis": "z", "convex_only": true }
 
 ## 凸凹判定
 
-`convexity` 通过边两侧面的法向关系计算，这是凸凹的几何定义，不依赖 SolidWorks
-的显示选项。
+`convexity` 按几何定义计算：从边中点沿一侧面内部走一小步，方向和另一侧面的外法向
+相反就是凸边，两侧各算一次，结论一致才给出；不依赖 SolidWorks 的显示选项。外法向由
+`PlaneParams` 前三项加 `FaceInSurfaceSense` 校正（该值为 True 时面法向与曲面法向相反）。
 
-判定需要读取相邻面的参数。**读取失败时返回 `null`，该边不会被排除**——宁可多选
-也不漏选用户明确要求的边。此时请用 `solidworks_list_edges` 复核结果。
+目前只判两平面之间的直边。圆边、曲面边和读取失败返回 `null`；**按 `convex_only` /
+`concave_only` 筛选时，`null` 的边一律排除**——宁可少选，也不把孔口圆边当成内角
+倒圆。要倒孔口，改用 `circular` + `diameter_mm` 选边。
 
 ## 已知边界
 

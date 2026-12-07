@@ -378,8 +378,8 @@ def filter_edges(descriptors, axis="all", min_length_mm=None, max_length_mm=None
         circular: True 只保留圆边，False 只保留非圆边，None 不筛选。
         diameter_mm: 圆边直径筛选（需 circular=True）。
         position_mm: 边中点必须靠近的坐标 [x, y, z]（mm）。
-        convex_only / concave_only: 按凸凹筛选；凸凹判定失败时不做排除，
-            避免因读取失败而漏选用户明确要求的边。
+        convex_only / concave_only: 按凸凹筛选；凸凹判定不了的边（圆边、
+            曲面边、读取失败）一律排除，免得把孔口圆边当成内角倒圆。
 
     返回:
         (selected, rejected_reasons)：选中的描述列表与每条边被排除的原因。
@@ -448,7 +448,9 @@ def filter_edges(descriptors, axis="all", min_length_mm=None, max_length_mm=None
             if convexity is None:
                 convexity = describe_convexity(descriptor.get("edge"))
                 descriptor["convexity"] = convexity
-            if convexity is not None:
+            if convexity is None:
+                reasons.append("凸凹无法判定（只支持两平面之间的直边），按凸凹筛选时不选")
+            else:
                 if convex_only and convexity != "convex":
                     reasons.append(f"非凸边（{convexity}）")
                 if concave_only and convexity != "concave":
