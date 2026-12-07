@@ -20,6 +20,7 @@ SolidWorks 语义选边工具。
 from __future__ import annotations
 
 import math
+import struct
 
 try:
     from .sw_connect import create_empty_dispatch_variant, get_com_member
@@ -39,16 +40,6 @@ _AXIS_VECTORS = {
 }
 
 
-def _safe(obj, name, *args, default=None):
-    """@brief 安全读取 COM 成员。"""
-    try:
-        member = getattr(obj, name)
-        value = member(*args) if args or callable(member) else member
-    except Exception:
-        return default
-    return default if value is None else value
-
-
 def _to_mm(values):
     """@brief 把长度序列从米换算为毫米。"""
     return [float(value) * _MM_PER_M for value in values]
@@ -56,7 +47,9 @@ def _to_mm(values):
 
 def _normalize(vector):
     """@brief 归一化向量，零向量返回 None。"""
-    length = math.sqrt(sum(component * component for component in vector))
+    if not all(math.isfinite(component) for component in vector):
+        return None
+    length = math.hypot(*vector)
     if length < 1e-12:
         return None
     return tuple(component / length for component in vector)
@@ -64,11 +57,73 @@ def _normalize(vector):
 
 def _is_parallel(first, second, angle_tolerance_deg=1.0):
     """@brief 判断两个单位向量是否（反）平行。"""
-    if first is None or second is None:
+    if first is None or second is None or not all(math.isfinite(value) for value in (*first, *second)):
         return False
     dot = abs(sum(a * b for a, b in zip(first, second)))
     dot = max(-1.0, min(1.0, dot))
     return math.degrees(math.acos(dot)) <= angle_tolerance_deg
+
+
+def _edge_curve(edge):
+    """@brief 获取 ICurve；仅在成员绑定失败时按真实类型信息调用，不猜 DISPID。"""
+    try:
+        curve = get_com_member(edge, "GetCurve")
+        if curve is None:
+            raise ValueError("IEdge.GetCurve 返回空曲线")
+        getattr(curve, "IsLine")  # 排除 pywin32 返回的未调用方法包装。
+        return curve
+    except Exception as error:
+        if not (isinstance(error, AttributeError) or getattr(error, "hresult", None) in {-2147352573, -2147352570}):
+            raise
+        original_error = error
+    try:
+        import pythoncom
+        from win32com.client import dynamic
+        ole = edge._oleobj_
+        try:
+            dispid = ole.GetIDsOfNames(0, "GetCurve")
+        except Exception:
+            # 名称绑定也不可用时，从当前对象的类型信息查真正的成员 ID。
+            info = ole.GetTypeInfo()
+            matches = []
+            for index in range(info.GetTypeAttr().cFuncs):
+                member_id = info.GetFuncDesc(index).memid
+                if info.GetNames(member_id)[0] == "GetCurve":
+                    matches.append(member_id)
+            if not matches:
+                raise ValueError("类型信息中没有 GetCurve")
+            dispid = matches[0]
+        curve = dynamic.Dispatch(ole.Invoke(dispid, 0, pythoncom.DISPATCH_METHOD, True))
+        getattr(curve, "IsLine")
+        return curve
+    except Exception as error:
+        raise RuntimeError(f"GetCurve 绑定及兼容调用均失败: {original_error}; {error}") from error
+
+
+def _curve_span(curve_params):
+    """@brief 严格读取官方 11-double 布局；反向边按 SenseFlag 恢复曲线参数。"""
+    if curve_params is None or len(curve_params) != 11:
+        raise ValueError("GetCurveParams2 必须返回 11 个 double，不能猜测未知布局")
+    values = [float(value) for value in curve_params[:8]]
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("曲线参数包含非有限值")
+    start, end = values[6:8]
+    sense = struct.unpack("<ii", struct.pack("<d", float(curve_params[10])))[1]
+    if sense not in (0, 1):
+        raise ValueError("曲线方向标记无效")
+    if not sense:
+        start, end = -end, -start
+    if start >= end:
+        raise ValueError("曲线参数区间为空或顺序无效")
+    return start, end
+
+
+def _positive_mm(value):
+    """@brief 拒绝无效/非有限几何量，避免 NaN 在筛选比较中穿透。"""
+    result = float(value) * _MM_PER_M
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError("几何长度必须为有限正数")
+    return round(result, 6)
 
 
 def describe_edge(edge, index=0):
@@ -97,88 +152,181 @@ def describe_edge(edge, index=0):
     }
 
     curve_params = None
+    curve = None
+    span = None
     try:
-        curve = get_com_member(edge, "GetCurve")
-        curve_params = list(get_com_member(edge, "GetCurveParams2") or [])
-        descriptor["is_line"] = bool(_safe(curve, "IsLine"))
-        descriptor["is_circle"] = bool(_safe(curve, "IsCircle"))
+        curve = _edge_curve(edge)
+    except Exception as exc:
+        descriptor["errors"].append(f"读取曲线失败: {exc}")
+    if curve is not None:
+        try:
+            curve_params = list(get_com_member(edge, "GetCurveParams2") or [])
+            span = _curve_span(curve_params)
+        except Exception as exc:
+            descriptor["errors"].append(f"读取曲线参数失败: {exc}")
+    try:
+        if curve is not None:
+            is_line, is_circle = get_com_member(curve, "IsLine"), get_com_member(curve, "IsCircle")
+            if is_line is None or is_circle is None:
+                raise ValueError("曲线类型返回空值")
+            descriptor["is_line"], descriptor["is_circle"] = bool(is_line), bool(is_circle)
     except Exception as exc:
         descriptor["errors"].append(f"读取曲线类型失败: {exc}")
 
+    # 边长：IEdge 没有 GetLength，长度在 ICurve::GetLength3(起参, 止参) 上。
     try:
-        descriptor["length_mm"] = round(float(_safe(edge, "GetLength")) * _MM_PER_M, 6)
+        if curve is not None and span is not None:
+            descriptor["length_mm"] = _positive_mm(get_com_member(curve, "GetLength3", *span))
     except Exception as exc:
         descriptor["errors"].append(f"读取边长失败: {exc}")
 
     # 中点优先用边的起止顶点（IEdge::GetStartVertex/GetEndVertex），
     # 这是不受曲线参数排列差异影响的方式。
     start_mm = end_mm = None
+    endpoint_error = None
     try:
         start_mm = _to_mm(list(get_com_member(get_com_member(edge, "GetStartVertex"), "GetPoint") or []))
         end_mm = _to_mm(list(get_com_member(get_com_member(edge, "GetEndVertex"), "GetPoint") or []))
+        if len(start_mm) != 3 or len(end_mm) != 3 or not all(math.isfinite(v) for v in start_mm + end_mm):
+            raise ValueError("端点必须包含三个有限坐标")
     except Exception as exc:
-        descriptor["errors"].append(f"读取端点失败: {exc}")
+        endpoint_error = exc
+        start_mm = end_mm = None
 
-    if start_mm and end_mm and len(start_mm) >= 3 and len(end_mm) >= 3:
+    if span is not None and (not start_mm or not end_mm):
+        start_mm, end_mm = _to_mm(curve_params[:3]), _to_mm(curve_params[3:6])
+    if endpoint_error is not None and (not start_mm or not end_mm):
+        descriptor["errors"].append(f"读取端点失败: {endpoint_error}")
+    if start_mm and end_mm and len(start_mm) >= 3 and len(end_mm) >= 3 and all(math.isfinite(v) for v in start_mm + end_mm):
         descriptor["mid_point_mm"] = [
             round((start_mm[axis] + end_mm[axis]) / 2.0, 6) for axis in range(3)
         ]
-        if not descriptor["is_circle"]:
+        if descriptor["is_line"] is True:
             descriptor["direction"] = _normalize(
                 [end_mm[axis] - start_mm[axis] for axis in range(3)]
             )
 
-    # 曲线参数仅用于圆边直径/直线方向兜底；不同版本排列不同，因此做长度合法性校验：
-    # 换算后的直径必须为正且与边长同量级，否则视为解析失败而不写脏数据。
-    if curve_params and len(curve_params) >= 7:
-        if descriptor["is_circle"]:
-            candidate = abs(float(curve_params[6])) * 2.0 * _MM_PER_M
-            length = descriptor.get("length_mm") or 0.0
-            # 整圆时周长 = π*d；圆弧时直径仍应不大于边长。
-            if 0.0 < candidate <= max(length, 1e-6) * 4.0 + 1e-6:
-                descriptor["diameter_mm"] = round(candidate, 6)
-        elif descriptor["direction"] is None:
-            descriptor["direction"] = _normalize(
-                [float(curve_params[3 + axis]) for axis in range(3)]
-            )
+    # 直径：ICurve::CircleParams 的第 7 个元素是半径。
+    # 短圆弧的直径可以远大于弧长，不能用两者的比例限制直径。
+    if descriptor["is_circle"] and curve is not None:
+        try:
+            circle = list(get_com_member(curve, "CircleParams") or [])
+            if len(circle) != 7 or not all(math.isfinite(float(value)) for value in circle):
+                raise ValueError("CircleParams 必须返回七个有限数值")
+            descriptor["diameter_mm"] = _positive_mm(float(circle[6]) * 2.0)
+        except Exception as exc:
+            descriptor["errors"].append(f"读取直径失败: {exc}")
+    elif descriptor["is_line"] is True and descriptor["direction"] is None and curve is not None:
+        try:
+            line = [float(value) for value in get_com_member(curve, "LineParams")]
+            if len(line) != 6 or not all(math.isfinite(value) for value in line):
+                raise ValueError("LineParams 必须返回六个有限数值")
+            descriptor["direction"] = _normalize(line[3:6])
+            if descriptor["direction"] is None:
+                raise ValueError("直线方向为零向量")
+        except Exception as exc:
+            descriptor["errors"].append(f"读取直线方向失败: {exc}")
 
     return descriptor
 
 
+_CONVEXITY_PROBE_M = 1e-5
+_CONVEXITY_ON_FACE_TOL_M = 1e-7
+
+
+def _face_outward_plane_normal(face):
+    """@brief 平面的外法向（指向材料外）；非平面返回 None。
+
+    ISurface::PlaneParams 前三项是法向、后三项是根点；面法向和曲面法向
+    可能相反，用 IFace2::FaceInSurfaceSense 校正。318（SW2024）实测：
+    它返回 True 时面法向与曲面法向相反（与 sw_review 把 True 的圆柱面
+    记为内孔壁一致），按字面理解会把所有外棱判成凹边。
+    """
+    surface = get_com_member(face, "GetSurface")
+    if surface is None or not get_com_member(surface, "IsPlane"):
+        return None
+    params = list(get_com_member(surface, "PlaneParams") or [])
+    if len(params) < 3:
+        return None
+    normal = _normalize([float(value) for value in params[:3]])
+    if normal is None:
+        return None
+    if bool(get_com_member(face, "FaceInSurfaceSense")):
+        normal = tuple(-component for component in normal)
+    return normal
+
+
+def _edge_mid_and_tangent_m(edge):
+    """@brief 直边中点与切向（米）；读不到端点返回 (None, None)。"""
+    try:
+        start = [float(v) for v in list(get_com_member(get_com_member(edge, "GetStartVertex"), "GetPoint") or [])[:3]]
+        end = [float(v) for v in list(get_com_member(get_com_member(edge, "GetEndVertex"), "GetPoint") or [])[:3]]
+    except Exception:
+        start = end = []
+    if len(start) != 3 or len(end) != 3:
+        try:
+            params = [float(v) for v in list(get_com_member(edge, "GetCurveParams2") or [])[:6]]
+        except Exception:
+            return None, None
+        if len(params) != 6:
+            return None, None
+        start, end = params[:3], params[3:6]
+    tangent = _normalize([b - a for a, b in zip(start, end)])
+    if tangent is None:
+        return None, None
+    return [(a + b) / 2.0 for a, b in zip(start, end)], tangent
+
+
+def _direction_into_face(face, point, tangent, normal):
+    """@brief 从边中点出发、垂直于边、指向面内部的单位方向。
+
+    候选方向是 tangent×normal 的正负两个；沿它挪一小步，用
+    IFace2::GetClosestPointOn 看探测点是否仍落在面上。
+    """
+    candidate = _normalize([
+        tangent[1] * normal[2] - tangent[2] * normal[1],
+        tangent[2] * normal[0] - tangent[0] * normal[2],
+        tangent[0] * normal[1] - tangent[1] * normal[0],
+    ])
+    if candidate is None:
+        return None
+    for sign in (1.0, -1.0):
+        probe = [p + sign * _CONVEXITY_PROBE_M * c for p, c in zip(point, candidate)]
+        closest = [float(v) for v in list(get_com_member(face, "GetClosestPointOn", *probe) or [])[:3]]
+        if len(closest) == 3 and math.dist(probe, closest) < _CONVEXITY_ON_FACE_TOL_M:
+            return tuple(sign * c for c in candidate)
+    return None
+
+
 def describe_convexity(edge):
     """
-    判断边是凸边还是凹边。
+    判断两平面之间的直边是凸边还是凹边。
 
-    通过边两侧面的法向与边切向的关系判断——这是凸凹的几何定义，不依赖
-    SolidWorks 的显示选项。读取失败时返回 None，调用方应放行而不是误判。
+    凸边的定义：从边出发沿面 A 走进面 A 内部，方向和面 B 的外法向相反
+    （面 A 在面 B 的切平面“下方”，材料侧）；凹边相反。两侧各算一次，
+    结论不一致或相切时返回 None。只处理平面-平面直边，曲面、圆边和
+    读取失败都返回 None，调用方应放行而不是误判。
     """
     try:
         faces = list(get_com_member(edge, "GetTwoAdjacentFaces2") or [])
+        if len(faces) < 2:
+            return None
+        normals = [_face_outward_plane_normal(face) for face in faces[:2]]
+        if any(normal is None for normal in normals):
+            return None
+        mid, tangent = _edge_mid_and_tangent_m(edge)
+        if mid is None:
+            return None
+        into = [_direction_into_face(face, mid, tangent, normal) for face, normal in zip(faces[:2], normals)]
+        if any(direction is None for direction in into):
+            return None
+        side_a = sum(a * b for a, b in zip(into[0], normals[1]))
+        side_b = sum(a * b for a, b in zip(into[1], normals[0]))
+        if abs(side_a) < 1e-6 or abs(side_b) < 1e-6 or (side_a < 0) != (side_b < 0):
+            return None
+        return "convex" if side_a < 0 else "concave"
     except Exception:
         return None
-    if len(faces) < 2:
-        return None
-
-    normals = []
-    for face in faces[:2]:
-        try:
-            params = list(get_com_member(face, "GetSurface").GetPlaneParams())
-            normals.append(_normalize([float(params[axis]) for axis in range(3, 6)]))
-        except Exception:
-            try:
-                surface = get_com_member(face, "GetSurface")
-                normal = _normalize([float(value) for value in get_com_member(surface, "PlaneParams")[3:6]])
-                normals.append(normal)
-            except Exception:
-                return None
-
-    if any(normal is None for normal in normals):
-        return None
-
-    # 取边两端点所在面的中点法向更严谨；此处用面参数法向的夹角近似，
-    # 对常见的平面-平面直边是准确的，对混合曲面返回 None 由调用方决定。
-    dot = sum(a * b for a, b in zip(normals[0], normals[1]))
-    return "concave" if dot > 0 else "convex"
 
 
 def iter_model_edges(model, body_index=None):
@@ -212,6 +360,7 @@ def iter_model_edges(model, body_index=None):
             descriptor["body_index"] = index
             descriptor["edge_index"] = edge_index
             descriptors.append(descriptor)
+            errors.extend(f"实体 {index} 边 {edge_index}: {error}" for error in descriptor["errors"])
 
     return descriptors, errors
 
@@ -229,8 +378,8 @@ def filter_edges(descriptors, axis="all", min_length_mm=None, max_length_mm=None
         circular: True 只保留圆边，False 只保留非圆边，None 不筛选。
         diameter_mm: 圆边直径筛选（需 circular=True）。
         position_mm: 边中点必须靠近的坐标 [x, y, z]（mm）。
-        convex_only / concave_only: 按凸凹筛选；凸凹判定失败时不做排除，
-            避免因读取失败而漏选用户明确要求的边。
+        convex_only / concave_only: 按凸凹筛选；凸凹判定不了的边（圆边、
+            曲面边、读取失败）一律排除，免得把孔口圆边当成内角倒圆。
 
     返回:
         (selected, rejected_reasons)：选中的描述列表与每条边被排除的原因。
@@ -238,35 +387,50 @@ def filter_edges(descriptors, axis="all", min_length_mm=None, max_length_mm=None
     selected = []
     rejected = []
 
+    for name, value in (("min_length_mm", min_length_mm), ("max_length_mm", max_length_mm),
+                        ("diameter_mm", diameter_mm), ("diameter_tolerance_mm", diameter_tolerance_mm),
+                        ("position_tolerance_mm", position_tolerance_mm), ("angle_tolerance_deg", angle_tolerance_deg)):
+        if value is not None and (isinstance(value, bool) or not math.isfinite(value) or value < 0):
+            raise ValueError(f"{name} 必须是有限非负数")
+    if min_length_mm is not None and max_length_mm is not None and min_length_mm > max_length_mm:
+        raise ValueError("最小长度不能大于最大长度")
+    if axis not in {"all", "vertical", *_AXIS_VECTORS}:
+        raise ValueError("未知选边方向")
+    if position_mm is not None and (len(position_mm) != 3 or not all(math.isfinite(value) for value in position_mm)):
+        raise ValueError("选边位置必须包含三个有限坐标")
+
     normalized_axis = "z" if axis == "vertical" else axis
     target_vector = _AXIS_VECTORS.get(normalized_axis)
 
     for descriptor in descriptors:
         reasons = []
 
+        if descriptor.get("is_line") is None and descriptor.get("is_circle") is None:
+            reasons.append("曲线类型未知")
+
         if min_length_mm is not None:
             length = descriptor.get("length_mm")
-            if length is None or length < min_length_mm:
+            if length is None or not math.isfinite(length) or length < min_length_mm:
                 reasons.append(f"长度 {length} < {min_length_mm}")
 
         if max_length_mm is not None:
             length = descriptor.get("length_mm")
-            if length is None or length > max_length_mm:
+            if length is None or not math.isfinite(length) or length > max_length_mm:
                 reasons.append(f"长度 {length} > {max_length_mm}")
 
-        if circular is not None and bool(descriptor.get("is_circle")) != bool(circular):
+        if circular is not None and (descriptor.get("is_circle") is None or bool(descriptor.get("is_circle")) != bool(circular)):
             reasons.append(f"圆边判定不符（要求 circular={circular}）")
 
         if diameter_mm is not None:
             actual = descriptor.get("diameter_mm")
-            if actual is None:
+            if actual is None or not math.isfinite(actual) or actual <= 0:
                 reasons.append("直径未知")
             elif abs(actual - diameter_mm) > diameter_tolerance_mm:
                 reasons.append(f"直径 {actual} 偏离 {diameter_mm}±{diameter_tolerance_mm}")
 
         if position_mm is not None:
             midpoint = descriptor.get("mid_point_mm")
-            if midpoint is None:
+            if midpoint is None or len(midpoint) != 3 or not all(math.isfinite(value) for value in midpoint):
                 reasons.append("中点未知")
             else:
                 distance = max(abs(midpoint[axis] - position_mm[axis]) for axis in range(3))
@@ -284,7 +448,9 @@ def filter_edges(descriptors, axis="all", min_length_mm=None, max_length_mm=None
             if convexity is None:
                 convexity = describe_convexity(descriptor.get("edge"))
                 descriptor["convexity"] = convexity
-            if convexity is not None:
+            if convexity is None:
+                reasons.append("凸凹无法判定（只支持两平面之间的直边），按凸凹筛选时不选")
+            else:
                 if convex_only and convexity != "convex":
                     reasons.append(f"非凸边（{convexity}）")
                 if concave_only and convexity != "concave":

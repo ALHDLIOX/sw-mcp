@@ -11,6 +11,7 @@ export type ProjectRecord = {
   createdAt: string;
   updatedAt: string;
   archivedAt?: string;
+  stageReview?: ProjectStageReview;
 };
 
 export type ApiIntegrationMode = "codex_cli" | "cc_switch";
@@ -108,6 +109,22 @@ export type CodexConfig = {
   localCadAutomation: boolean;
 };
 export type AutomationJobKind = "create_shell" | "import_model" | "delivery_package" | "dfm_review" | "codex_task" | "agent_task";
+export type ProjectReviewInputs = Pick<CodexConfig, "objective" | "length" | "width" | "height" | "wallThickness">;
+export type EngineeringChangeRoot = "requirements" | "part-modeling" | "holes-fillet-chamfer" | "assembly-mates" | "drawing-bom";
+export type ProjectStageReview = {
+  inputs: Partial<ProjectReviewInputs>;
+  requirementsRevision: number;
+  geometryRevision: number;
+  chatPhaseRevisions?: Partial<Record<EngineeringChangeRoot, number>>;
+};
+export type EngineeringReviewPhase = {
+  id?: string;
+  name?: string;
+  status?: string;
+  human_gate?: boolean;
+  depends_on?: string[];
+  acceptance?: string[];
+};
 export type AutomationJobStatus = "queued" | "running" | "passed" | "review_required" | "failed" | "cancelled" | "approval_required" | "blocked";
 export type WorkerLogEntry = { status?: string; message?: string; at?: string; worker?: string; runnerId?: string; data?: unknown };
 export type ArtifactRecord = {
@@ -125,7 +142,7 @@ export type ArtifactRecord = {
   isDirectory?: boolean;
   sizeBytes?: number;
   sha256?: string;
-  producedThisRun?: boolean;
+  producedThisRun?: boolean | null;
 };
 export type ReviewCheck = { id?: string; severity?: string; status?: "pass" | "warning" | "fail" | string; message?: string };
 export type DomainEvidence = {
@@ -239,7 +256,7 @@ export type AutomationJob = {
     stdoutTail?: string;
     stderrTail?: string;
     engineeringPlanPath?: string;
-    engineeringPlan?: { phases?: Array<{ id?: string; name?: string; status?: string; human_gate?: boolean }> };
+    engineeringPlan?: { phases?: EngineeringReviewPhase[] };
     backendDiagnostics?: Record<string, BackendDiagnostic> | BackendDiagnostic[];
   };
   uiConfig?: Record<string, unknown>;
@@ -296,9 +313,16 @@ export type RuntimeHealth = {
   agentProviders?: Array<{ id: AgentProviderId; name: string; installed?: boolean; ready?: boolean; verified?: boolean; status?: "not_installed" | "auth_failed" | "verified" | "verification_required"; version?: { ok?: boolean; message?: string }; auth?: { ok?: boolean | null; message?: string }; entry?: string }>;
   doctor?: { schemaVersion?: string; summary?: { status?: "passed" | "warning" | "error"; errors?: number; warnings?: number }; checks?: Array<Record<string, unknown>>; error?: string };
   remediations?: RuntimeRemediation[];
-  solidworks?: { ok?: boolean; message?: string };
-  autocad?: { ok?: boolean; path?: string };
+  solidworks?: CadConnectionHealth;
+  autocad?: CadConnectionHealth & { path?: string };
   capabilityManifest?: { schema_version?: string; verified_versions?: Record<string, string[]>; capabilities?: Array<Record<string, unknown> & { id?: string; level?: string }> };
+};
+export type CadConnectionHealth = {
+  ok?: boolean;
+  installed?: boolean;
+  mode?: string;
+  revision?: string;
+  message?: string;
 };
 export type ImportedWallpaper = { path: string; name: string; kind: "image" | "video" };
 export type AppStoreMigrationStatus = {

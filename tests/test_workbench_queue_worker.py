@@ -23,6 +23,7 @@ from apps.desktop.cad_workbench.queue_worker import (
     JobCancelled,
     MOCK_HANDLERS,
     _run_command_with_runtime,
+    _snapshot_cad_artifacts,
     acquire_lock,
     approve_job,
     build_handlers,
@@ -38,6 +39,7 @@ from apps.desktop.cad_workbench.queue_worker import (
     release_lock,
     request_cancel,
     resolve_codex_command,
+    run_agent_job,
     run_codex_job,
     write_job,
 )
@@ -448,6 +450,33 @@ def test_reviewer_gate_accepts_matching_cad_spec_evidence(tmp_path: Path) -> Non
     assert any(check["id"] == "spec-hole-diameters" and check["status"] == "pass" for check in review["checks"])
 
 
+def test_worker_baseline_proves_new_cad_measurements_without_reusing_old_json(tmp_path: Path) -> None:
+    from apps.desktop.cad_workbench.reviewer_gate import evaluate_ledger
+
+    measurement = {
+        "cad_spec": {
+            "measurement_source": "SolidWorks API test fixture",
+            "envelope_mm": {"length": 60, "width": 40, "height": 8},
+            "holes": [{"diameter_mm": 6}],
+        },
+    }
+    original = tmp_path / "old.json"
+    original.write_text(json.dumps(measurement), encoding="utf-8")
+    baseline = _snapshot_cad_artifacts([tmp_path], include_measurement_evidence=True)
+    new_report = tmp_path / "new.json"
+    new_report.write_text(original.read_text(encoding="utf-8"), encoding="utf-8")
+    job = {"id": "measurement-freshness", "executor": "agent", "objective": "固定板 60 x 40 x 8 mm，孔直径 6 mm"}
+
+    def checks_for(report: Path) -> dict[str, str]:
+        ledger = build_artifact_ledger(tmp_path, job, {"artifactBaseline": baseline, "artifacts": [str(report)]})
+        assert ledger["artifacts"][0]["producedThisRun"] is None
+        return {check["id"]: check["status"] for check in evaluate_ledger(ledger)["checks"]}
+
+    for check in ("spec-envelope-dimensions", "spec-hole-diameters"):
+        assert checks_for(original)[check] == "fail"
+        assert checks_for(new_report)[check] == "pass"
+
+
 def test_reviewer_gate_accepts_envelope_with_different_axis_order(tmp_path: Path) -> None:
     validation = tmp_path / "validation.json"
     validation.write_text(
@@ -712,6 +741,38 @@ def test_managed_command_refreshes_heartbeat_and_writes_events(tmp_path: Path) -
     assert "codex.completed" in events
 
 
+def test_managed_agent_exits_when_worker_stdin_pipe_stays_open(tmp_path: Path) -> None:
+    job_path = tmp_path / "queue" / "job-stdin.json"
+    job = _queued_job("job-stdin")
+    job.update({"status": "running", "runnerId": "runner-stdin"})
+    write_job(job_path, job)
+    worker = """
+import sys
+from pathlib import Path
+from apps.desktop.cad_workbench.queue_worker import _run_command_with_runtime, read_job
+
+path = Path(sys.argv[1])
+job = read_job(path)
+job["_runtime"] = {"jobPath": str(path), "runnerId": "runner-stdin"}
+result = _run_command_with_runtime(
+    [sys.executable, "-c", "import sys; assert sys.stdin.read() == ''; print('eof')"],
+    path.parent, 4, job,
+)
+assert result.returncode == 0 and result.stdout.strip() == "eof"
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", worker, str(job_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        stdin=subprocess.PIPE,
+    ) as process:
+        # Wait without communicate(), which would close the worker's input pipe.
+        try:
+            assert process.wait(timeout=10) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def test_offline_api_setting_propagates_to_agent_child(tmp_path: Path) -> None:
     queue_dir = tmp_path / "queue"
     job_path = queue_dir / "job-offline.json"
@@ -723,6 +784,40 @@ def test_offline_api_setting_propagates_to_agent_child(tmp_path: Path) -> None:
     completed = _run_command_with_runtime(
         [sys.executable, "-c", "import os; print(os.environ.get('SW_API_LOOKUP_NETWORK'))"], tmp_path, 5, job)
     assert completed.returncode == 0 and completed.stdout.strip() == "off"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="SolidWorks 桌面预览仅在 Windows 可用")
+@pytest.mark.parametrize(("application", "allowed"), [("solidworks", True), ("auto", True), ("autocad", False)])
+def test_solidworks_preview_is_scoped_to_worker_attempt(tmp_path, monkeypatch, application, allowed):
+    queue = tmp_path / "queue"
+    job_path = queue / "job-frame.json"
+    job = _queued_job("job-frame")
+    job.update({
+        "status": "running", "runnerId": "runner-frame", "runId": "run-current",
+        "uiConfig": {"cadRuntime": {"application": application, "localCadAutomation": True}},
+    })
+    write_job(job_path, job)
+    job["_runtime"] = {"jobPath": str(job_path), "runnerId": "runner-frame"}
+    old = queue / "solidworks-live" / "job-frame" / "run-old.png"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old frame")
+    monkeypatch.setenv("CAD_STUDIO_SW_PREVIEW_PATH", str(old))
+    child = """
+import os
+from pathlib import Path
+path = os.environ.get("CAD_STUDIO_SW_PREVIEW_PATH")
+if path:
+    frame = Path(path)
+    frame.write_bytes(b"new frame")
+    print(frame.name)
+else:
+    print("disabled")
+"""
+    result = _run_command_with_runtime([sys.executable, "-c", child], tmp_path, 5, job)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ("run-current.png" if allowed else "disabled")
+    assert old.read_bytes() == b"old frame"
+    assert not old.with_name("run-current.png").exists()
 
 
 def test_parallel_switch_propagates_to_agent_child(tmp_path: Path) -> None:
@@ -1284,8 +1379,26 @@ def test_capability_gate_separates_security_permissions_from_cad_capabilities() 
     assert _capability_block_reasons(job) == []
 
 
-def test_codex_full_access_requires_policy_and_cli_flag(tmp_path: Path) -> None:
-    repo = Path(__file__).resolve().parents[1]
+@pytest.mark.parametrize("executor", ["codex", "agent"])
+@pytest.mark.parametrize(
+    ("requested_sandbox", "allow_full_access", "expected_sandbox"),
+    [
+        ("read-only", False, "read-only"),
+        ("read-only", True, "read-only"),
+        (None, False, "workspace-write"),
+        (None, True, "workspace-write"),
+        ("workspace-write", False, "workspace-write"),
+        ("workspace-write", True, "workspace-write"),
+        ("danger-full-access", False, "workspace-write"),
+        ("danger-full-access", True, "danger-full-access"),
+    ],
+)
+def test_codex_executor_preserves_requested_sandbox(
+    tmp_path: Path, monkeypatch, executor: str, requested_sandbox: str | None,
+    allow_full_access: bool, expected_sandbox: str,
+) -> None:
+    monkeypatch.setattr("apps.desktop.cad_workbench.queue_worker.validate_codex_job", lambda job: tmp_path)
+    monkeypatch.setattr("apps.desktop.cad_workbench.queue_worker.build_job_knowledge_context", lambda job, **kwargs: {})
     calls = []
 
     def fake_runner(command, cwd, timeout_seconds):
@@ -1299,16 +1412,24 @@ def test_codex_full_access_requires_policy_and_cli_flag(tmp_path: Path) -> None:
         )
         return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-    job = _queued_job("job-full-cli", "codex_task")
-    job.update({"executor": "codex", "cwd": str(repo), "prompt": "沙箱测试", "policy": {"sandbox": "danger-full-access"}})
+    job = {
+        "id": "job-sandbox",
+        "kind": "codex_task" if executor == "codex" else "agent_task",
+        "executor": executor,
+        "cwd": str(tmp_path),
+        "prompt": "检查文件",
+        "policy": {} if requested_sandbox is None else {"sandbox": requested_sandbox},
+        "uiConfig": {"agentRuntime": {"provider": "codex"}},
+    }
+    execute = run_codex_job if executor == "codex" else run_agent_job
 
-    result_without_cli = run_codex_job(job, runner=fake_runner, allow_full_access=False)
-    result_with_cli = run_codex_job(job, runner=fake_runner, allow_full_access=True)
+    result = execute(job, runner=fake_runner, allow_full_access=allow_full_access)
 
-    assert result_without_cli["sandbox"] == "workspace-write"
-    assert result_with_cli["sandbox"] == "danger-full-access"
-    assert calls[0][calls[0].index("-s") + 1] == "workspace-write"
-    assert calls[1][calls[1].index("-s") + 1] == "danger-full-access"
+    assert len(calls) == 1
+    command = calls[0]
+    assert command[:2] == ["codex", "exec"]
+    assert command[command.index("-s") + 1] == expected_sandbox
+    assert result["sandbox"] == expected_sandbox
 
 
 def test_enterprise_profile_uses_restricted_default_sandbox() -> None:

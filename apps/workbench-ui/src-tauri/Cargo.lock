@@ -239,12 +239,14 @@ dependencies = [
 
 [[package]]
 name = "cad-studio"
-version = "0.3.4"
+version = "2.2.0"
 dependencies = [
  "log",
  "minisign-verify",
  "notify",
+ "reqwest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",

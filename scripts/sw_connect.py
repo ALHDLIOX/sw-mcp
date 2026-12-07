@@ -260,6 +260,27 @@ def close_owned_solidworks(sw, started_by_cad_studio, expected_pid=None):
     return False
 
 
+def _attach_existing_with_pid_check(before, requested_version):
+    """仅用于明确启用的构造器附着回退，不取得未知进程的退出所有权。"""
+    if not before or any(year is None for year in before.values()):
+        raise SolidWorksConnectionError("SW_FALLBACK_IDENTITY_UNKNOWN", "attach", "既有实例版本不明，拒绝附着回退")
+    candidates = {pid: year for pid, year in before.items()
+                  if requested_version is None or year == int(requested_version)}
+    if len(candidates) != 1:
+        raise SolidWorksConnectionError("SW_FALLBACK_AMBIGUOUS", "attach", "目标版本实例不唯一，拒绝附着回退")
+    expected_pid, expected_year = next(iter(candidates.items()))
+    candidate = win32com_client.Dispatch(_prog_id_for_version(expected_year))
+    actual_pid = int(get_com_member(candidate, "GetProcessID"))
+    if actual_pid != expected_pid:
+        raise SolidWorksConnectionError("SW_FALLBACK_PID_MISMATCH", "attach", "构造器未返回目标既有实例；停止操作且不退出身份不符的进程，请检查实例清单")
+    if get_sw_version(candidate)["year"] != expected_year:
+        raise SolidWorksConnectionError("SW_FALLBACK_VERSION_MISMATCH", "attach", "附着实例版本不符，停止操作")
+    after = solidworks_processes()
+    if after != before:
+        raise SolidWorksConnectionError("SW_FALLBACK_PROCESS_CHANGED", "attach", "附着前后CAD实例清单变化，停止操作")
+    return candidate
+
+
 def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metadata=False):
     """
     连接到 SolidWorks 实例。
@@ -271,6 +292,9 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
     返回:
         (sw, model) 元组，model 可能为 None（无打开的文档时）
+
+    SW_ATTACH_EXISTING_DISPATCH=1 允许 ROT 不可用时尝试经 PID/版本核对的附着；
+    默认禁用，因为构造器在部分环境可能启动新实例。
     """
     ensure_solidworks_installed()
     prog_id = _prog_id_for_version(version)
@@ -316,7 +340,10 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                         except Exception:
                             time.sleep(.1)
                     if sw is None:
-                        raise SolidWorksConnectionError("SW_INSTANCE_NOT_READY", "attach", "已有实例尚不可连接，已阻止重复启动")
+                        if os.environ.get("SW_ATTACH_EXISTING_DISPATCH") == "1":
+                            sw = _attach_existing_with_pid_check(before, version)
+                        else:
+                            raise SolidWorksConnectionError("SW_INSTANCE_NOT_READY", "attach", "已有实例尚不可连接，已阻止重复启动")
                 if sw is None:
                     sw = win32com_client.Dispatch(prog_id)
                     dispatched = True
@@ -325,10 +352,12 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                         launched_here = before is not None and pid > 0 and pid not in before
                     except Exception:
                         launched_here = False
-                try:
-                    sw.Visible = visible
-                except Exception:
-                    pass
+                # visible 只适用于本轮新启动的实例，附着不得改变用户窗口。
+                if launched_here:
+                    try:
+                        sw.Visible = visible
+                    except Exception:
+                        pass
                 print(f"已连接 SolidWorks（ProgID: {prog_id}）")
                 _wait_until_ready(sw, wait_seconds)
             except SolidWorksConnectionError:
@@ -473,6 +502,73 @@ def snapshot_open_documents(sw, *, strict=False):
     return titles
 
 
+def document_budget():
+    """@brief 读取会话文档预算；默认 8 个顶层文档。"""
+    try:
+        return max(1, int(os.environ.get("SW_MAX_DOCUMENTS", "8")))
+    except (TypeError, ValueError):
+        return 8
+
+
+def _normalized_path(value):
+    try:
+        text = str(value or "").strip()
+    except Exception:
+        return ""
+    return os.path.normcase(os.path.abspath(text)) if text else ""
+
+
+def _collect_component_paths(assembly, collected):
+    """@brief 递归收集装配体引用的全部组件路径，用于区分顶层文档。"""
+    try:
+        components = get_com_member(assembly, "GetComponents", False) or ()
+    except Exception:
+        return
+    for component in components:
+        try:
+            collected.add(_normalized_path(get_com_member(component, "GetPathName")))
+            child = get_com_member(component, "GetModelDoc2")
+            if child is not None and int(get_com_member(child, "GetType")) == 2:
+                _collect_component_paths(child, collected)
+        except Exception:
+            continue
+
+
+def top_level_documents(sw):
+    """
+    @brief 返回用户真正打开的顶层文档，排除装配体组件。
+
+    组件随装配体加载，把它们计入预算会阻止正常的多零件工程；预算只应约束
+    用户显式打开的顶层项目文档。
+    """
+    documents = list(get_com_member(sw, "GetDocuments") or ())
+    component_paths = set()
+    for document in documents:
+        try:
+            if int(get_com_member(document, "GetType")) == 2:
+                _collect_component_paths(document, component_paths)
+        except Exception:
+            continue
+    top_level = []
+    for document in documents:
+        path = _normalized_path(get_com_member(document, "GetPathName"))
+        if path and path in component_paths:
+            continue
+        top_level.append(document)
+    return top_level
+
+
+def count_top_level_documents(sw):
+    """@brief 顶层文档数量；读取失败时回退为全部文档数量。"""
+    try:
+        return len(top_level_documents(sw))
+    except Exception:
+        try:
+            return len(get_com_member(sw, "GetDocuments") or ())
+        except Exception:
+            return 0
+
+
 def _find_new_document(sw, preexisting_titles):
     """
     在新建文档后定位真正的新文档。
@@ -519,9 +615,9 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
         template_path = _expand_path(template_path)
 
     preexisting_titles = snapshot_open_documents(sw, strict=True)
-    budget = int(max_documents if max_documents is not None else os.environ.get("SW_MAX_DOCUMENTS", "8"))
-    if budget < 1 or len(preexisting_titles) >= budget:
-        raise SolidWorksConnectionError("SW_DOCUMENT_BUDGET", "new_document", f"打开文档数已达预算 {budget}；请保存并关闭本轮文档")
+    budget = int(max_documents if max_documents is not None else document_budget())
+    if budget < 1 or count_top_level_documents(sw) >= budget:
+        raise SolidWorksConnectionError("SW_DOCUMENT_BUDGET", "new_document", f"顶层文档数已达预算 {budget}；请保存并关闭本轮文档（装配体组件不计入预算）")
 
     model = sw.NewDocument(template_path, 0, 0, 0)
     if model is not None:
@@ -585,6 +681,14 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         return existing_model
 
     ext = os.path.splitext(file_path)[1].lower()
+    if ext in {".sldprt", ".sldasm", ".slddrw"}:
+        budget = document_budget()
+        if count_top_level_documents(sw) >= budget:
+            raise SolidWorksConnectionError(
+                "SW_DOCUMENT_BUDGET",
+                "open_document",
+                f"顶层文档数已达预算 {budget}；请先关闭不再使用的项目（装配体组件不计入预算）",
+            )
     foreign_exts = {".step", ".stp", ".igs", ".iges"}
     type_map = {".sldprt": 1, ".sldasm": 2, ".slddrw": 3}
 

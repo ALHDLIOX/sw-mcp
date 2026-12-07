@@ -12,6 +12,7 @@ import time
 import uuid
 import shutil
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, Sequence
@@ -24,6 +25,7 @@ else:
 from .agent_contracts import (
     DEFAULT_PROFILE,
     DANGEROUS_CAPABILITIES,
+    REPO_ROOT,
     agent_output_path,
     codex_output_path,
     compile_codex_prompt,
@@ -32,7 +34,7 @@ from .agent_contracts import (
     validate_codex_job,
 )
 from .agent_providers import AgentProvider, build_provider_command, parse_provider_result, resolve_provider
-from .artifact_ledger import sha256_file, write_artifact_ledger
+from .artifact_ledger import DELIVERY_FILE_EXTENSIONS, sha256_file, write_artifact_ledger
 from .core import CN_TZ, now_iso
 from .engineering_orchestrator import (
     build_engineering_plan,
@@ -54,7 +56,6 @@ TERMINAL_STATES = {"passed", "review_required", "failed", "cancelled", "blocked"
 NON_EXECUTABLE_STATES = {"approval_required", *TERMINAL_STATES}
 DEFAULT_CODEX_TIMEOUT_SECONDS = 1800
 DEFAULT_LEASE_SECONDS = 900
-CAD_ARTIFACT_EXTENSIONS = {".sldprt", ".sldasm", ".step", ".stp", ".stl", ".dwg", ".dxf", ".pdf", ".iges", ".igs"}
 PROVIDER_VERIFICATION_FILE = "provider_verifications.json"
 _ACTIVE_LOCKS: dict[Path, BinaryIO] = {}
 _ACTIVE_LOCKS_GUARD = threading.Lock()
@@ -758,30 +759,97 @@ def run_dfm_review_job(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _snapshot_cad_artifacts(roots: list[Path], limit: int = 10000) -> dict[str, dict[str, Any]]:
-    """@brief 记录执行前 CAD 文件元数据，用于证明交付物在本轮新增或发生变化。"""
-    snapshot: dict[str, dict[str, Any]] = {}
+def _snapshot_cad_artifacts(roots: list[Path], limit: int = 10000, *,
+                            extensions: frozenset[str] | None = DELIVERY_FILE_EXTENSIONS,
+                            include_measurement_evidence: bool = False) -> dict[str, Any]:
+    """@brief 记录执行前交付文件 hash，并明确扫描是否完整。"""
+    if include_measurement_evidence and extensions is not None:
+        extensions = extensions | {".json"}
+    entries: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    complete = True
+    truncated = False
     visited: set[Path] = set()
+    canonical_roots: list[Path] = []
+    scopes: list[dict[str, str]] = []
     for root in roots:
-        if root in visited or not root.exists():
+        try:
+            canonical = Path(root).expanduser().resolve()
+            canonical_roots.append(canonical)
+            scopes.append({"path": os.path.normcase(str(canonical)), "kind": "file" if canonical.is_file() else "directory"})
+        except (OSError, RuntimeError, ValueError) as error:
+            complete = False
+            errors.append(f"基线根目录无法规范化: {root}: {error}")
+
+    for root in canonical_roots:
+        if root in visited:
             continue
         visited.add(root)
-        candidates = [root] if root.is_file() else root.rglob("*")
         try:
-            for candidate in candidates:
-                if len(snapshot) >= limit:
-                    return snapshot
-                if not candidate.is_file() or candidate.suffix.lower() not in CAD_ARTIFACT_EXTENSIONS:
-                    continue
-                stat = candidate.stat()
-                snapshot[str(candidate.resolve())] = {
-                    "sizeBytes": stat.st_size,
-                    "mtimeNs": stat.st_mtime_ns,
-                    "sha256": sha256_file(candidate),
-                }
-        except OSError:
-            continue
-    return snapshot
+            if not root.exists():
+                continue
+            def scan_error(error):
+                nonlocal complete
+                complete = False
+                errors.append(f"目录扫描中断: {error}")
+
+            def files():
+                # rglob 在部分 Python 版本中静默忽略访问失败；walk 的 onerror 必须记录。
+                for folder, directories, names in os.walk(root, onerror=scan_error, followlinks=False):
+                    directories[:] = [name for name in directories if not (Path(folder) / name).is_symlink()
+                                      and not (hasattr(Path(folder) / name, "is_junction") and (Path(folder) / name).is_junction())]
+                    for name in names:
+                        yield Path(folder) / name
+
+            candidates = [root] if root.is_file() else files()
+            iterator = iter(candidates)
+            while True:
+                try:
+                    candidate = next(iterator)
+                except StopIteration:
+                    break
+                except OSError as error:
+                    complete = False
+                    errors.append(f"目录扫描中断: {root}: {error}")
+                    break
+                try:
+                    if not candidate.is_file() or (extensions is not None and candidate.suffix.lower() not in extensions):
+                        continue
+                    resolved = candidate.resolve(strict=True)
+                    # 只对仍位于允许根目录内的实际文件建立基线。
+                    if not _path_in_roots(resolved, canonical_roots):
+                        continue
+                    if len(entries) >= limit:
+                        complete = False
+                        truncated = True
+                        break
+                    stat = resolved.stat()
+                    key = os.path.normcase(os.path.normpath(str(resolved)))
+                    entries[key] = {
+                        "sizeBytes": stat.st_size,
+                        "mtimeNs": stat.st_mtime_ns,
+                        "sha256": sha256_file(resolved),
+                    }
+                except (OSError, RuntimeError, ValueError) as error:
+                    complete = False
+                    errors.append(f"基线文件无法读取: {candidate}: {error}")
+            if truncated:
+                break
+        except OSError as error:
+            complete = False
+            errors.append(f"基线根目录无法扫描: {root}: {error}")
+
+    return {
+        "schemaVersion": "2.0",
+        "entries": entries,
+        "roots": scopes,
+        "extensions": sorted(extensions) if extensions is not None else ["*"],
+        "jsonEvidenceOnly": include_measurement_evidence,
+        "complete": complete,
+        "truncated": truncated,
+        "scannedCount": len(entries),
+        "errors": errors[:50],
+    }
 
 
 def _validate_codex_result(value: Any) -> dict[str, Any]:
@@ -868,13 +936,37 @@ def previous_engineering_plan(job: dict[str, Any]) -> dict[str, Any] | None:
         source_job = json.loads(source_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    result = source_job.get("result") if isinstance(source_job, dict) and isinstance(source_job.get("result"), dict) else {}
+    if not isinstance(source_job, dict):
+        return None
+    if (source_job.get("projectId") or "project-default") != (job.get("projectId") or "project-default"):
+        return None
+    if source_job.get("conversationId") and source_job.get("conversationId") != job.get("conversationId"):
+        return None
+    result = source_job.get("result") if isinstance(source_job.get("result"), dict) else {}
     payload = result.get("engineeringPlan") if isinstance(result.get("engineeringPlan"), dict) else None
     if payload is None:
         return None
     objective = str(job.get("objective") or job.get("detail") or "").strip()
     try:
-        return replan_for_local_change(engineering_plan_from_dict(payload), objective).to_dict()
+        plan = engineering_plan_from_dict(payload)
+        requested = ui_config.get("chatReplanRoots", ui_config.get("chatReviewRoots"))
+        affected = None
+        if isinstance(requested, list):
+            known_phases = {phase.id for phase in plan.phases}
+            affected = []
+            for root in requested:
+                if root not in ("requirements", "part-modeling", "holes-fillet-chamfer", "assembly-mates", "drawing-bom"):
+                    continue
+                candidates = [root]
+                if root == "drawing-bom":
+                    candidates.extend(["export-delivery", "final-review"])
+                candidates.extend(["part-modeling", "requirements"])
+                selected = next((candidate for candidate in candidates if candidate in known_phases), None)
+                if selected and selected not in affected:
+                    affected.append(selected)
+            if not affected:
+                return None
+        return replan_for_local_change(plan, objective, affected_phase_ids=affected).to_dict()
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -938,10 +1030,16 @@ def run_agent_job(
             encoding="utf-8",
         )
     allowed_roots = _artifact_roots(job, cwd)
-    artifact_baseline = _snapshot_cad_artifacts(allowed_roots)
+    runtime = job.get("_runtime") if isinstance(job.get("_runtime"), dict) else {}
+    artifact_baseline = runtime.get("artifactBaseline")
+    if not isinstance(artifact_baseline, dict):
+        artifact_baseline = _snapshot_cad_artifacts(allowed_roots, include_measurement_evidence=True)
     policy = job.get("policy") if isinstance(job.get("policy"), dict) else {}
     requested_sandbox = policy.get("sandbox")
-    sandbox = "danger-full-access" if allow_full_access and requested_sandbox == "danger-full-access" else "workspace-write"
+    if provider.id == "codex" and requested_sandbox == "read-only":
+        sandbox = "read-only"
+    else:
+        sandbox = "danger-full-access" if allow_full_access and requested_sandbox == "danger-full-access" else "workspace-write"
 
     agent_runtime = ui_config.get("agentRuntime") if isinstance(ui_config.get("agentRuntime"), dict) else {}
     model = str(agent_runtime.get("model") or "").strip() or None
@@ -953,6 +1051,8 @@ def run_agent_job(
         DEFAULT_PROFILE.policy.output_schema_path,
         sandbox,
         model=model,
+        # The validated runtime root can be an installed skill without Git metadata.
+        allow_packaged_workspace=cwd == REPO_ROOT and not (cwd / ".git").exists(),
     )
     if runner is None and job.get("_runtime"):
         completed = _run_command_with_runtime(command, cwd, timeout_seconds, job)
@@ -1030,10 +1130,45 @@ def _run_command(command: Sequence[str], cwd: Path, timeout_seconds: int) -> sub
         text=True,
         encoding="utf-8",
         errors="replace",
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=timeout_seconds,
         check=False,
     )
+
+
+@contextmanager
+def _solidworks_preview_environment(child_env: dict[str, str], queue: Path, job: dict[str, Any]):
+    """限定 SolidWorks 帧的存放位置和有效期。"""
+    env_key = "CAD_STUDIO_SW_PREVIEW_PATH"
+    child_env.pop(env_key, None)
+    ui_config = job.get("uiConfig") or {}
+    cad = ui_config.get("cadRuntime") if isinstance(ui_config, dict) else None
+    job_id, run_id = job.get("id"), job.get("runId")
+    frame = None
+    if (
+        os.name == "nt"
+        and isinstance(cad, dict)
+        and cad.get("localCadAutomation") is True
+        and cad.get("application") in ("auto", "solidworks")
+        and all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", value) for value in (job_id, run_id))
+    ):
+        try:
+            candidate = queue.resolve() / "solidworks-live" / job_id / f"{run_id}.png"
+            if candidate.resolve() == candidate:
+                candidate.unlink(missing_ok=True)
+                frame = candidate
+                child_env[env_key] = str(frame)
+        except (OSError, RuntimeError):
+            pass
+    try:
+        yield
+    finally:
+        if frame is not None:
+            try:
+                frame.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _run_command_with_runtime(
@@ -1062,11 +1197,17 @@ def _run_command_with_runtime(
         child_env["SW_API_LOOKUP_NETWORK"] = "off"
     if knowledge.get("parallelApiFallbackEnabled", True) is not True:
         child_env["SW_API_LOOKUP_PARALLEL"] = "off"
-    with stdout_path.open("w", encoding="utf-8") as stdout_handle, stderr_path.open("w", encoding="utf-8") as stderr_handle:
+    with (
+        _solidworks_preview_environment(child_env, job_path.parent, job),
+        stdout_path.open("w", encoding="utf-8") as stdout_handle,
+        stderr_path.open("w", encoding="utf-8") as stderr_handle,
+    ):
         process = subprocess.Popen(
             list(command),
             cwd=str(cwd),
             text=True,
+            # Prompts are already command arguments. An inherited pipe can leave a CLI waiting for EOF.
+            stdin=subprocess.DEVNULL,
             stdout=stdout_handle,
             stderr=stderr_handle,
             env=child_env,
@@ -1244,7 +1385,18 @@ def process_job(
         append_event(path.parent, job, "step.started", "任务执行开始")
 
         job["_runtime"] = {"jobPath": str(path), "runnerId": job.get("runnerId"), "leaseSeconds": lease_seconds}
+        # 由 worker 在执行前取证，覆盖全部生产后端；不信任 handler 自报的新鲜度基线。
+        baseline = None
+        if job.get("executor", "mock") != "mock":
+            base_dir = Path(str(job.get("cwd") or Path.cwd())).expanduser()
+            baseline = _snapshot_cad_artifacts(
+                _artifact_roots(job, base_dir),
+                include_measurement_evidence=job.get("executor") in {"agent", "codex"},
+            )
+            job["_runtime"]["artifactBaseline"] = baseline
         result = _execute_handler_with_core(active_handlers[kind], kind, job, path)
+        if isinstance(result, dict) and baseline is not None:
+            result["artifactBaseline"] = baseline
         if is_cancel_requested(path):
             raise JobCancelled("任务已请求取消")
         job.pop("_runtime", None)

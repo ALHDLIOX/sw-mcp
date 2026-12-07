@@ -28,6 +28,24 @@ os.environ.setdefault(
 )
 
 
+@pytest.fixture(autouse=True)
+def _reset_sw_connection_cache():
+    """
+    本 fork 的 sw_connect 按线程缓存已连接的 SolidWorks（088bdee）。pytest 在同一
+    线程里跑所有用例，前一个用例连上的替身会被后一个用例直接复用，绕过它要测的
+    附着逻辑。每个用例前后清掉；不主动导入 sw_connect（Mac 上导入会去装 pywin32）。
+    """
+    def clear():
+        for name, module in list(sys.modules.items()):
+            state = getattr(module, "_connection_state", None) if name.endswith("sw_connect") else None
+            if state is not None and hasattr(state, "application"):
+                state.application = None
+
+    clear()
+    yield
+    clear()
+
+
 @contextmanager
 def _imported_sw_connect():
     """
