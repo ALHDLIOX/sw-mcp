@@ -532,3 +532,63 @@ def test_binding_fallback_can_resolve_type_information(monkeypatch):
     edge.GetCurve = missing
     monkeypatch.setattr(dynamic, "Dispatch", lambda value: value)
     assert sw_edge_select._edge_curve(edge) is curve
+
+
+class FakePlanarFace:
+    """轴对齐矩形平面替身：lo/hi 是包围盒（法向那一维厚度为 0）。"""
+
+    def __init__(self, lo, hi, outward_normal, in_surface_sense=True):
+        self._lo, self._hi = lo, hi
+        self._outward = outward_normal
+        self._sense = in_surface_sense
+
+    def GetSurface(self):
+        surface_normal = self._outward if self._sense else tuple(-c for c in self._outward)
+        root = self._lo
+        return types.SimpleNamespace(IsPlane=lambda: True, PlaneParams=[*surface_normal, *root])
+
+    def FaceInSurfaceSense(self):
+        return self._sense
+
+    def GetClosestPointOn(self, x, y, z):
+        return [min(max(v, lo), hi) for v, lo, hi in zip((x, y, z), self._lo, self._hi)] + [0.0, 0.0]
+
+
+def _edge_between(start, end, faces):
+    edge = FakeEdge(start, end)
+    edge.GetTwoAdjacentFaces2 = lambda: faces
+    return edge
+
+
+def test_convexity_box_outer_edge_is_convex():
+    # 块体 x∈[-.02,.02]、y∈[-.01,0]、z∈[-.01,.01]；x=+.02 侧面和 y=0 顶面之间的 z 向棱。
+    side = FakePlanarFace((.02, -.01, -.01), (.02, 0, .01), (1, 0, 0))
+    top = FakePlanarFace((-.02, 0, -.01), (.02, 0, .01), (0, 1, 0))
+    edge = _edge_between((.02, 0, -.01), (.02, 0, .01), [side, top])
+    assert sw_edge_select.describe_convexity(edge) == "convex"
+    # 面的顺序和边的走向都不影响结论。
+    edge = _edge_between((.02, 0, .01), (.02, 0, -.01), [top, side])
+    assert sw_edge_select.describe_convexity(edge) == "convex"
+
+
+def test_convexity_far_side_edge_is_convex_even_with_flipped_surface_sense():
+    # 原实现把 PlaneParams 的根点当法向，x=-.02 那侧的外棱被判成 concave。
+    side = FakePlanarFace((-.02, -.01, -.01), (-.02, 0, .01), (-1, 0, 0), in_surface_sense=False)
+    bottom = FakePlanarFace((-.02, -.01, -.01), (.02, -.01, .01), (0, -1, 0), in_surface_sense=False)
+    edge = _edge_between((-.02, -.01, -.01), (-.02, -.01, .01), [side, bottom])
+    assert sw_edge_select.describe_convexity(edge) == "convex"
+
+
+def test_convexity_l_shape_inner_corner_is_concave():
+    # 台阶：x<0 处高到 y=.01，x>0 处地面 y=0；内角棱在 (0,0,z)。
+    wall = FakePlanarFace((0, 0, -.01), (0, .01, .01), (1, 0, 0))
+    floor = FakePlanarFace((0, 0, -.01), (.02, 0, .01), (0, 1, 0))
+    edge = _edge_between((0, 0, -.01), (0, 0, .01), [wall, floor])
+    assert sw_edge_select.describe_convexity(edge) == "concave"
+
+
+def test_convexity_non_planar_face_returns_none():
+    top = FakePlanarFace((-.02, 0, -.01), (.02, 0, .01), (0, 1, 0))
+    cylinder = types.SimpleNamespace(GetSurface=lambda: types.SimpleNamespace(IsPlane=lambda: False))
+    edge = _edge_between((.02, 0, -.01), (.02, 0, .01), [cylinder, top])
+    assert sw_edge_select.describe_convexity(edge) is None

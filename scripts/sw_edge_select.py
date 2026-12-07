@@ -230,40 +230,101 @@ def describe_edge(edge, index=0):
     return descriptor
 
 
+_CONVEXITY_PROBE_M = 1e-5
+_CONVEXITY_ON_FACE_TOL_M = 1e-7
+
+
+def _face_outward_plane_normal(face):
+    """@brief 平面的外法向（指向材料外）；非平面返回 None。
+
+    ISurface::PlaneParams 前三项是法向、后三项是根点；面法向和曲面法向
+    可能相反，用 IFace2::FaceInSurfaceSense 校正。
+    """
+    surface = get_com_member(face, "GetSurface")
+    if surface is None or not get_com_member(surface, "IsPlane"):
+        return None
+    params = list(get_com_member(surface, "PlaneParams") or [])
+    if len(params) < 3:
+        return None
+    normal = _normalize([float(value) for value in params[:3]])
+    if normal is None:
+        return None
+    if not bool(get_com_member(face, "FaceInSurfaceSense")):
+        normal = tuple(-component for component in normal)
+    return normal
+
+
+def _edge_mid_and_tangent_m(edge):
+    """@brief 直边中点与切向（米）；读不到端点返回 (None, None)。"""
+    try:
+        start = [float(v) for v in list(get_com_member(get_com_member(edge, "GetStartVertex"), "GetPoint") or [])[:3]]
+        end = [float(v) for v in list(get_com_member(get_com_member(edge, "GetEndVertex"), "GetPoint") or [])[:3]]
+    except Exception:
+        start = end = []
+    if len(start) != 3 or len(end) != 3:
+        try:
+            params = [float(v) for v in list(get_com_member(edge, "GetCurveParams2") or [])[:6]]
+        except Exception:
+            return None, None
+        if len(params) != 6:
+            return None, None
+        start, end = params[:3], params[3:6]
+    tangent = _normalize([b - a for a, b in zip(start, end)])
+    if tangent is None:
+        return None, None
+    return [(a + b) / 2.0 for a, b in zip(start, end)], tangent
+
+
+def _direction_into_face(face, point, tangent, normal):
+    """@brief 从边中点出发、垂直于边、指向面内部的单位方向。
+
+    候选方向是 tangent×normal 的正负两个；沿它挪一小步，用
+    IFace2::GetClosestPointOn 看探测点是否仍落在面上。
+    """
+    candidate = _normalize([
+        tangent[1] * normal[2] - tangent[2] * normal[1],
+        tangent[2] * normal[0] - tangent[0] * normal[2],
+        tangent[0] * normal[1] - tangent[1] * normal[0],
+    ])
+    if candidate is None:
+        return None
+    for sign in (1.0, -1.0):
+        probe = [p + sign * _CONVEXITY_PROBE_M * c for p, c in zip(point, candidate)]
+        closest = [float(v) for v in list(get_com_member(face, "GetClosestPointOn", *probe) or [])[:3]]
+        if len(closest) == 3 and math.dist(probe, closest) < _CONVEXITY_ON_FACE_TOL_M:
+            return tuple(sign * c for c in candidate)
+    return None
+
+
 def describe_convexity(edge):
     """
-    判断边是凸边还是凹边。
+    判断两平面之间的直边是凸边还是凹边。
 
-    通过边两侧面的法向与边切向的关系判断——这是凸凹的几何定义，不依赖
-    SolidWorks 的显示选项。读取失败时返回 None，调用方应放行而不是误判。
+    凸边的定义：从边出发沿面 A 走进面 A 内部，方向和面 B 的外法向相反
+    （面 A 在面 B 的切平面“下方”，材料侧）；凹边相反。两侧各算一次，
+    结论不一致或相切时返回 None。只处理平面-平面直边，曲面、圆边和
+    读取失败都返回 None，调用方应放行而不是误判。
     """
     try:
         faces = list(get_com_member(edge, "GetTwoAdjacentFaces2") or [])
+        if len(faces) < 2:
+            return None
+        normals = [_face_outward_plane_normal(face) for face in faces[:2]]
+        if any(normal is None for normal in normals):
+            return None
+        mid, tangent = _edge_mid_and_tangent_m(edge)
+        if mid is None:
+            return None
+        into = [_direction_into_face(face, mid, tangent, normal) for face, normal in zip(faces[:2], normals)]
+        if any(direction is None for direction in into):
+            return None
+        side_a = sum(a * b for a, b in zip(into[0], normals[1]))
+        side_b = sum(a * b for a, b in zip(into[1], normals[0]))
+        if abs(side_a) < 1e-6 or abs(side_b) < 1e-6 or (side_a < 0) != (side_b < 0):
+            return None
+        return "convex" if side_a < 0 else "concave"
     except Exception:
         return None
-    if len(faces) < 2:
-        return None
-
-    normals = []
-    for face in faces[:2]:
-        try:
-            params = list(get_com_member(face, "GetSurface").GetPlaneParams())
-            normals.append(_normalize([float(params[axis]) for axis in range(3, 6)]))
-        except Exception:
-            try:
-                surface = get_com_member(face, "GetSurface")
-                normal = _normalize([float(value) for value in get_com_member(surface, "PlaneParams")[3:6]])
-                normals.append(normal)
-            except Exception:
-                return None
-
-    if any(normal is None for normal in normals):
-        return None
-
-    # 取边两端点所在面的中点法向更严谨；此处用面参数法向的夹角近似，
-    # 对常见的平面-平面直边是准确的，对混合曲面返回 None 由调用方决定。
-    dot = sum(a * b for a, b in zip(normals[0], normals[1]))
-    return "concave" if dot > 0 else "convex"
 
 
 def iter_model_edges(model, body_index=None):
