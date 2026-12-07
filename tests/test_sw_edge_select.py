@@ -537,13 +537,14 @@ def test_binding_fallback_can_resolve_type_information(monkeypatch):
 class FakePlanarFace:
     """轴对齐矩形平面替身：lo/hi 是包围盒（法向那一维厚度为 0）。"""
 
-    def __init__(self, lo, hi, outward_normal, in_surface_sense=True):
+    def __init__(self, lo, hi, outward_normal, in_surface_sense=False):
         self._lo, self._hi = lo, hi
         self._outward = outward_normal
         self._sense = in_surface_sense
 
     def GetSurface(self):
-        surface_normal = self._outward if self._sense else tuple(-c for c in self._outward)
+        # SolidWorks 实测语义：FaceInSurfaceSense=True 表示面法向与曲面法向相反。
+        surface_normal = tuple(-c for c in self._outward) if self._sense else self._outward
         root = self._lo
         return types.SimpleNamespace(IsPlane=lambda: True, PlaneParams=[*surface_normal, *root])
 
@@ -573,8 +574,8 @@ def test_convexity_box_outer_edge_is_convex():
 
 def test_convexity_far_side_edge_is_convex_even_with_flipped_surface_sense():
     # 原实现把 PlaneParams 的根点当法向，x=-.02 那侧的外棱被判成 concave。
-    side = FakePlanarFace((-.02, -.01, -.01), (-.02, 0, .01), (-1, 0, 0), in_surface_sense=False)
-    bottom = FakePlanarFace((-.02, -.01, -.01), (.02, -.01, .01), (0, -1, 0), in_surface_sense=False)
+    side = FakePlanarFace((-.02, -.01, -.01), (-.02, 0, .01), (-1, 0, 0), in_surface_sense=True)
+    bottom = FakePlanarFace((-.02, -.01, -.01), (.02, -.01, .01), (0, -1, 0), in_surface_sense=True)
     edge = _edge_between((-.02, -.01, -.01), (-.02, -.01, .01), [side, bottom])
     assert sw_edge_select.describe_convexity(edge) == "convex"
 

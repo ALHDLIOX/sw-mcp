@@ -238,7 +238,9 @@ def _face_outward_plane_normal(face):
     """@brief 平面的外法向（指向材料外）；非平面返回 None。
 
     ISurface::PlaneParams 前三项是法向、后三项是根点；面法向和曲面法向
-    可能相反，用 IFace2::FaceInSurfaceSense 校正。
+    可能相反，用 IFace2::FaceInSurfaceSense 校正。318（SW2024）实测：
+    它返回 True 时面法向与曲面法向相反（与 sw_review 把 True 的圆柱面
+    记为内孔壁一致），按字面理解会把所有外棱判成凹边。
     """
     surface = get_com_member(face, "GetSurface")
     if surface is None or not get_com_member(surface, "IsPlane"):
@@ -249,7 +251,7 @@ def _face_outward_plane_normal(face):
     normal = _normalize([float(value) for value in params[:3]])
     if normal is None:
         return None
-    if not bool(get_com_member(face, "FaceInSurfaceSense")):
+    if bool(get_com_member(face, "FaceInSurfaceSense")):
         normal = tuple(-component for component in normal)
     return normal
 
