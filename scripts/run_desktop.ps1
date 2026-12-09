@@ -1,10 +1,7 @@
 ﻿<#
-用法：scripts\run_desktop.ps1 -Script <路径> [-TimeoutSec 600] [-Python <pythonw 路径>]
-在桌面会话（会话 1，ssh 在会话 0 看不到 SolidWorks）里跑脚本，等完成并回传日志。
-被跑脚本约定：在脚本同目录写 <名>.log（输出）和 <名>.flag（结束时最后写，内容不限）。
-超时退出码 2（脚本不存在 1），不杀进程。
-坑：任务命令一律加引号且写进 .bat（schtasks /TR 超 261 字符被截断，路径含空格会被截成 C:\Program）；
-    ssh 里 schtasks /Create 可能不报错也建不出任务，这里用 Register-ScheduledTask（Interactive）并查询核对。
+用法：scripts\run_desktop.ps1 -Script <路径> [-TimeoutSec 600] [-Python <pythonw 路径>]，在桌面会话（会话 1）里跑脚本，等结束并回传日志。
+完成信号：被跑脚本在同目录写 <名>.log（输出），结束时最后写 <名>.flag；本脚本等任务结束后再读 flag。
+退出码：脚本自己的退出码；超时 2（不杀进程、保留任务，别重试）；脚本已退出但没写 flag 3；脚本不存在 1；上次同名任务还在跑 4。
 #>
 param(
     [Parameter(Mandatory)][string]$Script,
@@ -13,46 +10,59 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-if (-not (Test-Path -LiteralPath $Script)) { [Console]::Error.WriteLine("脚本不存在: $Script"); exit 1 }
+function Fail($msg, $code) { [Console]::Error.WriteLine($msg); exit $code }
+if (-not (Test-Path -LiteralPath $Script)) { Fail "脚本不存在: $Script" 1 }
 $Script = (Resolve-Path -LiteralPath $Script).Path
 $dir = Split-Path $Script -Parent
 $name = [IO.Path]::GetFileNameWithoutExtension($Script)
 $log = Join-Path $dir "$name.log"
 $flag = Join-Path $dir "$name.flag"
-$bat = Join-Path $dir "$name.run.bat"
-$task = "run_desktop_$name"
+$sha = [Security.Cryptography.SHA1]::Create()
+$hash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Script.ToLowerInvariant()))[0..3] | ForEach-Object { $_.ToString('x2') })
+$task = "run_desktop_${name}_$hash"
 
-if (-not $Python) {
-    $cmd = Get-Command pythonw.exe, python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { $Python = $cmd.Source }
+if ($Script -like '*.ps1') { $exe = 'powershell.exe'; $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$Script`"" }
+else {
+    if (-not $Python) {
+        $cmd = Get-Command pythonw.exe, python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { $Python = $cmd.Source } else { Fail '找不到 pythonw/python，请用 -Python 指定' 1 }
+    }
+    $exe = $Python; $arg = "`"$Script`""
 }
-if ($Script -like '*.ps1') { $line = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$Script`"" }
-elseif (-not $Python) { [Console]::Error.WriteLine('找不到 pythonw/python，请用 -Python 指定'); exit 1 }
-else { $line = "`"$Python`" `"$Script`"" }
 
-Remove-Item -LiteralPath $flag, $log -Force -ErrorAction SilentlyContinue
-Set-Content -LiteralPath $bat -Value "@echo off`r`n$line" -Encoding ASCII
-$ok = $false
+$old = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+if ($old -and $old.State -eq 'Running') { Fail "任务 $task 上次还在跑，别重试" 4 }
+foreach ($f in $flag, $log) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+
+$code = 0
 try {
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $act = New-ScheduledTaskAction -Execute $bat
-    $prin = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $act = New-ScheduledTaskAction -Execute $exe -Argument $arg -WorkingDirectory $dir
+    $prin = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $task -Action $act -Principal $prin -Force | Out-Null
     if (-not (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) { throw "计划任务 $task 没建出来" }
     Start-ScheduledTask -TaskName $task
     $end = (Get-Date).AddSeconds($TimeoutSec)
-    while ((Get-Date) -lt $end) {
-        if (Test-Path -LiteralPath $flag) { $ok = $true; break }
-        Start-Sleep -Seconds 2
+    $code = 2
+    while ($true) {
+        $running = (Get-ScheduledTask -TaskName $task).State -eq 'Running'
+        $last = (Get-ScheduledTaskInfo -TaskName $task).LastTaskResult
+        if (-not $running -and $last -ne 267011) {   # 267011 = 还没跑过
+            if (Test-Path -LiteralPath $flag) { $code = $last } else { $code = 3; [Console]::Error.WriteLine('脚本已退出但没写 flag') }
+            break
+        }
+        $left = ($end - (Get-Date)).TotalSeconds
+        if ($left -le 0) { [Console]::Error.WriteLine("超时 ${TimeoutSec}s：脚本可能还在跑，没有杀进程"); break }
+        Start-Sleep -Milliseconds ([Math]::Min(2, $left) * 1000)
     }
 } finally {
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $bat -Force -ErrorAction SilentlyContinue
+    if ($code -eq 2) { [Console]::Error.WriteLine("任务 $task 保留（脚本还在跑），下次启动会据此拦截") }
+    else { try { Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction Stop }
+    catch { [Console]::Error.WriteLine("任务没注销，请手动删: $task") } }
 }
-if (Test-Path -LiteralPath $log) {
-    Get-Content -LiteralPath $log -Encoding UTF8
-}
-Write-Output "flag: $ok"
-$sw = Get-Process SLDWORKS -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($sw) { Write-Output ("SLDWORKS 内存: {0:N2} GB, 响应: {1}" -f ($sw.WorkingSet64 / 1GB), $sw.Responding) }
-if (-not $ok) { [Console]::Error.WriteLine("超时 ${TimeoutSec}s：脚本可能还在跑，没有杀进程"); exit 2 }
+if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Encoding UTF8 }
+Write-Output "flag: $(Test-Path -LiteralPath $flag)"
+try {
+    $sw = Get-Process SLDWORKS -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($sw) { Write-Output ("SLDWORKS 内存: {0:N2} GB, 响应: {1}" -f ($sw.WorkingSet64 / 1GB), $sw.Responding) }
+} catch {}
+exit $code
