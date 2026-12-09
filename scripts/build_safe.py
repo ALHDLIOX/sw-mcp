@@ -29,18 +29,14 @@ def staged_rebuild(
 ) -> StagedRebuildResult:
     """先构建并验证同目录临时文件，通过后才执行替换。
 
-    build_fn 接收临时 Path 并将模型保存到该路径，verify_fn 接收同一路径
-    并返回 (ok, reasons)。临时路径已存在或被另一轮构建占用时返回
-    build_failed。进程异常退出后，可在确认构建已停止时移除残留的 .lock 目录。
-    keep_old 控制替换成功后是否保留旧件，now 可传入 datetime 固定备份时间。
-    closer 在验证后调用，默认连接现有 SolidWorks 会话并关闭已保存的文档。
+    build_fn 写入临时 Path，verify_fn 返回 (ok, reasons)。
+    keep_old 控制是否保留旧件，now 接受 datetime，closer 默认关闭当前
+    SolidWorks 会话中已保存的文档。
 
-    replacer 可传入调用方封装的 ReplaceReferencedDocument。它接收
-    (final_path, tmp_path)，接管整个替换步骤和引用更新。本函数在该模式下
-    保留两个路径上的文件，也不创建或删除备份。回调返回 False 表示失败，
-    回调须负责撤销自身的部分修改。
+    replacer(final_path, tmp_path) 可封装 ReplaceReferencedDocument，接管
+    替换和回滚。返回 False 表示失败。
 
-    返回 StagedRebuildResult。失败时保留临时文件，old_backup 指明仍在的备份。
+    返回 StagedRebuildResult。失败时保留已有临时文件及备份。
     """
     final_path = Path(final_path)
     tmp_path = final_path.with_name(f"{final_path.stem}__new{final_path.suffix}")
