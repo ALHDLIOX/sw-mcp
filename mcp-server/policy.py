@@ -43,6 +43,7 @@ _READ: frozenset[str] = frozenset({
     "solidworks_validate_motion_study",
     "solidworks_inspect_native_geometry",
     "design_spec_validate",
+    "solidworks_list_documents",
 })
 
 _WRITE: frozenset[str] = frozenset({
@@ -96,6 +97,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform",
     "solidworks_exclude_reviewed_bodies",
+    "solidworks_activate_document",
 })
 
 # 覆盖或批量写入：一旦参数写错，损失是"已经覆盖的文件"而不是"多一个特征"。

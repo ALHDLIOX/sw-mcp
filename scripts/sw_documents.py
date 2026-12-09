@@ -1,0 +1,163 @@
+"""已打开文档的枚举与切换激活。
+
+COM 调用都收口在本模块的小函数里，真机上属性/方法形态不确定的地方
+（标注“真机待验证”）可以在测试里注入替身，也方便真机验证时单点修正。
+"""
+from __future__ import annotations
+
+import posixpath
+from typing import Any, Callable, Dict, List, Optional
+
+_UNSET = object()
+
+
+def get_com_member(obj, name, default=_UNSET):
+    """属性/方法两种形态都兼容地读取 COM 成员。
+
+    不直接复用 sw_connect.get_com_member：后者所在模块导入时要装 pywin32，
+    会让本模块无法在非 Windows 上离线测试。真机待验证：dynamic.Dispatch 下
+    成员为属性时直接取值，为方法时调用。
+    """
+    try:
+        member = getattr(obj, name)
+    except AttributeError:
+        if default is not _UNSET:
+            return default
+        raise
+    return member() if callable(member) else member
+
+
+class DocumentNotOpenError(RuntimeError):
+    """目标文档未打开，且调用方没有允许自动打开。"""
+
+
+class ActivationMismatchError(RuntimeError):
+    """ActivateDoc3 之后回读的活动文档与目标不一致。"""
+
+
+def normalize_path(path: Any) -> str:
+    """统一分隔符、折叠 ``.``/``..``、不分大小写，用于路径比较。空值返回空串。"""
+    if not path:
+        return ""
+    text = str(path).strip().replace("\\", "/")
+    return posixpath.normpath(text).casefold() if text else ""
+
+
+# ---- 可注入的 COM 小函数（真机待验证） -------------------------------------
+
+def read_open_documents(sw) -> List[Any]:
+    """返回已打开文档对象列表。
+
+    真机待验证：``GetDocuments`` 在 dynamic.Dispatch 下是属性还是方法
+    （get_com_member 两种都兼容），无文档时可能返回 None。
+    """
+    return list(get_com_member(sw, "GetDocuments", None) or ())
+
+
+def read_active_document(sw) -> Optional[Any]:
+    """返回当前活动文档，没有则 None。真机待验证：``ActiveDoc`` 属性/方法形态。"""
+    return get_com_member(sw, "ActiveDoc", default=None)
+
+
+def read_save_flag(model) -> bool:
+    """文档是否有未保存修改。真机待验证：``GetSaveFlag`` 的返回值与属性/方法形态。"""
+    return bool(get_com_member(model, "GetSaveFlag"))
+
+
+def read_read_only(model) -> bool:
+    """文档是否只读。真机待验证：``IsOpenedReadOnly`` 的属性/方法形态。"""
+    return bool(get_com_member(model, "IsOpenedReadOnly", False))
+
+
+def activate_by_title(sw, title: str) -> Any:
+    """按标题调用 ``ActivateDoc3``，返回其原始返回值。
+
+    真机待验证：``ActivateDoc3(Name, UseUserPreferences, Option, Errors)`` 的 by-ref
+    ``Errors`` 参数在 dynamic.Dispatch 下是否需要 VARIANT 包装；
+    Option 取 swRebuildOnActivation_e.swDontRebuildActiveDoc(=1)。
+    """
+    return sw.ActivateDoc3(title, True, 1, None)
+
+
+# ---- 对外函数 --------------------------------------------------------------
+
+def _describe(model, active_key: str) -> Dict[str, Any]:
+    path = str(get_com_member(model, "GetPathName") or "")
+    return {
+        "title": str(get_com_member(model, "GetTitle") or ""),
+        "path": path,
+        "type": get_com_member(model, "GetType"),
+        "dirty": read_save_flag(model),
+        "read_only": read_read_only(model),
+        "_key": normalize_path(path) or active_key,
+    }
+
+
+def list_documents(sw, *, documents: Callable = read_open_documents,
+                   active: Callable = read_active_document) -> Dict[str, Any]:
+    """列出已打开文档，并标出活动文档。
+
+    未保存的新文档没有路径，用标题区分（active 以对象标题比对）。
+    """
+    active_model = active(sw)
+    active_title = str(get_com_member(active_model, "GetTitle") or "") if active_model is not None else ""
+    active_path = str(get_com_member(active_model, "GetPathName") or "") if active_model is not None else ""
+    items: List[Dict[str, Any]] = []
+    for model in documents(sw):
+        info = _describe(model, "")
+        info.pop("_key")
+        if active_model is not None:
+            if info["path"] or active_path:
+                info["active"] = normalize_path(info["path"]) == normalize_path(active_path)
+            else:
+                info["active"] = info["title"] == active_title
+        else:
+            info["active"] = False
+        items.append(info)
+    return {"documents": items, "active_path": active_path if active_model is not None else None}
+
+
+def activate_document(sw, path: str, *, open_if_needed: bool = False,
+                      open_fn: Optional[Callable[[Any, str], Any]] = None,
+                      documents: Callable = read_open_documents,
+                      active: Callable = read_active_document,
+                      activate: Callable = activate_by_title) -> Dict[str, Any]:
+    """把已打开文档切到前台，并回读 ActiveDoc 路径核对。
+
+    - 已打开：``ActivateDoc3``。
+    - 未打开且 ``open_if_needed`` 为假：抛 DocumentNotOpenError，列出已打开文档。
+    - 未打开且为真：用 ``open_fn(sw, path)``（现有 open_document）打开后再核对。
+    """
+    target = normalize_path(path)
+    if not target:
+        raise ValueError("path 不能为空")
+    found = _find(documents(sw), target)
+    opened = False
+    if found is None:
+        if not open_if_needed:
+            listing = list_documents(sw, documents=documents, active=active)["documents"]
+            names = ", ".join(d["path"] or d["title"] for d in listing) or "（无）"
+            raise DocumentNotOpenError(f"文档未打开: {path}。已打开文档: {names}")
+        if open_fn is None:
+            raise ValueError("open_if_needed 需要提供 open_fn")
+        open_fn(sw, path)
+        opened = True
+        found = _find(documents(sw), target)
+        if found is None:
+            raise ActivationMismatchError(f"打开后仍未在已打开文档中找到: {path}")
+    title = str(get_com_member(found, "GetTitle") or "")
+    activate(sw, title)
+    now = active(sw)
+    now_path = str(get_com_member(now, "GetPathName") or "") if now is not None else ""
+    if normalize_path(now_path) != target:
+        raise ActivationMismatchError(
+            f"激活后活动文档与目标不符: 期望 {path}，实际 {now_path or '（无活动文档）'}"
+        )
+    return {"status": "ok", "activated_path": now_path, "title": title, "opened": opened}
+
+
+def _find(models: List[Any], target: str) -> Optional[Any]:
+    for model in models:
+        if normalize_path(get_com_member(model, "GetPathName")) == target:
+            return model
+    return None
