@@ -1,0 +1,355 @@
+import struct
+
+import pytest
+
+from scripts.fillet_edges import (FilletRollbackError, enumerate_intersection_edges,
+                                  fillet_edge_groups, fillet_selected, select_edges)
+
+
+@pytest.fixture(autouse=True)
+def _stub_sw_connect(monkeypatch):
+    """sw_edge_select 顶部会导入 sw_connect（缺 pywin32 时会尝试安装），测试里换成桩，用真实的 _curve_span。"""
+    import sys
+    import types
+    stub = types.ModuleType("scripts.sw_connect")
+    stub.get_com_member = gm
+    stub.create_empty_dispatch_variant = lambda: None
+    monkeypatch.setitem(sys.modules, "scripts.sw_connect", stub)
+    monkeypatch.setattr(sys.modules["scripts"], "sw_connect", stub, raising=False)
+    monkeypatch.delitem(sys.modules, "scripts.sw_edge_select", raising=False)
+
+
+def gm(obj, name, *args):
+    v = getattr(obj, name)
+    return v(*args) if callable(v) else v
+
+
+class Curve:
+    def __init__(self, mid):
+        self.mid = mid
+
+    def Evaluate(self, t):
+        return tuple(v / 1000 for v in self.mid)
+
+
+class Surface:
+    def __init__(self, d, axis):
+        self.IsCylinder = True
+        self.CylinderParams = (0, 0, 0) + axis + (d / 2000,)
+
+
+class Face:
+    def __init__(self, d, axis, plane=False):
+        self.surface = Surface(d, axis)
+        if plane:
+            self.surface.IsCylinder = False
+        self.edges = []
+
+    def GetSurface(self):
+        return self.surface
+
+    def GetEdges(self):
+        return list(self.edges)
+
+
+class Edge:
+    def __init__(self, mid, f1, f2):
+        self.mid, self.faces = mid, (f1, f2)
+        f1.edges.append(self)
+        f2.edges.append(self)
+
+    def GetTwoAdjacentFaces2(self):
+        return self.faces
+
+    def GetCurveParams2(self):
+        sense = struct.unpack("<d", struct.pack("<ii", 0, 1))[0]
+        return (0,) * 6 + (0.0, 1.0, 0.0, 0.0, sense)
+
+    def GetCurve(self):
+        return Curve(self.mid)
+
+    def Select4(self, append, data):
+        self.part.selected.append(self.mid)
+
+
+class Body:
+    def __init__(self, faces):
+        self.faces = faces
+
+    def GetFaces(self):
+        return self.faces
+
+
+class Part:
+    def __init__(self, bodies):
+        self.bodies = bodies
+        self.selected = []
+        self.FeatureManager = type("FM", (), {"EnableFeatureTree": True})()
+
+    def GetBodies2(self, a, b):
+        return self.bodies
+
+
+def build(diam_pairs):
+    """diam_pairs: [(mid, d1, axis1, d2, axis2)]，每条棱一对面。"""
+    faces, edges = [], []
+    for mid, d1, a1, d2, a2 in diam_pairs:
+        f1, f2 = Face(d1, a1), Face(d2, a2)
+        faces += [f1, f2]
+        edges.append(Edge(mid, f1, f2))
+    return Part([Body(faces)]), edges
+
+
+X, Y, Z = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+
+
+def test_enumerate_dedup_and_filters():
+    part, edges = build([
+        ((1.0, 2.0, 3.0), 19, X, 15.748, Y),      # 两个面各取一次，只算一条
+        ((4.0, 5.0, 6.0), 19, X, 19, X),          # 同向：不算
+        ((7.0, 8.0, 9.0), 19, X, 25, Y),          # 另一侧非目标直径：不算
+        ((1.3, 2.0, 3.0), 39.878, Z, 19, Y),
+    ])
+    out = enumerate_intersection_edges(part, (15.748, 19, 39.878), get_member=gm)
+    keys = [k for _e, k in out]
+    assert len(keys) == len(set(keys)) == 2
+    assert (1.0, 2.0, 3.0) in keys and (4.0, 5.0, 6.0) not in keys and (7.0, 8.0, 9.0) not in keys
+
+
+class Feat:
+    Name = ""
+
+
+def run(part, keys, bad, **kw):
+    """bad: 含这些 key 之一的组倒角失败。select_fn 返回 len(keys)。"""
+    cur = {}
+    log = []
+
+    def select_fn(p, ks, edges=None, **kw):
+        cur["ks"] = list(ks)
+        return len(ks)
+
+    def fillet_fn(p, r):
+        log.append(list(cur["ks"]))
+        return None if set(cur["ks"]) & set(bad) else Feat()
+
+    res = fillet_edge_groups(part, keys, kw.pop("radii", (2.0,)), fillet_fn=fillet_fn,
+                             select_fn=select_fn, say=lambda *a: None, **kw)
+    return res, log
+
+
+def test_bisect_records_single_failures():
+    keys = [(float(i), 0.0, 0.0) for i in range(42)]
+    part = Part([])
+    # 倒成功后棱“消失”：枚举返回尚未倒掉的
+    done = set()
+    res, log = run(part, keys, bad=[keys[5]], enumerate_fn=lambda p: [(object(), k) for k in keys if k != keys[5] and k not in done] + [(object(), keys[5])])
+    assert res["failed"][2.0] == [keys[5]]
+    assert log[0] == keys                       # 先整组试
+    assert res["features"] >= 2
+    assert [keys[5]] in log                     # 拆到单条
+
+
+def test_selection_count_mismatch_re_enumerates():
+    keys = [(1.0, 0, 0), (2.0, 0, 0)]
+    part = Part([])
+    calls = {"enum": 0, "obj": 0}
+    edge_objs = {k: object() for k in keys}
+
+    def enum(p):
+        calls["enum"] += 1
+        return [(edge_objs[k], k) for k in keys]
+
+    def select_fn(p, ks, edges=None, **kw):
+        if edges is None:
+            return 0                            # 按坐标选不中
+        calls["obj"] += 1
+        return len(ks)
+
+    res = fillet_edge_groups(part, keys, (2.0,), enumerate_fn=enum, select_fn=select_fn,
+                             fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
+    assert calls["obj"] == 1 and res["features"] == 1
+    assert calls["enum"] >= 1
+
+
+def test_feature_tree_restored_on_exception():
+    part = Part([])
+
+    def boom(p, ks, edges=None, **kw):
+        raise RuntimeError("x")
+
+    try:
+        fillet_edge_groups(part, [(1.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                           select_fn=boom, fillet_fn=lambda p, r: None, say=lambda *a: None)
+    except RuntimeError:
+        pass
+    assert part.FeatureManager.EnableFeatureTree is True
+
+
+def test_feature_name_and_tree_off_during():
+    part = Part([])
+    seen = []
+    feats = []
+
+    def fillet_fn(p, r):
+        seen.append(p.FeatureManager.EnableFeatureTree)
+        f = Feat()
+        feats.append(f)
+        return f
+
+    res = fillet_edge_groups(part, [(1.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                             select_fn=lambda p, ks, edges=None, **kw: len(ks), fillet_fn=fillet_fn,
+                             say=lambda *a: None)
+    assert seen == [False] and feats[0].Name == "圆角_相贯棱_R2_01"
+    assert res["remaining"] == 0
+
+
+def test_small_volume_change_still_succeeds():
+    vols = iter([1.0e-3, 1.0e-3 - 0.05e-9])      # m³，只变 0.05 mm³
+
+    class FM:
+        def FeatureFillet(self, *a):
+            return Feat()
+
+    part = Part([object()])
+    part.FeatureManager = FM()
+    assert fillet_selected(part, 2.0, volume_fn=lambda p: next(vols), get_member=gm) is not None
+
+
+def test_tree_originally_off_stays_off():
+    part = Part([])
+    part.FeatureManager.EnableFeatureTree = False
+    fillet_edge_groups(part, [(1.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                       select_fn=lambda p, ks, edges=None, **kw: len(ks),
+                       fillet_fn=lambda p, r: Feat(), say=lambda *a: None)
+    assert part.FeatureManager.EnableFeatureTree is False
+
+
+class SelMgr:
+    def __init__(self, picked):
+        self.picked = picked
+
+    def GetSelectedObjectCount2(self, mark):
+        return len(self.picked)
+
+    def GetSelectedObject6(self, i, mark):
+        return self.picked[i - 1]
+
+
+class SelPart(Part):
+    def __init__(self, picked):
+        super().__init__([])
+        self.SelectionManager = SelMgr(picked)
+        self.Extension = type("E", (), {"SelectByID2": lambda *a: True})()
+
+    def ClearSelection2(self, x):
+        pass
+
+
+def test_equal_count_wrong_edge_detected():
+    f1, f2 = Face(19, X), Face(19, Y)
+    wrong = Edge((9.0, 9.0, 9.0), f1, f2)
+    part = SelPart([wrong])
+    n = select_edges(part, [(1.0, 2.0, 3.0)], mids={(1.0, 2.0, 3.0): (1.02, 2.0, 3.0)},
+                     nodisp=lambda: None, get_member=gm)
+    assert n == -1
+    right = Edge((1.02, 2.0, 3.0), f1, f2)
+    part = SelPart([right])
+    assert select_edges(part, [(1.0, 2.0, 3.0)], mids={(1.0, 2.0, 3.0): (1.02, 2.0, 3.0)},
+                        nodisp=lambda: None, get_member=gm) == 1
+
+
+class FF(Feat):
+    def __init__(self, sel_ok=True):
+        self.sel_ok = sel_ok
+
+    def Select2(self, a, b):
+        return self.sel_ok
+
+
+class FPart(Part):
+    def __init__(self, bodies, feat, delete_ok=True):
+        super().__init__(bodies)
+        self.deleted = False
+        feature = feat
+        self.FeatureManager = type("FM", (), {"EnableFeatureTree": True,
+                                              "FeatureFillet": lambda *a: feature})()
+        part = self
+
+        class Ext:
+            def DeleteSelection2(self, o):
+                part.deleted = True
+                return delete_ok
+        self.Extension = Ext()
+
+    def ClearSelection2(self, x):
+        pass
+
+
+def test_rollback_failure_stops():
+    for feat, delete_ok in ((FF(sel_ok=False), True), (FF(), False)):
+        part = FPart([object()], feat, delete_ok)
+        with pytest.raises(FilletRollbackError):
+            fillet_selected(part, 2.0, volume_fn=lambda p: 1.0, get_member=gm)
+    # 经 fillet_edge_groups 时也不继续二分
+    calls = []
+    part = FPart([object()], FF(), delete_ok=False)
+
+    def fn(p, r):
+        calls.append(1)
+        return fillet_selected(p, r, volume_fn=lambda q: 1.0, get_member=gm)
+
+    with pytest.raises(FilletRollbackError):
+        fillet_edge_groups(part, [(1.0, 0, 0), (2.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                           select_fn=lambda p, ks, edges=None, **kw: len(ks), fillet_fn=fn,
+                           say=lambda *a: None)
+    assert len(calls) == 1 and part.FeatureManager.EnableFeatureTree is True
+
+
+def test_multi_body_part_keeps_valid_feature():
+    vols = iter([1.0, 0.9])
+    part = FPart([object(), object()], FF())
+    f = fillet_selected(part, 2.0, volume_fn=lambda p: next(vols), get_member=gm)
+    assert f is not None and not part.deleted
+
+
+def test_same_cell_wrong_edge_detected():
+    f1, f2 = Face(19, X), Face(19, Y)
+    key = (1.0, 2.0, 3.0)
+    part = SelPart([Edge((1.04, 2.0, 3.0), f1, f2)])      # 同一 0.1 格，但差 0.03 mm
+    assert select_edges(part, [key], mids={key: (1.01, 2.0, 3.0)}, nodisp=lambda: None,
+                        get_member=gm) == -1
+
+
+def test_tree_setter_raises_still_restored():
+    class FM:
+        _v = True
+
+        @property
+        def EnableFeatureTree(self):
+            return self._v
+
+        @EnableFeatureTree.setter
+        def EnableFeatureTree(self, v):
+            if v is False:
+                self._v = False
+                raise RuntimeError("setter")
+            self._v = v
+
+    part = Part([])
+    part.FeatureManager = FM()
+    fillet_edge_groups(part, [(1.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                       select_fn=lambda p, ks, edges=None, **kw: len(ks),
+                       fillet_fn=lambda p, r: Feat(), say=lambda *a: None)
+    assert part.FeatureManager.EnableFeatureTree is True
+
+
+def test_rollback_call_raises_wrapped():
+    part = FPart([object()], FF())
+
+    def boom(o):
+        raise OSError("com")
+    part.Extension.DeleteSelection2 = boom
+    with pytest.raises(FilletRollbackError) as ei:
+        fillet_selected(part, 2.0, volume_fn=lambda p: 1.0, get_member=gm)
+    assert isinstance(ei.value.__cause__, OSError)
