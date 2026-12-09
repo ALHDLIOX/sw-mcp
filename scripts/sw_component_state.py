@@ -97,9 +97,8 @@ class ComponentOps:
             self.set_hidden = set_hidden
         if self.set_suppressed is None:
             def set_suppressed(comp: Any, suppressed: bool) -> None:
-                state = SW_COMPONENT_SUPPRESSED if suppressed else SW_COMPONENT_FULLY_RESOLVED
-                if comp.SetSuppression2(state) is False:
-                    raise RuntimeError("SetSuppression2 返回失败")
+                # 返回值是 swSuppressionError_e 整数，不当成功标志；成败由调用方回读核对
+                comp.SetSuppression2(SW_COMPONENT_SUPPRESSED if suppressed else SW_COMPONENT_FULLY_RESOLVED)
             self.set_suppressed = set_suppressed
         if self.rebuild is None:
             self.rebuild = lambda asm: _member(asm, "EditRebuild3")
@@ -241,17 +240,51 @@ def set_component_state(sw: Any, asm: Any, ops: ComponentOps, component: str,
         if (suppressed if suppressed is not None else before["suppressed"]):
             raise RuntimeError("组件处于压缩状态，不能改变换；请同时给 suppressed=false。")
 
-    if suppressed is not None and suppressed != before["suppressed"]:
-        ops.set_suppressed(target, suppressed)
-        target = find_component_exact(asm, component)  # 解压后对象可能失效，重新取
-    if hidden is not None and hidden != before["hidden"]:
-        ops.set_hidden(asm, target, hidden)
+    applied: List[Any] = []  # 本次已生效的显隐/压缩改动，失败时按相反顺序回滚
 
-    if xyz_mm is not None:
-        _apply_transform(sw, asm, ops, target, before, [float(v) for v in xyz_mm],
-                         normalize_rot3x3(rot3x3) if rot3x3 is not None else None)
+    def rollback() -> str:
+        notes = []
+        for kind, old in reversed(applied):
+            try:
+                cur = find_component_exact(asm, component)
+                if kind == "hidden":
+                    ops.set_hidden(asm, cur, old)
+                else:
+                    ops.set_suppressed(cur, old)
+            except Exception as rb_exc:
+                notes.append(f"{kind} 回滚失败: {rb_exc}")
+        if not applied:
+            return ""
+        return "；".join(notes) if notes else "已回滚本次的显隐/压缩改动"
+
+    try:
+        if suppressed is not None and suppressed != before["suppressed"]:
+            ops.set_suppressed(target, suppressed)
+            applied.append(("suppressed", before["suppressed"]))
+            target = find_component_exact(asm, component)  # 解压后对象可能失效，重新取
+            got = bool(_member(target, "IsSuppressed"))
+            if got != suppressed:
+                raise RuntimeError(f"压缩状态回读不符: 期望 {suppressed} 实际 {got}")
+        if hidden is not None and hidden != before["hidden"]:
+            ops.set_hidden(asm, target, hidden)
+            applied.append(("hidden", before["hidden"]))
+            got_hidden = read_component_state(target, ops)["hidden"]
+            if got_hidden is not None and got_hidden != hidden:
+                raise RuntimeError(f"隐藏状态回读不符: 期望 {hidden} 实际 {got_hidden}")
+        if xyz_mm is not None:
+            _apply_transform(sw, asm, ops, target, before, [float(v) for v in xyz_mm],
+                             normalize_rot3x3(rot3x3) if rot3x3 is not None else None)
+    except FixedRestoreError:
+        raise  # 变换已生效，不回滚其它改动
+    except Exception as exc:
+        note = rollback()
+        raise RuntimeError(f"{exc}" + (f"（{note}）" if note else "")) from exc
 
     return {"component": component, "before": before, "after": read_component_state(target, ops)}
+
+
+class FixedRestoreError(RuntimeError):
+    """变换已生效，但没能把组件重新固定。"""
 
 
 def _apply_transform(sw: Any, asm: Any, ops: ComponentOps, target: Any, before: Dict[str, Any],
@@ -278,11 +311,16 @@ def _apply_transform(sw: Any, asm: Any, ops: ComponentOps, target: Any, before: 
             _check_transform(target, original)
         except Exception as restore_exc:
             failure = RuntimeError(f"{exc}；且恢复原变换失败: {restore_exc}")
-    finally:
-        if was_fixed:
-            try:
-                ops.set_fixed(asm, target, True)
-            except Exception as fix_exc:
-                failure = RuntimeError(f"{failure or '变换已设置'}；恢复 Fixed 失败: {fix_exc}")
+    fix_failure: Optional[Exception] = None
+    if was_fixed:
+        try:
+            ops.set_fixed(asm, target, True)
+        except Exception as fix_exc:
+            fix_failure = fix_exc
     if failure is not None:
-        raise RuntimeError(f"设置变换失败，已尝试恢复原值: {failure}") from failure
+        text = f"设置变换失败，已尝试恢复原变换: {failure}"
+        if fix_failure is not None:
+            text += f"；恢复 Fixed 失败，组件当前浮动: {fix_failure}"
+        raise RuntimeError(text) from failure
+    if fix_failure is not None:
+        raise FixedRestoreError(f"变换已生效，但未能恢复 Fixed，组件当前浮动: {fix_failure}") from fix_failure

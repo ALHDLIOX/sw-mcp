@@ -959,7 +959,7 @@ class SolidWorksSetComponentStateInput(BaseInput):
     xyz_mm: Optional[list[float]] = Field(default=None, min_length=3, max_length=3, description="New translation in mm.")
     rot3x3: Optional[list[float]] = Field(
         default=None, min_length=9, max_length=9,
-        description="Row-major 3x3 rotation; omitted = keep current. Read back with 1e-6 tolerance, give exact values.")
+        description="Same convention as list_components rot3x3 (SolidWorks ArrayData[0:9], row i = component axis i in assembly coords; transpose of the usual column-vector R). Omitted = keep current. Read back with 1e-6 tolerance, give exact values.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
     @model_validator(mode="after")

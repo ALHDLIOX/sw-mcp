@@ -177,3 +177,75 @@ def test_tools_registered_and_classified():
         server.SolidWorksSetComponentStateInput(component="A<1>")
     with pytest.raises(ValueError):
         server.SolidWorksSetComponentStateInput(component="A<1>", rot3x3=[1, 0, 0, 0, 1, 0, 0, 0, 1])
+
+
+def test_transform_failure_rolls_back_hidden_and_suppressed():
+    comp = FakeComponent("A<1>", suppressed=True)
+    ops, _ = make_ops(drift=1e-4)
+    with pytest.raises(RuntimeError, match="回读不符.*已回滚"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", hidden=True, suppressed=False,
+                               xyz_mm=[10, 0, 0])
+    assert comp.Visible == 1 and comp.IsSuppressed is True
+
+
+def test_hidden_and_suppressed_are_read_back():
+    comp = FakeComponent("A<1>")
+    ops, _ = make_ops()
+    ops.set_hidden = lambda asm, c, h: None  # 调用没生效
+    with pytest.raises(RuntimeError, match="隐藏状态回读不符"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", hidden=True)
+    comp2 = FakeComponent("B<1>")
+    ops.set_suppressed = lambda c, s: None
+    with pytest.raises(RuntimeError, match="压缩状态回读不符"):
+        cs.set_component_state(None, FakeAsm([comp2]), ops, "B<1>", suppressed=True)
+
+
+def test_fixed_restore_failure_after_successful_transform():
+    comp = FakeComponent("A<1>", fixed=True)
+    ops, _ = make_ops()
+    plain = ops.set_fixed
+
+    def set_fixed(asm, c, fixed):
+        if fixed:
+            raise RuntimeError("boom")
+        plain(asm, c, fixed)
+
+    ops.set_fixed = set_fixed
+    with pytest.raises(RuntimeError, match="变换已生效，但未能恢复 Fixed"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", xyz_mm=[7, 0, 0])
+    assert comp.Transform2.ArrayData[9] == pytest.approx(0.007)
+
+
+def test_restore_original_failure_is_reported_with_fixed_failure():
+    comp = FakeComponent("A<1>", fixed=True)
+    ops, _ = make_ops(drift=1e-4)
+    first = ops.apply_transform
+    calls = {"n": 0}
+
+    def apply_transform(c, t):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("restore boom")
+        first(c, t)
+
+    ops.apply_transform = apply_transform
+    ops.set_fixed = lambda asm, c, fixed: (_ for _ in ()).throw(RuntimeError("fix boom")) if fixed else None
+    with pytest.raises(RuntimeError) as err:
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", xyz_mm=[10, 0, 0])
+    text = str(err.value)
+    assert "恢复原变换失败: restore boom" in text and "恢复 Fixed 失败，组件当前浮动: fix boom" in text
+
+
+def test_component_state_target_rejects_other_assembly_when_bound(monkeypatch):
+    import server
+
+    active = FakeAsm([])
+    active.GetPathName = "C:/work/a.SLDASM"
+    monkeypatch.setattr(server, "has_bound_document", lambda: True)
+    monkeypatch.setattr(server, "_active_model_required", lambda: (object(), active))
+    monkeypatch.setattr(server, "get_com_member", lambda obj, name: getattr(obj, name), raising=False)
+    bad = server.SolidWorksListComponentsInput(assembly_path="C:/work/b.SLDASM")
+    with pytest.raises(RuntimeError, match="已绑定文档"):
+        server._component_state_target(bad)
+    good = server.SolidWorksListComponentsInput(assembly_path="C:/work/a.SLDASM")
+    assert server._component_state_target(good)[1] is active
