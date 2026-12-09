@@ -1,0 +1,288 @@
+"""装配体组件状态：列出组件、改显隐 / 压缩 / 位置（issue #7）。
+
+本模块不依赖 pywin32，COM 对象一律按“属性或方法都可能”的方式读取；
+凡未在真机验证过的 COM 调用都集中在 ``ComponentOps`` 的默认实现里，测试时可整体替换。
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+# 平移容差（mm）与旋转容差（矩阵元素绝对误差）
+TRANSLATION_TOL_MM = 1e-3
+ROTATION_TOL = 1e-6
+
+# swComponentSuppressionState_e：真机待验证
+SW_COMPONENT_SUPPRESSED = 0
+SW_COMPONENT_FULLY_RESOLVED = 2
+
+
+def _member(obj: Any, name: str, *args: Any) -> Any:
+    """读取 COM 成员：dynamic.Dispatch 下同一成员可能是属性也可能是方法。"""
+    member = getattr(obj, name)
+    if args:
+        return member(*args)
+    if not callable(member):
+        return member
+    try:
+        return member()
+    except Exception as exc:  # 属性被当成方法调用时 pywin32 报 Member not found
+        message = str(exc)
+        if "-2147352573" in message or "Member not found" in message or "找不到成员" in message:
+            return member
+        raise
+
+
+def _opt_member(obj: Any, name: str, default: Any = None) -> Any:
+    """读取可能不存在的成员；缺失返回默认值。"""
+    try:
+        return _member(obj, name)
+    except AttributeError:
+        return default
+
+
+def _select_component(asm: Any, component: Any) -> None:
+    """选中组件（真机待验证：Select4 / Extension.SelectByID2）。"""
+    asm.ClearSelection2(True)
+    if bool(component.Select4(False, None, False)):
+        return
+    name = _member(component, "Name2")
+    if not bool(asm.Extension.SelectByID2(name, "COMPONENT", 0, 0, 0, False, 0, None, 0)):
+        raise RuntimeError(f"无法选中组件: {name}")
+
+
+@dataclass
+class ComponentOps:
+    """会改动 SolidWorks 状态的 COM 调用；默认实现真机待验证，测试里整体替换。"""
+
+    # 返回当前是否固定。真机待验证：IComponent2.IsFixed（可能是方法或属性）
+    is_fixed: Callable[[Any], bool] = lambda comp: bool(_member(comp, "IsFixed"))
+    # 固定 / 取消固定。真机待验证：选中组件后 IAssemblyDoc.FixComponent / UnfixComponent
+    set_fixed: Callable[[Any, Any, bool], None] = None  # type: ignore[assignment]
+    # 构造 MathTransform。真机待验证：sw.GetMathUtility().CreateTransform(double[16])，需 VARIANT 数组
+    make_transform: Callable[[Any, Sequence[float]], Any] = None  # type: ignore[assignment]
+    # 赋值变换。真机待验证：component.Transform2 = MathTransform（属性赋值）
+    apply_transform: Callable[[Any, Any], None] = None  # type: ignore[assignment]
+    # 显隐。真机待验证：选中后 IAssemblyDoc.HideComponent2 / ShowComponent2
+    set_hidden: Callable[[Any, Any, bool], None] = None  # type: ignore[assignment]
+    # 压缩 / 解压。真机待验证：IComponent2.SetSuppression2(swComponentSuppressionState_e)
+    set_suppressed: Callable[[Any, bool], None] = None  # type: ignore[assignment]
+    # 重建。真机待验证：IModelDoc2.EditRebuild3
+    rebuild: Callable[[Any], None] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.set_fixed is None:
+            def set_fixed(asm: Any, comp: Any, fixed: bool) -> None:
+                _select_component(asm, comp)
+                _member(asm, "FixComponent" if fixed else "UnfixComponent")
+                asm.ClearSelection2(True)
+            self.set_fixed = set_fixed
+        if self.make_transform is None:
+            def make_transform(sw: Any, array16: Sequence[float]) -> Any:
+                import pythoncom  # noqa: PLC0415  仅真机路径需要
+                from win32com.client import VARIANT  # noqa: PLC0415
+                data = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, list(array16))
+                return _member(sw, "GetMathUtility").CreateTransform(data)
+            self.make_transform = make_transform
+        if self.apply_transform is None:
+            def apply_transform(comp: Any, transform: Any) -> None:
+                comp.Transform2 = transform
+            self.apply_transform = apply_transform
+        if self.set_hidden is None:
+            def set_hidden(asm: Any, comp: Any, hidden: bool) -> None:
+                _select_component(asm, comp)
+                _member(asm, "HideComponent2" if hidden else "ShowComponent2")
+                asm.ClearSelection2(True)
+            self.set_hidden = set_hidden
+        if self.set_suppressed is None:
+            def set_suppressed(comp: Any, suppressed: bool) -> None:
+                state = SW_COMPONENT_SUPPRESSED if suppressed else SW_COMPONENT_FULLY_RESOLVED
+                if comp.SetSuppression2(state) is False:
+                    raise RuntimeError("SetSuppression2 返回失败")
+            self.set_suppressed = set_suppressed
+        if self.rebuild is None:
+            self.rebuild = lambda asm: _member(asm, "EditRebuild3")
+
+
+def resolve_assembly(sw: Any, active_doc: Any, assembly_path: Optional[str]) -> Any:
+    """确定目标装配体：给了路径就必须已打开并以它为准（不激活），否则用当前激活文档。"""
+    if assembly_path:
+        model = sw.GetOpenDocumentByName(os.path.normpath(assembly_path))
+        if model is None:
+            raise RuntimeError(f"装配体未打开: {assembly_path}；请先 solidworks_open_document。")
+    else:
+        model = active_doc
+        if model is None:
+            raise RuntimeError("没有激活的文档。")
+    if int(_member(model, "GetType")) != 2:
+        raise RuntimeError("目标文档不是装配体 (.SLDASM)。")
+    return model
+
+
+def _transform_array(component: Any) -> List[float]:
+    """读 Transform2.ArrayData：[0:9] 旋转，[9:12] 平移（米），[12] 缩放。"""
+    transform = _member(component, "Transform2")
+    if transform is None:
+        raise RuntimeError("组件没有 Transform2（可能已压缩或不可读）。")
+    data = [float(v) for v in _member(transform, "ArrayData")]
+    if len(data) < 12:
+        raise RuntimeError(f"Transform2.ArrayData 长度异常: {len(data)}")
+    return data
+
+
+def read_component_state(component: Any, ops: ComponentOps) -> Dict[str, Any]:
+    """读单个组件状态。"""
+    visible = _opt_member(component, "Visible")
+    state: Dict[str, Any] = {
+        "name": _member(component, "Name2"),
+        "path": _opt_member(component, "GetPathName"),
+        "config": _opt_member(component, "ReferencedConfiguration"),  # 真机待验证
+        "suppressed": bool(_member(component, "IsSuppressed")),
+        "hidden": None if visible is None else int(visible) == 0,  # swComponentHidden=0，真机待验证
+        "fixed": None,
+        "xyz_mm": None,
+        "rot3x3": None,
+    }
+    try:
+        state["fixed"] = bool(ops.is_fixed(component))
+    except Exception:
+        pass
+    try:
+        data = _transform_array(component)
+        state["xyz_mm"] = [v * 1000.0 for v in data[9:12]]
+        state["rot3x3"] = data[:9]
+    except Exception:
+        pass  # 压缩组件没有变换
+    return state
+
+
+def _all_components(asm: Any, recursive: bool) -> List[Any]:
+    return list(_member(asm, "GetComponents", not recursive) or [])
+
+
+def list_components(asm: Any, ops: ComponentOps, name_filter: str = "", recursive: bool = False,
+                    limit: int = 200) -> Dict[str, Any]:
+    """列出组件；name_filter 为不区分大小写的子串，limit 截断并返回 truncated。"""
+    needle = (name_filter or "").lower()
+    matched = []
+    for comp in _all_components(asm, recursive):
+        if needle and needle not in str(_member(comp, "Name2")).lower():
+            continue
+        matched.append(comp)
+    shown = matched[:limit]
+    return {
+        "total": len(matched),
+        "returned": len(shown),
+        "truncated": len(matched) > limit,
+        "components": [read_component_state(c, ops) for c in shown],
+    }
+
+
+def find_component_exact(asm: Any, name: str) -> Any:
+    """按名字精确匹配（含子装配体内的组件）；找不到或多于一个都报错并列候选。"""
+    comps = _all_components(asm, recursive=True)
+    names = [str(_member(c, "Name2")) for c in comps]
+    hits = [c for c, n in zip(comps, names) if n == name]
+    if len(hits) == 1:
+        return hits[0]
+    low = name.lower()
+    candidates = [n for n in names if low in n.lower() or n.lower() in low][:20]
+    if not hits:
+        raise RuntimeError(f"未找到组件 {name!r}（需精确匹配）。候选: {candidates or names[:20]}")
+    raise RuntimeError(f"组件名 {name!r} 匹配到 {len(hits)} 个，无法确定。")
+
+
+def normalize_rot3x3(rot: Any) -> List[float]:
+    """接受 9 个数或 3x3 嵌套，返回按行展开的 9 个数。"""
+    flat: List[float] = []
+    for item in rot:
+        if isinstance(item, (list, tuple)):
+            flat.extend(float(v) for v in item)
+        else:
+            flat.append(float(item))
+    if len(flat) != 9:
+        raise ValueError("rot3x3 需要 9 个数（或 3x3）。")
+    return flat
+
+
+def _check_transform(component: Any, expected: Sequence[float]) -> None:
+    """回读核对变换；不符抛 RuntimeError。"""
+    got = _transform_array(component)
+    for i in range(9):
+        if abs(got[i] - expected[i]) > ROTATION_TOL:
+            raise RuntimeError(f"旋转回读不符: 第 {i} 项 期望 {expected[i]} 实际 {got[i]}（容差 {ROTATION_TOL}）")
+    for i in range(9, 12):
+        if abs(got[i] - expected[i]) * 1000.0 > TRANSLATION_TOL_MM:
+            raise RuntimeError(
+                f"平移回读不符: 第 {i - 9} 轴 期望 {expected[i] * 1000.0} mm 实际 {got[i] * 1000.0} mm"
+                f"（容差 {TRANSLATION_TOL_MM} mm）")
+
+
+def set_component_state(sw: Any, asm: Any, ops: ComponentOps, component: str,
+                        hidden: Optional[bool] = None, suppressed: Optional[bool] = None,
+                        xyz_mm: Optional[Sequence[float]] = None,
+                        rot3x3: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+    """改组件显隐 / 压缩 / 位置，返回改前改后状态。
+
+    变换流程：记下 Fixed → 必要时 Unfix → 设 Transform2 → 重建并回读核对 → 恢复 Fixed。
+    核对失败会尝试恢复原变换后报错。
+    """
+    if hidden is None and suppressed is None and xyz_mm is None:
+        raise ValueError("hidden / suppressed / transform 至少给一个。")
+    if xyz_mm is None and rot3x3 is not None:
+        raise ValueError("rot3x3 需要同时给 xyz_mm。")
+    target = find_component_exact(asm, component)
+    before = read_component_state(target, ops)
+
+    if xyz_mm is not None:
+        if len(xyz_mm) != 3:
+            raise ValueError("xyz_mm 需要 3 个数。")
+        if (suppressed if suppressed is not None else before["suppressed"]):
+            raise RuntimeError("组件处于压缩状态，不能改变换；请同时给 suppressed=false。")
+
+    if suppressed is not None and suppressed != before["suppressed"]:
+        ops.set_suppressed(target, suppressed)
+        target = find_component_exact(asm, component)  # 解压后对象可能失效，重新取
+    if hidden is not None and hidden != before["hidden"]:
+        ops.set_hidden(asm, target, hidden)
+
+    if xyz_mm is not None:
+        _apply_transform(sw, asm, ops, target, before, [float(v) for v in xyz_mm],
+                         normalize_rot3x3(rot3x3) if rot3x3 is not None else None)
+
+    return {"component": component, "before": before, "after": read_component_state(target, ops)}
+
+
+def _apply_transform(sw: Any, asm: Any, ops: ComponentOps, target: Any, before: Dict[str, Any],
+                     xyz_mm: List[float], rot: Optional[List[float]]) -> None:
+    original = _transform_array(target)
+    wanted = list(original)
+    if rot is not None:
+        wanted[:9] = rot
+    wanted[9:12] = [v / 1000.0 for v in xyz_mm]
+
+    was_fixed = bool(before["fixed"])
+    if was_fixed:
+        ops.set_fixed(asm, target, False)
+    failure: Optional[Exception] = None
+    try:
+        ops.apply_transform(target, ops.make_transform(sw, wanted))
+        ops.rebuild(asm)
+        _check_transform(target, wanted)
+    except Exception as exc:
+        failure = exc
+        try:  # 尝试恢复原变换
+            ops.apply_transform(target, ops.make_transform(sw, original))
+            ops.rebuild(asm)
+            _check_transform(target, original)
+        except Exception as restore_exc:
+            failure = RuntimeError(f"{exc}；且恢复原变换失败: {restore_exc}")
+    finally:
+        if was_fixed:
+            try:
+                ops.set_fixed(asm, target, True)
+            except Exception as fix_exc:
+                failure = RuntimeError(f"{failure or '变换已设置'}；恢复 Fixed 失败: {fix_exc}")
+    if failure is not None:
+        raise RuntimeError(f"设置变换失败，已尝试恢复原值: {failure}") from failure

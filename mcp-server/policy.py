@@ -44,6 +44,7 @@ _READ: frozenset[str] = frozenset({
     "solidworks_inspect_native_geometry",
     "design_spec_validate",
     "solidworks_list_documents",
+    "solidworks_list_components",
 })
 
 _WRITE: frozenset[str] = frozenset({
@@ -98,6 +99,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_replace_component_preserving_transform",
     "solidworks_exclude_reviewed_bodies",
     "solidworks_activate_document",
+    "solidworks_set_component_state",
 })
 
 # 覆盖或批量写入：一旦参数写错，损失是"已经覆盖的文件"而不是"多一个特征"。
@@ -149,6 +151,7 @@ _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_pack_and_go", "solidworks_review_active", "solidworks_create_hole_feature",
     "solidworks_add_rotary_motor", "solidworks_build_round_sweeps", "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",
+    "solidworks_set_component_state",
 })
 
 

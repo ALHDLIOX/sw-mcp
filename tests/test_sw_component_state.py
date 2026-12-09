@@ -1,0 +1,179 @@
+"""组件状态工具（issue #7）的离线测试：假 COM 对象，不连 SolidWorks。"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+for extra in (ROOT, ROOT / "mcp-server"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+
+from scripts import sw_component_state as cs  # noqa: E402
+import policy  # noqa: E402
+
+IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+
+class FakeTransform:
+    def __init__(self, data):
+        self.ArrayData = list(data)
+
+
+class FakeComponent:
+    def __init__(self, name, xyz_mm=(0.0, 0.0, 0.0), fixed=False, suppressed=False, hidden=False):
+        self.Name2 = name
+        self.GetPathName = f"C:/{name}.SLDPRT"
+        self.ReferencedConfiguration = "默认"
+        self.IsSuppressed = suppressed
+        self.Visible = 0 if hidden else 1
+        self.fixed = fixed
+        self._data = IDENTITY + [v / 1000.0 for v in xyz_mm] + [1.0]
+        self.Transform2 = FakeTransform(self._data)
+
+
+class FakeAsm:
+    def __init__(self, comps, doc_type=2):
+        self.comps = comps
+        self.doc_type = doc_type
+
+    def GetType(self):
+        return self.doc_type
+
+    def GetComponents(self, top_only):
+        return self.comps
+
+
+def make_ops(drift=None, fail_apply_for=None, log=None):
+    """假的 COM 调用；drift 让回读偏离设定值，模拟 SolidWorks 没吃下变换。"""
+    log = log if log is not None else []
+    state = {"calls": 0}
+
+    def set_fixed(asm, comp, fixed):
+        log.append(("fixed", fixed))
+        comp.fixed = fixed
+
+    def apply_transform(comp, transform):
+        state["calls"] += 1
+        data = list(transform.ArrayData)
+        # 只对第一次（新值）加偏差，恢复原值时如实写入
+        if drift and state["calls"] == 1:
+            data = [v + drift for v in data]
+        comp.Transform2 = FakeTransform(data)
+        log.append(("apply", transform.ArrayData[9:12]))
+
+    ops = cs.ComponentOps(
+        is_fixed=lambda comp: comp.fixed,
+        set_fixed=set_fixed,
+        make_transform=lambda sw, arr: FakeTransform(arr),
+        apply_transform=apply_transform,
+        set_hidden=lambda asm, comp, hidden: setattr(comp, "Visible", 0 if hidden else 1),
+        set_suppressed=lambda comp, sup: setattr(comp, "IsSuppressed", sup),
+        rebuild=lambda asm: log.append(("rebuild",)),
+    )
+    return ops, log
+
+
+def test_list_filter_and_limit():
+    comps = [FakeComponent(f"Bolt-{i}<1>", xyz_mm=(i, 0, 0)) for i in range(5)] + [FakeComponent("Plate<1>")]
+    asm = FakeAsm(comps)
+    ops, _ = make_ops()
+    out = cs.list_components(asm, ops, name_filter="bolt", limit=3)
+    assert out["total"] == 5 and out["returned"] == 3 and out["truncated"] is True
+    first = out["components"][1]
+    assert first["xyz_mm"] == pytest.approx([1.0, 0.0, 0.0])
+    assert first["rot3x3"] == IDENTITY
+    assert first["config"] == "默认" and first["hidden"] is False and first["fixed"] is False
+    assert cs.list_components(asm, ops, name_filter="plate")["truncated"] is False
+
+
+def test_exact_match_errors_list_candidates():
+    asm = FakeAsm([FakeComponent("Bolt-1<1>"), FakeComponent("Bolt-1<2>")])
+    ops, _ = make_ops()
+    with pytest.raises(RuntimeError, match="Bolt-1<1>"):
+        cs.set_component_state(None, asm, ops, "Bolt-1", hidden=True)
+    dup = FakeAsm([FakeComponent("A<1>"), FakeComponent("A<1>")])
+    with pytest.raises(RuntimeError, match="2 个"):
+        cs.set_component_state(None, dup, ops, "A<1>", hidden=True)
+
+
+def test_requires_a_change_and_assembly_type():
+    ops, _ = make_ops()
+    with pytest.raises(ValueError):
+        cs.set_component_state(None, FakeAsm([FakeComponent("A<1>")]), ops, "A<1>")
+
+    class Sw:
+        def GetOpenDocumentByName(self, path):
+            return FakeAsm([], doc_type=1) if path.endswith("part.SLDPRT") else None
+
+    with pytest.raises(RuntimeError, match="不是装配体"):
+        cs.resolve_assembly(Sw(), None, "part.SLDPRT")
+    with pytest.raises(RuntimeError, match="未打开"):
+        cs.resolve_assembly(Sw(), None, "other.SLDASM")
+
+
+def test_hidden_and_suppressed_report_before_after():
+    comp = FakeComponent("A<1>")
+    ops, _ = make_ops()
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", hidden=True, suppressed=True)
+    assert out["before"]["hidden"] is False and out["after"]["hidden"] is True
+    assert out["before"]["suppressed"] is False and out["after"]["suppressed"] is True
+
+
+def test_transform_unfixes_then_restores_fixed():
+    comp = FakeComponent("A<1>", xyz_mm=(1, 2, 3), fixed=True)
+    ops, log = make_ops()
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", xyz_mm=[10, 20, 30])
+    assert [e for e in log if e[0] == "fixed"] == [("fixed", False), ("fixed", True)]
+    assert log.index(("fixed", False)) < [e[0] for e in log].index("apply")
+    assert comp.fixed is True
+    assert out["before"]["xyz_mm"] == pytest.approx([1, 2, 3])
+    assert out["after"]["xyz_mm"] == pytest.approx([10, 20, 30])
+    assert out["after"]["fixed"] is True
+
+
+def test_transform_on_floating_component_leaves_it_floating():
+    comp = FakeComponent("A<1>")
+    ops, log = make_ops()
+    cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", xyz_mm=[5, 0, 0],
+                           rot3x3=[[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    assert not [e for e in log if e[0] == "fixed"]
+    assert comp.Transform2.ArrayData[:9] == [0, -1, 0, 1, 0, 0, 0, 0, 1]
+
+
+def test_readback_mismatch_restores_original_and_fixed():
+    comp = FakeComponent("A<1>", xyz_mm=(1, 2, 3), fixed=True)
+    ops, _ = make_ops(drift=1e-4)  # 平移偏 0.1 mm，超过 1e-3 mm 容差
+    with pytest.raises(RuntimeError, match="回读不符"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", xyz_mm=[10, 20, 30])
+    assert comp.Transform2.ArrayData[9:12] == pytest.approx([0.001, 0.002, 0.003])
+    assert comp.fixed is True
+
+
+def test_rotation_readback_is_strict():
+    comp = FakeComponent("A<1>")
+    ops, _ = make_ops(drift=1e-5)  # 旋转偏 1e-5 > 1e-6
+    with pytest.raises(RuntimeError, match="旋转回读不符"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", xyz_mm=[0, 0, 0])
+
+
+def test_transform_on_suppressed_component_is_rejected():
+    comp = FakeComponent("A<1>", suppressed=True)
+    ops, _ = make_ops()
+    with pytest.raises(RuntimeError, match="压缩"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", xyz_mm=[0, 0, 0])
+
+
+def test_tools_registered_and_classified():
+    import server
+
+    names = set(server.mcp._tool_manager._tools)
+    assert {"solidworks_list_components", "solidworks_set_component_state"} <= names
+    assert policy.classify("solidworks_list_components")[0] is policy.Effect.READ
+    assert policy.classify("solidworks_set_component_state")[0] is policy.Effect.WRITE
+    with pytest.raises(ValueError):
+        server.SolidWorksSetComponentStateInput(component="A<1>")
+    with pytest.raises(ValueError):
+        server.SolidWorksSetComponentStateInput(component="A<1>", rot3x3=[1, 0, 0, 0, 1, 0, 0, 0, 1])
