@@ -303,7 +303,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_new_document` | 新建零件/装配体/工程图 | 是 |
 | `solidworks_create_basic_part` | 创建基础盒体/圆柱零件，可保存并设置文档颜色 | 是 |
 | `solidworks_open_document` | 打开已有 SolidWorks 文档 | 是 |
-| `solidworks_list_documents` | 列出已打开文档（标题、路径、类型、未保存、只读、是否活动）和 `active_path` | 否 |
+| `solidworks_list_documents` | 列出已打开文档（标题、路径、类型、未保存、只读、是否活动、top_level：false 表示是某个已打开装配体的组件）和 `active_path` | 否 |
 | `solidworks_activate_document` | 把已打开文档切到前台并回读核对，可选 `open_if_needed` 先打开 | 是 |
 | `solidworks_add_component` | 向活动装配体添加零件/子装配体，可选固定组件 | 是 |
 | `solidworks_set_component_fixed` | 按组件名关键字固定或浮动装配体组件 | 是 |

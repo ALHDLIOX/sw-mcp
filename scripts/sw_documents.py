@@ -81,7 +81,7 @@ def read_read_only(model) -> bool:
 
 
 def read_top_level_paths(sw) -> set:
-    """用户真正打开的顶层文档路径集合（排除装配体带着加载的组件）。
+    """不是任何已打开装配体的组件的文档路径集合。
 
     复用 sw_connect.top_level_documents；该模块导入时依赖 pywin32，故延迟导入，
     离线测试通过 ``top_level`` 参数注入。真机待验证：判定在真实装配体上的结果。
@@ -90,14 +90,14 @@ def read_top_level_paths(sw) -> set:
     return {normalize_path(get_com_member(d, "GetPathName")) for d in top_level_documents(sw)}
 
 
-def activate_by_title(sw, title: str) -> Any:
-    """按标题调用 ``ActivateDoc3``，返回其原始返回值。
+def activate_by_name(sw, name: str) -> Any:
+    """按名称（标题或完整路径）调用 ``ActivateDoc3``，返回其原始返回值。
 
     真机待验证：``ActivateDoc3(Name, UseUserPreferences, Option, Errors)`` 的 by-ref
     ``Errors`` 参数在 dynamic.Dispatch 下是否需要 VARIANT 包装；
     Option 取 swRebuildOnActivation_e.swDontRebuildActiveDoc(=1)。
     """
-    return sw.ActivateDoc3(title, True, 1, None)
+    return sw.ActivateDoc3(name, True, 1, None)
 
 
 # ---- 对外函数 --------------------------------------------------------------
@@ -116,7 +116,7 @@ def _describe(model) -> Dict[str, Any]:
 def list_documents(sw, *, documents: Callable = read_open_documents,
                    active: Callable = read_active_document,
                    top_level: Callable = read_top_level_paths) -> Dict[str, Any]:
-    """列出已打开文档，并标出活动文档；``top_level`` 为 False 的是装配体组件。
+    """列出已打开文档，并标出活动文档；``top_level`` 为 False 表示它是某个已打开装配体的组件（即使也单独开了窗口）。
 
     未保存的新文档没有路径，用标题区分（active 以对象标题比对）。
     """
@@ -145,7 +145,7 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
                       open_fn: Optional[Callable[[Any, str], Any]] = None,
                       documents: Callable = read_open_documents,
                       active: Callable = read_active_document,
-                      activate: Callable = activate_by_title) -> Dict[str, Any]:
+                      activate: Callable = activate_by_name) -> Dict[str, Any]:
     """把已打开文档切到前台，并回读 ActiveDoc 路径核对。
 
     - 已打开：``ActivateDoc3``。

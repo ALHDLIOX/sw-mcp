@@ -3074,7 +3074,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_list_documents(params: SolidWorksListDocumentsInput = SolidWorksListDocumentsInput()) -> str:
-    """List open documents with title, path, type, unsaved-changes flag, read-only flag and which one is active."""
+    """List open documents with title, path, type, unsaved-changes flag, read-only flag and which one is active. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
