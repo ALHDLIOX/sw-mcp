@@ -112,23 +112,35 @@ def test_existing_staged_file_is_not_overwritten(paths):
     assert staged.read_bytes() == b"previous"
 
 
-@pytest.mark.parametrize("replaced", [True, False])
-def test_replacer_owns_reference_update(paths, replaced):
+def test_closer_returning_false_keeps_both_files(paths, monkeypatch):
     final, staged, backup = paths
-    calls = []
-
-    def replace(old_path, new_path):
-        calls.append((old_path, new_path))
-        return replaced
-
-    result = staged_rebuild(
-        final, build, verify, closer=lambda: calls.append("closed"), replacer=replace, now=NOW,
-    )
-    assert result.status == ("ok" if replaced else "busy")
-    assert calls == ["closed", (final, staged)]
+    monkeypatch.setattr(Path, "rename", unused)
+    result = staged_rebuild(final, build, verify, closer=lambda: False, now=NOW)
+    assert result.status == "busy"
+    assert "关闭文档或重启 SolidWorks" in result.reasons[0]
+    assert result.old_backup is None
     assert final.read_bytes() == b"old"
     assert staged.read_bytes() == b"new"
     assert not backup.exists()
+
+
+def test_failed_rollback_reports_backup_path(paths, monkeypatch):
+    final, staged, backup = paths
+    rename = Path.rename
+
+    def deny_promotion_and_rollback(source, target):
+        if target == final:
+            raise PermissionError("目标路径无法写入")
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, "rename", deny_promotion_and_rollback)
+    result = staged_rebuild(final, build, verify, closer=lambda: None, now=NOW)
+    assert result.status == "busy"
+    assert result.old_backup == backup
+    assert any("回滚失败" in reason and str(backup) in reason for reason in result.reasons)
+    assert not final.exists()
+    assert staged.read_bytes() == b"new"
+    assert backup.read_bytes() == b"old"
 
 
 def test_existing_backup_is_not_overwritten(paths):
@@ -143,11 +155,14 @@ def test_existing_backup_is_not_overwritten(paths):
 
 
 def test_second_build_cannot_take_same_staged_path(paths):
-    final, _, _ = paths
+    final, staged, _ = paths
+    lock = staged.with_name(f"{staged.name}.lock")
 
     def build_with_contender(path):
         contender = staged_rebuild(final, unused, unused, closer=unused)
         assert contender.status == "build_failed"
+        assert str(lock) in contender.reasons[0]
+        assert "确认没有进程在建模后删除它" in contender.reasons[0]
         build(path)
 
     result = staged_rebuild(final, build_with_contender, verify, closer=lambda: None, now=NOW)

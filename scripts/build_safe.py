@@ -25,7 +25,7 @@ def _close_solidworks_documents():
 
 
 def staged_rebuild(
-    final_path, build_fn, verify_fn, *, keep_old=True, now=None, closer=None, replacer=None
+    final_path, build_fn, verify_fn, *, keep_old=True, now=None, closer=None
 ) -> StagedRebuildResult:
     """先构建并验证同目录临时文件，通过后才执行替换。
 
@@ -33,10 +33,7 @@ def staged_rebuild(
     keep_old 控制是否保留旧件，now 接受 datetime，closer 默认关闭当前
     SolidWorks 会话中已保存的文档。
 
-    replacer(final_path, tmp_path) 可封装 ReplaceReferencedDocument，接管
-    替换和回滚。返回 False 表示失败。
-
-    返回 StagedRebuildResult。失败时保留已有临时文件及备份。
+    返回 StagedRebuildResult。失败留下的 __new 会阻止下次构建，重试前先检查并移走。
     """
     final_path = Path(final_path)
     tmp_path = final_path.with_name(f"{final_path.stem}__new{final_path.suffix}")
@@ -47,7 +44,10 @@ def staged_rebuild(
     try:
         lock_path.mkdir()
     except OSError as exc:
-        result.reasons.append(f"无法锁定临时路径 {tmp_path}：{exc}")
+        result.reasons.append(
+            f"无法创建锁目录 {lock_path}：{exc}。"
+            "若锁目录已存在，确认没有进程在建模后删除它。"
+        )
         return result
 
     try:
@@ -79,17 +79,6 @@ def staged_rebuild(
         except Exception as exc:
             result.status = "busy"
             result.reasons.append(f"需要关闭文档或重启 SolidWorks：{exc}")
-            return result
-
-        if replacer is not None:
-            try:
-                if replacer(final_path, tmp_path) is False:
-                    raise OSError("引用替换失败")
-            except Exception as exc:
-                result.status = "busy"
-                result.reasons.append(f"需要关闭文档或重启 SolidWorks：{exc}")
-                return result
-            result.status = "ok"
             return result
 
         return _promote(result, keep_old, now)
