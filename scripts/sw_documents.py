@@ -5,6 +5,7 @@ COM 调用都收口在本模块的小函数里，真机上属性/方法形态不
 """
 from __future__ import annotations
 
+import os
 import posixpath
 from typing import Any, Callable, Dict, List, Optional
 
@@ -24,7 +25,17 @@ def get_com_member(obj, name, default=_UNSET):
         if default is not _UNSET:
             return default
         raise
-    return member() if callable(member) else member
+    if not callable(member):
+        return member
+    try:
+        return member()
+    except Exception as exc:
+        # pywin32 动态分发下属性可能表现为“伪可调用”，调用默认成员会报找不到成员，
+        # 此时成员本身就是要读的值（与 sw_connect.get_com_member 一致）。
+        message = str(exc)
+        if "-2147352573" in message or "找不到成员" in message or "Member not found" in message:
+            return member
+        raise
 
 
 class DocumentNotOpenError(RuntimeError):
@@ -39,7 +50,7 @@ def normalize_path(path: Any) -> str:
     """统一分隔符、折叠 ``.``/``..``、不分大小写，用于路径比较。空值返回空串。"""
     if not path:
         return ""
-    text = str(path).strip().replace("\\", "/")
+    text = os.path.expanduser(os.path.expandvars(str(path))).strip().replace("\\", "/")
     return posixpath.normpath(text).casefold() if text else ""
 
 
@@ -69,6 +80,16 @@ def read_read_only(model) -> bool:
     return bool(get_com_member(model, "IsOpenedReadOnly", False))
 
 
+def read_top_level_paths(sw) -> set:
+    """用户真正打开的顶层文档路径集合（排除装配体带着加载的组件）。
+
+    复用 sw_connect.top_level_documents；该模块导入时依赖 pywin32，故延迟导入，
+    离线测试通过 ``top_level`` 参数注入。真机待验证：判定在真实装配体上的结果。
+    """
+    from scripts.sw_connect import top_level_documents
+    return {normalize_path(get_com_member(d, "GetPathName")) for d in top_level_documents(sw)}
+
+
 def activate_by_title(sw, title: str) -> Any:
     """按标题调用 ``ActivateDoc3``，返回其原始返回值。
 
@@ -81,7 +102,7 @@ def activate_by_title(sw, title: str) -> Any:
 
 # ---- 对外函数 --------------------------------------------------------------
 
-def _describe(model, active_key: str) -> Dict[str, Any]:
+def _describe(model) -> Dict[str, Any]:
     path = str(get_com_member(model, "GetPathName") or "")
     return {
         "title": str(get_com_member(model, "GetTitle") or ""),
@@ -89,23 +110,26 @@ def _describe(model, active_key: str) -> Dict[str, Any]:
         "type": get_com_member(model, "GetType"),
         "dirty": read_save_flag(model),
         "read_only": read_read_only(model),
-        "_key": normalize_path(path) or active_key,
     }
 
 
 def list_documents(sw, *, documents: Callable = read_open_documents,
-                   active: Callable = read_active_document) -> Dict[str, Any]:
-    """列出已打开文档，并标出活动文档。
+                   active: Callable = read_active_document,
+                   top_level: Callable = read_top_level_paths) -> Dict[str, Any]:
+    """列出已打开文档，并标出活动文档；``top_level`` 为 False 的是装配体组件。
 
     未保存的新文档没有路径，用标题区分（active 以对象标题比对）。
     """
     active_model = active(sw)
     active_title = str(get_com_member(active_model, "GetTitle") or "") if active_model is not None else ""
     active_path = str(get_com_member(active_model, "GetPathName") or "") if active_model is not None else ""
+    models = documents(sw)
+    top_paths = top_level(sw)
     items: List[Dict[str, Any]] = []
-    for model in documents(sw):
-        info = _describe(model, "")
-        info.pop("_key")
+    for model in models:
+        info = _describe(model)
+        # 无路径的未保存新文档一定是用户新建的，算顶层
+        info["top_level"] = (not info["path"]) or normalize_path(info["path"]) in top_paths
         if active_model is not None:
             if info["path"] or active_path:
                 info["active"] = normalize_path(info["path"]) == normalize_path(active_path)
@@ -135,7 +159,7 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
     opened = False
     if found is None:
         if not open_if_needed:
-            listing = list_documents(sw, documents=documents, active=active)["documents"]
+            listing = list_documents(sw, documents=documents, active=active, top_level=lambda _sw: set())["documents"]
             names = ", ".join(d["path"] or d["title"] for d in listing) or "（无）"
             raise DocumentNotOpenError(f"文档未打开: {path}。已打开文档: {names}")
         if open_fn is None:
@@ -146,14 +170,24 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
         if found is None:
             raise ActivationMismatchError(f"打开后仍未在已打开文档中找到: {path}")
     title = str(get_com_member(found, "GetTitle") or "")
+    full_path = str(get_com_member(found, "GetPathName") or "")
     activate(sw, title)
-    now = active(sw)
-    now_path = str(get_com_member(now, "GetPathName") or "") if now is not None else ""
+    now_path = _active_path(sw, active)
     if normalize_path(now_path) != target:
-        raise ActivationMismatchError(
-            f"激活后活动文档与目标不符: 期望 {path}，实际 {now_path or '（无活动文档）'}"
-        )
+        # 隐藏扩展名的机器上 X.SLDPRT 与 X.SLDASM 标题可能相同，改用完整路径再试一次
+        activate(sw, full_path)
+        now_path = _active_path(sw, active)
+        if normalize_path(now_path) != target:
+            raise ActivationMismatchError(
+                f"激活后活动文档与目标不符: 期望 {path}，实际 {now_path or '（无活动文档）'}"
+                "（标题重名时可能激活了同名的另一个文档）"
+            )
     return {"status": "ok", "activated_path": now_path, "title": title, "opened": opened}
+
+
+def _active_path(sw, active: Callable) -> str:
+    now = active(sw)
+    return str(get_com_member(now, "GetPathName") or "") if now is not None else ""
 
 
 def _find(models: List[Any], target: str) -> Optional[Any]:

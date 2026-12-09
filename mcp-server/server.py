@@ -90,6 +90,8 @@ def _load_automation_modules() -> None:
     design_spec = importlib.import_module("scripts.design_spec")
     build_spec = importlib.import_module("scripts.build_from_spec")
 
+    documents_module = importlib.import_module("scripts.sw_documents")
+
     exports = {
         "connect_solidworks": connect.connect_solidworks,
         "create_empty_dispatch_variant": connect.create_empty_dispatch_variant,
@@ -97,8 +99,8 @@ def _load_automation_modules() -> None:
         "mm": connect.mm,
         "new_document": connect.new_document,
         "open_document": connect.open_document,
-        "list_open_documents": importlib.import_module("scripts.sw_documents").list_documents,
-        "activate_open_document": importlib.import_module("scripts.sw_documents").activate_document,
+        "list_open_documents": documents_module.list_documents,
+        "activate_open_document": documents_module.activate_document,
         "save_document": connect.save_document,
         "extrude_boss": part.extrude_boss,
         "extrude_cut": part.extrude_cut,
