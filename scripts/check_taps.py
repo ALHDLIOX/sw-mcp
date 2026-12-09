@@ -107,25 +107,16 @@ def _check_limit(label, measured, limit, reasons):
 
 def tap_wall_check(step_path, tap_diameters, vacuum_diameters, limits, *,
                    near_gap=6.0, drill_tip=None, group_fn=None):
-    """读取 STEP 模型并测量孔壁间的最短距离，长度均以毫米计。
+    """测量 STEP 中指定底孔和真空孔的壁厚，单位为毫米。
 
-    参数:
-        step_path: STEP 文件路径。
-        tap_diameters: 螺纹底孔直径集合。
-        vacuum_diameters: 真空孔直径集合。每个圆柱面必须能唯一匹配一种直径。
-        limits: 可选阈值字典，键为 to_vacuum_min 和 between_min。传 None 仅测量。
-        near_gap: 真空孔与底孔的包围盒间隙须小于此值才测量。设定阈值时，
-            此值应至少覆盖到真空孔的阈值与最大钻尖伸出量之和。
-        drill_tip: 底孔标称直径到钻尖伸出量的映射。实际钻头有 118° 钻尖，
-            默认不扣减。提供映射时只扣减到真空孔的测值，保留负值。
-        group_fn: 接收螺纹孔圆柱面的中心坐标 (x, y, z)，返回分组字符串。
-            默认使用螺纹底孔直径字符串。
+    tap_diameters 和 vacuum_diameters 用于匹配孔径。真空孔对的包围盒间隙
+    须小于 near_gap，设阈值时应覆盖阈值与最大钻尖伸出量之和。
+    group_fn 接收底孔圆柱面的中心 (x, y, z)，默认按孔径分组。
+    实际钻头有 118° 钻尖。drill_tip 按底孔直径指定伸出量，仅从到真空孔的距离中扣减。
 
-    返回:
-        to_vacuum 按组记录最小壁厚，between_taps 记录底孔间最小壁厚，
-        counts 记录匹配的圆柱面数。at 是最短距离在第一张底孔面上的点，
-        钻尖扣减不改变此坐标。无可测孔对时 min_mm 为 None；
-        提供对应阈值时视为失败。提供 limits 时同时返回 passed 和 reasons。
+    返回分组最小值、底孔间最小值和匹配面数。at 为底孔面上的最近点。
+    limits 可用 to_vacuum_min 和 between_min 指定阈值，同时返回 passed
+    和 reasons。无可测孔对时，该项阈值检查失败。
     """
     try:
         from build123d import GeomType, import_step
@@ -168,7 +159,6 @@ def _main():
     parser.add_argument("--vac", nargs="+", type=float, required=True, help="真空孔直径（mm）")
     parser.add_argument("--to-vacuum-min", type=float, help="到真空孔的最小壁厚（mm）")
     parser.add_argument("--between-min", type=float, help="底孔间的最小壁厚（mm）")
-    parser.add_argument("--near-gap", type=float, default=6.0, help="真空孔包围盒间隙上限（mm）")
     args = parser.parse_args()
     limits = {
         key: value for key, value in (
@@ -176,7 +166,7 @@ def _main():
         ) if value is not None
     }
     try:
-        result = tap_wall_check(args.step, args.tap, args.vac, limits or None, near_gap=args.near_gap)
+        result = tap_wall_check(args.step, args.tap, args.vac, limits or None)
     except ImportError as exc:
         parser.error(str(exc))
 

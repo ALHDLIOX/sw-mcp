@@ -101,8 +101,7 @@ def test_step_round_trip_and_cli(tmp_path):
 
     cli = subprocess.run(
         [sys.executable, "-m", "scripts.check_taps", str(step), "--tap", "4", "3",
-         "--vac", "6", "--to-vacuum-min", "2.1", "--between-min", "2.5",
-         "--near-gap", "12"],
+         "--vac", "6", "--to-vacuum-min", "2.1", "--between-min", "2.5"],
         capture_output=True, text=True, check=False,
     )
     assert cli.returncode == 1, cli.stderr
