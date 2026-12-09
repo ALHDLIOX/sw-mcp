@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
 用法：powershell -ExecutionPolicy Bypass -File scripts\run_desktop.ps1 -Script <路径> [-TimeoutSec 600] [-Python <pythonw 路径>]，在桌面会话（会话 1）里跑脚本，等结束并回传日志。
 完成信号：被跑脚本在同目录写 <名>.log（输出），结束时最后写 <名>.flag；本脚本等任务结束后再读 flag。
 退出码：脚本自己的退出码；超时 124（不杀进程、保留任务，别重试）；脚本已退出但没写 flag 3；脚本不存在 1；同一 flag 路径的上一次还在跑 4（互斥）。

@@ -23,3 +23,8 @@ def test_task_and_mutex_derive_from_flag_path() -> None:
 def test_task_kept_only_on_real_timeout() -> None:
     assert "$timedOut -or $state" in SCRIPT
     assert "$code -eq 2" not in SCRIPT
+
+
+def test_file_starts_with_single_bom() -> None:
+    raw = (Path(__file__).resolve().parents[1] / "scripts" / "run_desktop.ps1").read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf") and not raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
