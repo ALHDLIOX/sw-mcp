@@ -34,7 +34,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，73 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，77 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -47,7 +47,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 73 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 77 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -128,7 +128,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-73 个工具全部可见。
+77 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -180,7 +180,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 73 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 77 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -307,6 +307,8 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_activate_document` | 把已打开文档切到前台并回读核对，可选 `open_if_needed` 先打开 | 是 |
 | `solidworks_add_component` | 向活动装配体添加零件/子装配体，可选固定组件 | 是 |
 | `solidworks_set_component_fixed` | 按组件名关键字固定或浮动装配体组件 | 是 |
+| `solidworks_list_components` | 列出装配体组件的名称、路径、配置、压缩/隐藏/固定状态和位置（mm、3x3 旋转） | 否 |
+| `solidworks_set_component_state` | 按精确名字改组件显隐、压缩或位置（改位置时 Unfix → 设变换 → 回读核对 → 恢复 Fixed），返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
 | `solidworks_save_document` | 保存或另存为活动文档 | 是 |
 | `solidworks_close_documents` | 关闭活动文档或全部文档 | 是，可能丢弃未保存修改 |
 | `solidworks_add_coincident_mate` | 在两个组件的指定基准面/特征之间添加重合 Mate | 是 |

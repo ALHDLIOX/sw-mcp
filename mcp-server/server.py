@@ -55,6 +55,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
+from scripts import sw_component_state  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
 from document_identity import has_bound_document, verify_bound_document  # noqa: E402
 
@@ -932,6 +933,42 @@ class SolidWorksSetComponentFixedInput(BaseInput):
     component_keyword: str = Field(..., min_length=1, description="Keyword in the component name.")
     fixed: bool = Field(default=True, description="True=fix component, False=float component.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SolidWorksListComponentsInput(BaseInput):
+    """Input for listing assembly components with state and position."""
+
+    assembly_path: Optional[str] = Field(
+        default=None, max_length=1024,
+        description="Absolute path of an already-open assembly; omitted = active document (never activates).")
+    name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of component name.")
+    recursive: bool = Field(default=False, description="Include components inside sub-assemblies.")
+    limit: int = Field(default=200, ge=1, le=2000, description="Max components returned; extra marks truncated=true.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SolidWorksSetComponentStateInput(BaseInput):
+    """Input for changing hidden / suppressed / transform of one assembly component."""
+
+    assembly_path: Optional[str] = Field(
+        default=None, max_length=1024,
+        description="Absolute path of an already-open assembly; omitted = active document (never activates).")
+    component: str = Field(..., min_length=1, max_length=512, description="Exact component name, e.g. Part-1<1>.")
+    hidden: Optional[bool] = Field(default=None, description="True=hide, False=show.")
+    suppressed: Optional[bool] = Field(default=None, description="True=suppress, False=resolve.")
+    xyz_mm: Optional[list[float]] = Field(default=None, min_length=3, max_length=3, description="New translation in mm.")
+    rot3x3: Optional[list[float]] = Field(
+        default=None, min_length=9, max_length=9,
+        description="Same convention as list_components rot3x3 (SolidWorks ArrayData[0:9], row i = component axis i in assembly coords; transpose of the usual column-vector R). Omitted = keep current. Read back with 1e-6 tolerance, give exact values.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def _need_a_change(self):
+        if self.hidden is None and self.suppressed is None and self.xyz_mm is None:
+            raise ValueError("hidden / suppressed / xyz_mm 至少给一个。")
+        if self.rot3x3 is not None and self.xyz_mm is None:
+            raise ValueError("rot3x3 需要同时给 xyz_mm。")
+        return self
 
 
 class SolidWorksExportInput(BaseInput):
@@ -3169,6 +3206,55 @@ def solidworks_set_component_fixed(params: SolidWorksSetComponentFixedInput) -> 
             "component": _component_summary(component),
             "document": _model_summary(asm),
         }
+
+    return _run_locked(op, params.response_format)
+
+
+def _component_state_target(params):
+    """Resolve the target assembly; under a bound document only the bound active one is allowed."""
+    if has_bound_document() or not params.assembly_path:
+        sw, active = _active_model_required()
+        if params.assembly_path:
+            same = os.path.normcase(os.path.normpath(str(get_com_member(active, "GetPathName"))))
+            if same != os.path.normcase(os.path.normpath(params.assembly_path)):
+                raise RuntimeError("已绑定文档时 assembly_path 必须是当前激活的装配体。")
+        return sw, sw_component_state.resolve_assembly(sw, active, None)
+    sw, _model = connect_solidworks(wait_seconds=1)
+    return sw, sw_component_state.resolve_assembly(sw, None, params.assembly_path)
+
+
+@mcp.tool(
+    name="solidworks_list_components",
+    title="List Assembly Components",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_list_components(params: SolidWorksListComponentsInput = SolidWorksListComponentsInput()) -> str:
+    """List components with name/path/config/suppressed/hidden/fixed/xyz_mm/rot3x3 (read-only)."""
+
+    def op():
+        _sw, asm = _component_state_target(params)
+        result = sw_component_state.list_components(
+            asm, sw_component_state.ComponentOps(), params.name_filter, params.recursive, params.limit)
+        return {"status": "ok", **result, "document": _model_summary(asm)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_set_component_state",
+    title="Set Assembly Component State",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_set_component_state(params: SolidWorksSetComponentStateInput) -> str:
+    """Hide/show, suppress/resolve or move one component (exact name); returns before and after values."""
+
+    def op():
+        sw, asm = _component_state_target(params)
+        result = sw_component_state.set_component_state(
+            sw, asm, sw_component_state.ComponentOps(), params.component,
+            hidden=params.hidden, suppressed=params.suppressed,
+            xyz_mm=params.xyz_mm, rot3x3=params.rot3x3)
+        return {"status": "ok", **result, "document": _model_summary(asm)}
 
     return _run_locked(op, params.response_format)
 
