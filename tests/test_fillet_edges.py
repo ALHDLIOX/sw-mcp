@@ -287,7 +287,6 @@ class FPart(Part):
 
 
 def test_rollback_failure_stops():
-    vols = iter([1.0, 1.0])                 # 体积没变 → 失败 → 回滚
     for feat, delete_ok in ((FF(sel_ok=False), True), (FF(), False)):
         part = FPart([object()], feat, delete_ok)
         with pytest.raises(FilletRollbackError):
@@ -312,3 +311,45 @@ def test_multi_body_part_keeps_valid_feature():
     part = FPart([object(), object()], FF())
     f = fillet_selected(part, 2.0, volume_fn=lambda p: next(vols), get_member=gm)
     assert f is not None and not part.deleted
+
+
+def test_same_cell_wrong_edge_detected():
+    f1, f2 = Face(19, X), Face(19, Y)
+    key = (1.0, 2.0, 3.0)
+    part = SelPart([Edge((1.04, 2.0, 3.0), f1, f2)])      # 同一 0.1 格，但差 0.03 mm
+    assert select_edges(part, [key], mids={key: (1.01, 2.0, 3.0)}, nodisp=lambda: None,
+                        get_member=gm) == -1
+
+
+def test_tree_setter_raises_still_restored():
+    class FM:
+        _v = True
+
+        @property
+        def EnableFeatureTree(self):
+            return self._v
+
+        @EnableFeatureTree.setter
+        def EnableFeatureTree(self, v):
+            if v is False:
+                self._v = False
+                raise RuntimeError("setter")
+            self._v = v
+
+    part = Part([])
+    part.FeatureManager = FM()
+    fillet_edge_groups(part, [(1.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                       select_fn=lambda p, ks, edges=None, **kw: len(ks),
+                       fillet_fn=lambda p, r: Feat(), say=lambda *a: None)
+    assert part.FeatureManager.EnableFeatureTree is True
+
+
+def test_rollback_call_raises_wrapped():
+    part = FPart([object()], FF())
+
+    def boom(o):
+        raise OSError("com")
+    part.Extension.DeleteSelection2 = boom
+    with pytest.raises(FilletRollbackError) as ei:
+        fillet_selected(part, 2.0, volume_fn=lambda p: 1.0, get_member=gm)
+    assert isinstance(ei.value.__cause__, OSError)

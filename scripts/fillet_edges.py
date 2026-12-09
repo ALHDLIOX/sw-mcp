@@ -4,6 +4,8 @@ COM 调用写法照搬 P099 脚本；标“真机待验证”的调用未在本�
 win32com 相关依赖延迟导入，无 SolidWorks 的环境也能 import 本模块。
 """
 
+import math
+
 def _default_get_member():
     from scripts.sw_connect import get_com_member
     return get_com_member
@@ -82,8 +84,8 @@ def _same(x, y):
         return False
 
 
-def select_edges(part, keys, edges=None, nodisp=None, mids=None, get_member=None):
-    """选中棱并返回选中数量；按坐标选时还核对选到的棱就是目标，核对不上返回 -1。
+def select_edges(part, keys, edges=None, nodisp=None, mids=None, get_member=None, id_tol_mm=0.01):
+    """选中棱并返回选中数量；按坐标选时还核对选到的棱就是目标（精确中点距离 ≤ id_tol_mm），核对不上返回 -1。
 
     edges 为 {key: IEdge} 时按对象选；否则按 mids（{key: 精确中点 mm}，缺省退回 key）坐标选。
     真机待验证：Extension.SelectByID2(..., "EDGE", ...)、Edge.Select4、
@@ -101,11 +103,17 @@ def select_edges(part, keys, edges=None, nodisp=None, mids=None, get_member=None
     sm = part.SelectionManager
     n = sm.GetSelectedObjectCount2(-1)
     if edges is None and n == len(keys):
-        got = set()
+        targets = [(mids or {}).get(k, k) for k in keys]
+        hit = set()
         for i in range(1, n + 1):
             obj = sm.GetSelectedObject6(i, -1)
-            got.add(_round_key(_edge_mid_mm(obj, gm)) if obj is not None else None)
-        if got != set(keys):
+            mid = _edge_mid_mm(obj, gm) if obj is not None else None
+            j = next((j for j, t in enumerate(targets)
+                      if mid is not None and math.dist(mid, t) <= id_tol_mm), None)
+            if j is None:
+                return -1
+            hit.add(j)
+        if len(hit) != len(targets):
             return -1
     return n
 
@@ -121,8 +129,12 @@ class FilletRollbackError(RuntimeError):
 
 def _rollback(part, f):
     name = getattr(f, "Name", "?")
-    part.ClearSelection2(True)
-    if f.Select2(False, 0) is False or part.Extension.DeleteSelection2(2) is False:
+    try:
+        part.ClearSelection2(True)
+        failed = f.Select2(False, 0) is False or part.Extension.DeleteSelection2(2) is False
+    except Exception as e:
+        raise FilletRollbackError("回滚出错，残留特征：%s（%s）" % (name, e)) from e
+    if failed:
         raise FilletRollbackError("回滚失败，残留特征：%s" % name)
 
 
@@ -216,10 +228,12 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     try:
         try:
             orig = fm.EnableFeatureTree
+        except Exception as e:
+            say("读特征树状态失败，不会恢复", e)
+        try:
             fm.EnableFeatureTree = False
         except Exception as e:
             say("关特征树失败", e)
-            orig = None
         for r in radii:
             failed = failed_all.setdefault(r, [])
             for _ in range(rounds):
