@@ -95,10 +95,10 @@ def _volume(part):
     return part.Extension.CreateMassProperty().Volume
 
 
-def fillet_selected(part, r, volume_fn=None, nbodies=1, get_member=None):
+def fillet_selected(part, r, volume_fn=None, nbodies=1, get_member=None, min_dvol_mm3=0.01):
     """对当前选择倒圆角 r（mm）。成功返回特征；失败删除特征并返回 None。
 
-    成功判据：特征非空、实体数仍为 nbodies、无错误码、体积有变化。
+    成功判据：特征非空、实体数仍为 nbodies、无错误码、体积变化不小于 min_dvol_mm3（mm³）。
     真机待验证：FeatureManager.FeatureFillet(195, r/1000, 0, 0)、GetErrorCode、
     Extension.DeleteSelection2(2)。
     """
@@ -109,8 +109,8 @@ def fillet_selected(part, r, volume_fn=None, nbodies=1, get_member=None):
     if f is None:
         return None
     bad = gm(f, "GetErrorCode") if hasattr(f, "GetErrorCode") else 0
-    # 体积单位 m³，变化小于 1e-8 m³（10 mm³）视为没变
-    if len(part.GetBodies2(0, False)) != nbodies or bad or abs(volume_fn(part) - before) < 1e-8:
+    # volume_fn 返回 m³，阈值参数单位 mm³（1 mm³ = 1e-9 m³）
+    if len(part.GetBodies2(0, False)) != nbodies or bad or abs(volume_fn(part) - before) * 1e9 < min_dvol_mm3:
         part.ClearSelection2(True)
         f.Select2(False, 0)
         part.Extension.DeleteSelection2(2)

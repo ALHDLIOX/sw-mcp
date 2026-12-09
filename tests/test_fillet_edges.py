@@ -183,3 +183,17 @@ def test_feature_name_and_tree_off_during():
                              say=lambda *a: None)
     assert seen == [False] and feats[0].Name == "圆角_相贯棱_R2_01"
     assert res["remaining"] == 0
+
+
+def test_small_volume_change_still_succeeds():
+    from scripts.fillet_edges import fillet_selected
+
+    vols = iter([1.0e-3, 1.0e-3 - 0.05e-9])      # m³，只变 0.05 mm³
+
+    class FM:
+        def FeatureFillet(self, *a):
+            return Feat()
+
+    part = Part([object()])
+    part.FeatureManager = FM()
+    assert fillet_selected(part, 2.0, volume_fn=lambda p: next(vols), get_member=gm) is not None
