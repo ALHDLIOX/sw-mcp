@@ -17,6 +17,7 @@ class _CylinderFace:
     axis_end: tuple[float, float, float]
     axis_direction: tuple[float, float, float]
     solid: int = 0
+    bottoms: tuple[object, ...] = ()
 
 
 @dataclass
@@ -76,48 +77,15 @@ def _merge_faces(faces):
     return sorted(holes, key=lambda hole: (hole.center, hole.diameter))
 
 
-def _drill_bottom(hole, inside):
-    start, end = hole.ends
-    axis = hole.faces[0].axis_direction
-    # 沿轴越过两端探测材料，只有一端封闭时才有明确的钻进方向。
-    capped = []
-    for point, sign in ((start, -1), (end, 1)):
-        direction = tuple(sign * value for value in axis)
-        probe = tuple(value + 10 * _GEOM_TOL * step for value, step in zip(point, direction))
-        if inside(hole.faces[0].solid, probe):
-            capped.append((point, direction))
-    return capped[0] if len(capped) == 1 else None
-
-
-def _closest(first, second, distance, tip=0.0, bottom=None):
-    candidates = (
+def _closest(first, second, distance):
+    return min(
         sample
-        for a, b in product(first.faces, second.faces)
-        for sample in distance(a.shape, b.shape)
+        for a, b in product(first, second)
+        for sample in distance(a, b)
     )
-    minimum = float("inf")
-    nearest = []
-    for measured, at, opposite in candidates:
-        if measured < minimum:
-            minimum = measured
-            nearest = [sample for sample in nearest if sample[0] <= minimum + _GEOM_TOL]
-        if measured <= minimum + _GEOM_TOL:
-            nearest.append((measured, at, opposite))
-
-    def adjusted(sample):
-        measured, at, opposite = sample
-        if bottom is not None:
-            plane, direction = bottom
-            if (abs(_projection(at, plane, direction)) <= _GEOM_TOL
-                    and _projection(opposite, plane, direction) > _GEOM_TOL):
-                measured -= tip
-        return measured, at
-
-    return min(map(adjusted, nearest))
 
 
-def _check_faces(faces, distance, tap_diameters, vacuum_diameters, limits,
-                 *, drill_tip, group_fn, inside):
+def _check_faces(faces, distance, tap_diameters, vacuum_diameters, limits, *, group_fn):
     tap_faces = []
     vacuum_faces = []
     diameters = set(tap_diameters)
@@ -145,16 +113,23 @@ def _check_faces(faces, distance, tap_diameters, vacuum_diameters, limits,
         row = to_vacuum.setdefault(
             group, {"min_mm": None, "tap_d": None, "vac_d": None, "at": None},
         )
-        tip = drill_tip.get(tap_d, 0.0)
-        bottom = _drill_bottom(tap, inside) if tip else None
         for vacuum in vacuums:
-            wall, at = _closest(tap, vacuum, distance, tip, bottom)
+            wall, at = _closest(
+                [face.shape for face in tap.faces],
+                [face.shape for face in vacuum.faces],
+                distance,
+            )
             if row["min_mm"] is None or wall < row["min_mm"]:
                 row.update(min_mm=wall, tap_d=tap_d, vac_d=vacuum.diameter, at=at)
 
     between = {"min_mm": None, "tap_d": None, "other_tap_d": None, "at": None}
-    for first, second in combinations(taps, 2):
-        wall, at = _closest(first, second, distance)
+    tap_surfaces = [
+        [face.shape for face in tap.faces]
+        + list(dict.fromkeys(bottom for face in tap.faces for bottom in face.bottoms))
+        for tap in taps
+    ]
+    for (first, first_shapes), (second, second_shapes) in combinations(zip(taps, tap_surfaces), 2):
+        wall, at = _closest(first_shapes, second_shapes, distance)
         if between["min_mm"] is None or wall < between["min_mm"]:
             between.update(min_mm=wall, tap_d=first.diameter, other_tap_d=second.diameter, at=at)
 
@@ -183,14 +158,12 @@ def _check_limit(label, measured, limit, reasons):
         reasons.append(f"{label}：{measured:.6g} mm 小于阈值 {limit:g} mm")
 
 
-def tap_wall_check(step_path, tap_diameters, vacuum_diameters, limits, *,
-                   drill_tip=None, group_fn=None):
+def tap_wall_check(step_path, tap_diameters, vacuum_diameters, limits, *, group_fn=None):
     """按直径识别 STEP 中的底孔和真空孔，返回毫米壁厚、孔数和最近点。
 
     group_fn 接收每个底孔的轴向中点，默认按直径分组。limits 可指定
     to_vacuum_min 和 between_min，返回 passed 和 reasons。
-    默认未含钻尖。drill_tip 按底孔直径给出 118° 钻尖伸出量，仅在真空孔
-    最近点位于盲孔底面外且与孔底边缘最近时扣减。
+    按平底孔测量，未含 118° 钻尖，限值请自行留余量。
     """
     try:
         from build123d import GeomType, import_step
@@ -204,7 +177,12 @@ def tap_wall_check(step_path, tap_diameters, vacuum_diameters, limits, *,
 
     def read_faces():
         for index, solid in enumerate(solids):
-            for face in solid.faces():
+            faces = solid.faces()
+            planes_by_edge = {}
+            for plane in faces.filter_by(GeomType.PLANE):
+                for edge in plane.edges():
+                    planes_by_edge.setdefault(edge, []).append(plane)
+            for face in faces:
                 shape = face.wrapped
                 if face.geom_type != GeomType.CYLINDER or shape.Orientation() != TopAbs_REVERSED:
                     continue
@@ -218,19 +196,27 @@ def tap_wall_check(step_path, tap_diameters, vacuum_diameters, limits, *,
                     tuple(base + along * axis for base, axis in zip(origin, direction))
                     for along in (_projection(point, origin, direction) for point in (start, end))
                 )
-                yield _CylinderFace(shape, 2 * cylinder.Radius(), axis_start, axis_end, direction, index)
+                # 孔底与圆柱共边，且端面覆盖轴心。孔口平面在轴心处有开口。
+                neighbors = {plane for edge in face.edges() for plane in planes_by_edge.get(edge, ())}
+                bottoms = tuple(
+                    plane.wrapped for plane in neighbors
+                    if _cross_norm(tuple(plane.normal_at()), direction) <= _GEOM_TOL
+                    and min(plane.distance_to(point) for point in (axis_start, axis_end)) <= _GEOM_TOL
+                )
+                yield _CylinderFace(
+                    shape, 2 * cylinder.Radius(), axis_start, axis_end, direction, index, bottoms,
+                )
 
     def distance(first, second):
         extrema = BRepExtrema_DistShapeShape(first, second)
         if not extrema.IsDone():
             raise RuntimeError("OCP 无法计算孔面间的最短距离")
         for index in range(1, extrema.NbSolution() + 1):
-            yield extrema.Value(), extrema.PointOnShape1(index).Coord(), extrema.PointOnShape2(index).Coord()
+            yield extrema.Value(), extrema.PointOnShape1(index).Coord()
 
     return _check_faces(
         read_faces(), distance, tap_diameters, vacuum_diameters, limits,
-        drill_tip=drill_tip or {}, group_fn=group_fn,
-        inside=lambda index, point: solids[index].is_inside(point),
+        group_fn=group_fn,
     )
 
 
@@ -252,7 +238,8 @@ def _main():
     except ImportError as exc:
         parser.error(str(exc))
 
-    print("检查\t分组\t壁厚 (mm，未含钻尖)\t底孔 Ø (mm)\t对侧孔 Ø (mm)\t位置 (mm)")
+    print("按平底孔测量，未含 118° 钻尖，限值请自行留余量。")
+    print("检查\t分组\t壁厚 (mm)\t底孔 Ø (mm)\t对侧孔 Ø (mm)\t位置 (mm)")
     rows = [
         ("到真空孔", group, row, row["vac_d"])
         for group, row in result["to_vacuum"].items()

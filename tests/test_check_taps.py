@@ -15,7 +15,7 @@ def _face(name, diameter, x, *, direction=(0, 0, 1)):
     )
 
 
-def test_classification_grouping_thresholds_and_tip():
+def test_classification_grouping_and_thresholds():
     faces = [
         _face("tap1", 5.00001, 0),
         _face("tap1-half", 5, 0, direction=(0, 0, -1)),
@@ -24,23 +24,22 @@ def test_classification_grouping_thresholds_and_tip():
         _face("unrelated", 10, 0),
     ]
     measurements = {
-        ("tap1", "vacuum"): (2.5, (1, 2, 2), (1, 2, 4.5)),
-        ("tap1-half", "vacuum"): (3.5, (1, 2, 0), (1, 5.5, 0)),
-        ("tap2", "vacuum"): (8, (4, 0, 0), (-4, 0, 0)),
-        ("tap1", "tap2"): (1.5, (2.5, 0, 0), (4, 0, 0)),
-        ("tap1-half", "tap2"): (2, (2, 0, 0), (4, 0, 0)),
+        ("tap1", "vacuum"): (2.5, (1, 2, 2)),
+        ("tap1-half", "vacuum"): (3.5, (1, 2, 0)),
+        ("tap2", "vacuum"): (8, (4, 0, 0)),
+        ("tap1", "tap2"): (1.5, (2.5, 0, 0)),
+        ("tap1-half", "tap2"): (2, (2, 0, 0)),
     }
     centers = []
     result = _check_faces(
         faces, lambda first, second: [measurements[first, second]],
-        [5, 3], {6}, {"to_vacuum_min": 2, "between_min": 1.5},
-        drill_tip={5: 1}, group_fn=lambda center: centers.append(center) or "同组",
-        inside=lambda _, point: point[2] > 2,
+        [5, 3], {6}, {"to_vacuum_min": 3, "between_min": 1.5},
+        group_fn=lambda center: centers.append(center) or "同组",
     )
     assert centers == [(0, 0, 0), (5.5, 0, 0)]
     assert result["counts"] == {"tap_holes": 2, "vacuum_holes": 1}
     assert result["to_vacuum"] == {
-        "同组": {"min_mm": 1.5, "tap_d": 5, "vac_d": 6, "at": (1, 2, 2)}
+        "同组": {"min_mm": 2.5, "tap_d": 5, "vac_d": 6, "at": (1, 2, 2)}
     }
     assert result["between_taps"] == {
         "min_mm": 1.5, "tap_d": 5, "other_tap_d": 3, "at": (2.5, 0, 0),
@@ -53,9 +52,9 @@ def test_classification_grouping_thresholds_and_tip():
 def test_default_groups_and_missing_pairs():
     faces = [_face("tap1", 3, 0), _face("tap2", 5, 8)]
     result = _check_faces(
-        faces, lambda *_: [(0.5, (0, 0, 0), (0.5, 0, 0))], {3, 5}, {6},
+        faces, lambda *_: [(0.5, (0, 0, 0))], {3, 5}, {6},
         {"to_vacuum_min": 0.5, "between_min": 0.5},
-        drill_tip={}, group_fn=None, inside=None,
+        group_fn=None,
     )
     assert set(result["to_vacuum"]) == {"3", "5"}
     assert all(row["min_mm"] is None for row in result["to_vacuum"].values())
@@ -66,8 +65,8 @@ def test_default_groups_and_missing_pairs():
 def test_intersecting_axes_are_not_same_hole():
     faces = [_face("tap1", 3, 0), _face("tap2", 3, 0, direction=(1, 0, 0))]
     result = _check_faces(
-        faces, lambda *_: [(0, (0, 0, 0), (0, 0, 0))], {3}, set(), {"between_min": 1},
-        drill_tip={}, group_fn=None, inside=None,
+        faces, lambda *_: [(0, (0, 0, 0))], {3}, set(), {"between_min": 1},
+        group_fn=None,
     )
     assert result["between_taps"]["min_mm"] == 0
     assert result["passed"] is False
@@ -89,7 +88,7 @@ def test_step_round_trip_and_cli(tmp_path):
 
     result = tap_wall_check(
         step, {4, 3}, {6}, {"to_vacuum_min": 1.5, "between_min": 2.5},
-        drill_tip={4: 0.5}, group_fn=lambda _: "全部",
+        group_fn=lambda _: "全部",
     )
     assert result["counts"] == {"tap_holes": 2, "vacuum_holes": 1}
     assert result["to_vacuum"]["全部"]["min_mm"] == pytest.approx(2.0)
@@ -104,7 +103,7 @@ def test_step_round_trip_and_cli(tmp_path):
     assert cli.returncode == 1, cli.stderr
     assert "2.000" in cli.stdout
     assert "FAIL" in cli.stdout
-    assert "未含钻尖" in cli.stdout
+    assert "按平底孔测量，未含 118° 钻尖，限值请自行留余量" in cli.stdout
 
 
 def test_split_cylinder_keeps_physical_hole_and_group(tmp_path):
@@ -147,17 +146,16 @@ def test_oblique_hole_pair_outside_old_cutoff(tmp_path):
     assert result["passed"] is False
 
 
-@pytest.mark.parametrize("facing_bottom", [True, False])
-def test_tip_only_reduces_distance_past_blind_hole_bottom(tmp_path, facing_bottom):
+def test_opposite_coaxial_flat_bottoms_fail_wall_limit(tmp_path):
     cad = pytest.importorskip("build123d")
-    part = cad.Box(30, 20, 12) - cad.Pos(0, 0, 5) * cad.Cylinder(2, 6)
-    if facing_bottom:
-        part -= cad.Pos(0, 0, -5) * cad.Cylinder(3, 6)
-    else:
-        part -= cad.Pos(7, 0, 0) * cad.Cylinder(3, 14)
-    path = tmp_path / "blind.step"
+    part = cad.Box(30, 20, 12)
+    part -= cad.Pos(0, 0, 4.25) * cad.Cylinder(2, 8)
+    part -= cad.Pos(0, 0, -4.25) * cad.Cylinder(3, 8)
+    path = tmp_path / "opposite_blind_holes.step"
     assert cad.export_step(part, path)
-    raw = tap_wall_check(path, {4}, {6}, None)["to_vacuum"]["4"]["min_mm"]
-    adjusted = tap_wall_check(path, {4}, {6}, None, drill_tip={4: 1})["to_vacuum"]["4"]["min_mm"]
-    assert raw == pytest.approx(17 ** 0.5 if facing_bottom else 2)
-    assert adjusted == pytest.approx(raw - (1 if facing_bottom else 0))
+
+    result = tap_wall_check(path, {4, 6}, set(), {"between_min": 1})
+    assert result["counts"]["tap_holes"] == 2
+    assert result["between_taps"]["min_mm"] == pytest.approx(0.5)
+    assert result["passed"] is False
+    assert "0.5 mm" in result["reasons"][0]
