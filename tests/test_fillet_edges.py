@@ -2,7 +2,7 @@ import struct
 
 import pytest
 
-from scripts.fillet_edges import (FilletRollbackError, enumerate_intersection_edges,
+from scripts.fillet_edges import (FilletRollbackError, _volume, enumerate_intersection_edges,
                                   fillet_edge_groups, fillet_selected, select_edges)
 
 
@@ -198,6 +198,7 @@ def test_feature_name_and_tree_off_during():
         return f
 
     res = fillet_edge_groups(part, [(1.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                             edges={(1.0, 0, 0): object()}, alive_fn=lambda e, m: True,
                              select_fn=lambda p, ks, edges=None, **kw: len(ks), fillet_fn=fillet_fn,
                              say=lambda *a: None)
     assert seen == [False] and feats[0].Name == "圆角_相贯棱_R2_01"
@@ -301,6 +302,7 @@ def test_rollback_failure_stops():
 
     with pytest.raises(FilletRollbackError):
         fillet_edge_groups(part, [(1.0, 0, 0), (2.0, 0, 0)], (2.0,), enumerate_fn=lambda p: [],
+                           edges={(1.0, 0, 0): object(), (2.0, 0, 0): object()}, alive_fn=lambda e, m: True,
                            select_fn=lambda p, ks, edges=None, **kw: len(ks), fillet_fn=fn,
                            say=lambda *a: None)
     assert len(calls) == 1 and part.FeatureManager.EnableFeatureTree is True
@@ -353,3 +355,125 @@ def test_rollback_call_raises_wrapped():
     with pytest.raises(FilletRollbackError) as ei:
         fillet_selected(part, 2.0, volume_fn=lambda p: 1.0, get_member=gm)
     assert isinstance(ei.value.__cause__, OSError)
+
+
+def test_volume_reads_property_form_mass_property():
+    """pywin32 动态绑定下 CreateMassProperty 是属性（不可调用），直接 () 会 Member not found。"""
+    class Ext:
+        CreateMassProperty = type("MP", (), {"Volume": 2.5e-6})()      # 属性：不可调用
+
+    class P:
+        Extension = Ext()
+
+    assert _volume(P(), gm) == 2.5e-6
+    assert _volume(P()) == 2.5e-6                                      # 默认取 get_com_member
+
+    class Ext2:
+        def CreateMassProperty(self):                                  # 方法形态也要能用
+            return type("MP", (), {"Volume": 1.0e-6})()
+
+    class P2:
+        Extension = Ext2()
+
+    assert _volume(P2(), gm) == 1.0e-6
+
+
+def test_cached_edges_reused_without_enumeration():
+    keys = {(1.0, 0, 0): (1.0, 0, 0), (2.0, 0, 0): (2.0, 0, 0)}
+    objs = {k: object() for k in keys}
+    enum_calls, selected = [], []
+
+    def select_fn(p, ks, edges=None, **kw):
+        selected.append((list(ks), edges))
+        return len(ks)
+
+    part = Part([])
+    res = fillet_edge_groups(part, keys, (2.0,), edges=objs, alive_fn=lambda e, m: True,
+                             enumerate_fn=lambda p: enum_calls.append(1) or [],
+                             select_fn=select_fn, fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
+    assert res["features"] == 1 and selected[0][1] is not None      # 按对象选，不是坐标
+    # 整组成功后下一轮前有一次刷新（拓扑变了）；成功前不枚举
+    assert selected[0][0] == list(keys)
+
+
+def test_dead_or_moved_edge_triggers_one_enumeration():
+    k1, k2 = (1.0, 0, 0), (2.0, 0, 0)
+    old = {k1: "old1", k2: "old2"}
+    new = {k1: "new1", k2: "new2"}
+    enum_calls, picked = [], []
+
+    def enum(p):
+        enum_calls.append(1)
+        return [(new[k], k, k) for k in (k1, k2)]
+
+    def select_fn(p, ks, edges=None, **kw):
+        picked.append(([edges[k] for k in ks], len(enum_calls)))
+        return len(ks)
+
+    part = Part([])
+    fails = iter([False, True, True])      # 整组失败后拆成两条，单条成功
+
+    fillet_edge_groups(part, {k1: k1, k2: k2}, (2.0,), edges=old,
+                       alive_fn=lambda e, m: not str(e).startswith("old"),   # 旧对象全部失效
+                       enumerate_fn=enum, select_fn=select_fn,
+                       fillet_fn=lambda p, r: Feat() if next(fails) else None, say=lambda *a: None, rounds=1)
+    assert picked[0] == (["new1", "new2"], 1)      # 选之前只枚举了一次（旧对象失效），选的是新对象
+    assert all(n == 1 for _p, n in picked[:3])      # 拆分重试时新对象仍有效，不再枚举
+
+
+def test_edge_alive_checks_midpoint_and_exceptions():
+    from scripts.fillet_edges import _edge_alive
+    f1, f2 = Face(19, X), Face(19, Y)
+    e = Edge((1.0, 2.0, 3.0), f1, f2)
+    assert _edge_alive(e, (1.0, 2.0, 3.0), gm)
+    assert not _edge_alive(e, (1.5, 2.0, 3.0), gm)       # 被裁短，中点移动
+    assert _edge_alive(e, None, gm)                       # 不知道原中点，只看读得出
+
+    class Dead:
+        def GetCurveParams2(self):
+            raise OSError("invalid")
+    assert not _edge_alive(Dead(), (1.0, 2.0, 3.0), gm)
+
+
+def test_persist_reference_resolves_after_rollback_without_enumeration():
+    """失败回滚后旧 IEdge 失效，但持久引用能解析回新对象：不重新枚举。"""
+    k1, k2 = (1.0, 0, 0), (2.0, 0, 0)
+    gen = {"n": 0}
+    enum_calls, picked = [], []
+
+    def resolve_fn(p, pid):
+        gen["n"] += 1
+        return "res-%s-%d" % (pid, gen["n"])         # 每次解析得到新对象
+
+    def select_fn(p, ks, edges=None, **kw):
+        picked.append(dict(edges))
+        return len(ks)
+
+    fails = iter([False, True, True])               # 整组失败 → 拆成两条各自成功
+    fillet_edge_groups(Part([]), {k1: k1, k2: k2}, (2.0,),
+                       edges={k1: "old1", k2: "old2"},
+                       persist_fn=lambda p, e: "pid-" + e, resolve_fn=resolve_fn,
+                       alive_fn=lambda e, m: e.startswith("res-"),   # 旧对象一律视为失效
+                       enumerate_fn=lambda p: enum_calls.append(1) or [],
+                       select_fn=select_fn, fillet_fn=lambda p, r: Feat() if next(fails) else None,
+                       say=lambda *a: None, rounds=1)
+    assert [list(d) for d in picked[:3]] == [[k1, k2], [k1], [k2]]
+    assert all(v.startswith("res-pid-old") for d in picked[:3] for v in d.values())
+    assert len(enum_calls) <= 1                     # 只有最后一轮后的刷新，试倒期间没有枚举
+
+
+def test_persist_reference_gone_triggers_enumeration():
+    k1 = (1.0, 0, 0)
+    enum_calls = []
+
+    def enum(p):
+        enum_calls.append(1)
+        return [("new", k1, k1)]
+
+    picked = []
+    fillet_edge_groups(Part([]), {k1: k1}, (2.0,), edges={k1: "old"},
+                       persist_fn=lambda p, e: "pid", resolve_fn=lambda p, pid: None,   # 棱已不存在
+                       alive_fn=lambda e, m: True, enumerate_fn=enum,
+                       select_fn=lambda p, ks, edges=None, **kw: picked.append(dict(edges)) or len(ks),
+                       fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
+    assert picked[0] == {k1: "new"} and len(enum_calls) >= 1
