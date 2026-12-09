@@ -21,5 +21,5 @@ def test_task_and_mutex_derive_from_flag_path() -> None:
 
 
 def test_task_kept_only_on_real_timeout() -> None:
-    assert "if ($timedOut) {" in SCRIPT
+    assert "$timedOut -or $state" in SCRIPT
     assert "$code -eq 2" not in SCRIPT

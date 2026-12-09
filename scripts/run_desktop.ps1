@@ -1,7 +1,8 @@
-﻿<#
+﻿﻿<#
 用法：powershell -ExecutionPolicy Bypass -File scripts\run_desktop.ps1 -Script <路径> [-TimeoutSec 600] [-Python <pythonw 路径>]，在桌面会话（会话 1）里跑脚本，等结束并回传日志。
 完成信号：被跑脚本在同目录写 <名>.log（输出），结束时最后写 <名>.flag；本脚本等任务结束后再读 flag。
 退出码：脚本自己的退出码；超时 124（不杀进程、保留任务，别重试）；脚本已退出但没写 flag 3；脚本不存在 1；同一 flag 路径的上一次还在跑 4（互斥）。
+启动器自己返回 1/3/4/124 时 stderr 都有一行说明；没有说明的就是脚本自己的退出码。
 #>
 param(
     [Parameter(Mandatory)][string]$Script,
@@ -60,8 +61,10 @@ try {
         Start-Sleep -Milliseconds ([Math]::Min(2, $left) * 1000)
     }
 } finally {
-    # 只有真超时才保留任务；任务已结束时不论退出码都注销
-    if ($timedOut) { [Console]::Error.WriteLine("任务 $task 保留（脚本还在跑），下次启动会据此拦截") }
+    # 只有确认任务已结束才注销；超时、等待异常、Ctrl+C 时任务还在跑（或状态查不到）就保留
+    $state = 'Unknown'
+    try { $state = (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue).State } catch {}
+    if ($timedOut -or $state -eq 'Running' -or $state -eq 'Unknown') { [Console]::Error.WriteLine("任务 $task 保留（脚本可能还在跑），下次启动会据此拦截") }
     else { try { Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction Stop }
     catch { [Console]::Error.WriteLine("任务没注销，请手动删: $task") } }
 }
