@@ -249,3 +249,30 @@ def test_component_state_target_rejects_other_assembly_when_bound(monkeypatch):
         server._component_state_target(bad)
     good = server.SolidWorksListComponentsInput(assembly_path="C:/work/a.SLDASM")
     assert server._component_state_target(good)[1] is active
+
+
+def test_rollback_is_read_back_and_reported():
+    comp = FakeComponent("A<1>")
+    ops, _ = make_ops(drift=1e-4)
+    real = ops.set_hidden
+    calls = {"n": 0}
+
+    def set_hidden(asm, c, h):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            real(asm, c, h)  # 回滚那次不生效
+
+    ops.set_hidden = set_hidden
+    with pytest.raises(RuntimeError, match="hidden 回滚后回读仍不符"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", hidden=True, xyz_mm=[10, 0, 0])
+
+
+def test_unknown_hidden_before_is_not_rolled_back():
+    comp = FakeComponent("A<1>")
+    del comp.Visible  # 改前读不到 Visible
+    ops, _ = make_ops(drift=1e-4)
+    seen = []
+    ops.set_hidden = lambda asm, c, h: seen.append(h)
+    with pytest.raises(RuntimeError):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", hidden=True, xyz_mm=[10, 0, 0])
+    assert seen == [True]  # 只有正向那一次，没有回滚调用

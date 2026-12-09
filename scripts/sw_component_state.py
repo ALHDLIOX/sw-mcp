@@ -249,13 +249,18 @@ def set_component_state(sw: Any, asm: Any, ops: ComponentOps, component: str,
                 cur = find_component_exact(asm, component)
                 if kind == "hidden":
                     ops.set_hidden(asm, cur, old)
+                    got = read_component_state(cur, ops)["hidden"]
                 else:
                     ops.set_suppressed(cur, old)
+                    cur = find_component_exact(asm, component)
+                    got = bool(_member(cur, "IsSuppressed"))
+                if got is not None and got != old:
+                    notes.append(f"{kind} 回滚后回读仍不符（期望 {old} 实际 {got}）")
             except Exception as rb_exc:
                 notes.append(f"{kind} 回滚失败: {rb_exc}")
         if not applied:
             return ""
-        return "；".join(notes) if notes else "已回滚本次的显隐/压缩改动"
+        return "；".join(notes) if notes else "已回滚本次的显隐/压缩改动并回读确认"
 
     try:
         if suppressed is not None and suppressed != before["suppressed"]:
@@ -267,7 +272,8 @@ def set_component_state(sw: Any, asm: Any, ops: ComponentOps, component: str,
                 raise RuntimeError(f"压缩状态回读不符: 期望 {suppressed} 实际 {got}")
         if hidden is not None and hidden != before["hidden"]:
             ops.set_hidden(asm, target, hidden)
-            applied.append(("hidden", before["hidden"]))
+            if before["hidden"] is not None:  # 改前读不到 Visible 就不登记，避免回滚时误显示
+                applied.append(("hidden", before["hidden"]))
             got_hidden = read_component_state(target, ops)["hidden"]
             if got_hidden is not None and got_hidden != hidden:
                 raise RuntimeError(f"隐藏状态回读不符: 期望 {hidden} 实际 {got_hidden}")
