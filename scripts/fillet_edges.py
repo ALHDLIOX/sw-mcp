@@ -26,15 +26,23 @@ def _cylinder_params(face, diameters, tol, gm):
     return p
 
 
-def _edge_key(edge, gm):
-    """曲线中点坐标，mm，取整 0.1。"""
-    q = gm(edge, "GetCurveParams2")
-    mid = gm(edge, "GetCurve").Evaluate((q[6] + q[7]) / 2)
-    return tuple(round(v * 1000, 1) for v in mid[:3])
+def _edge_mid_mm(edge, gm):
+    """曲线中点坐标（mm，不取整）；反向边由 _curve_span 按方向标志处理。"""
+    from scripts.sw_edge_select import _curve_span
+    start, end = _curve_span(list(gm(edge, "GetCurveParams2") or []))
+    mid = gm(edge, "GetCurve").Evaluate((start + end) / 2)
+    return tuple(v * 1000 for v in mid[:3])
 
 
-def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, get_member=None):
+def _round_key(mid):
+    """取整 0.1 mm，只用于去重和结果。"""
+    return tuple(round(v, 1) for v in mid)
+
+
+def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, get_member=None,
+                                 with_mid=False):
     """从目标直径的圆柱面出发枚举相贯棱，返回 [(edge, key)]，按 key 去重。
+    with_mid=True 时返回 [(edge, key, 精确中点 mm)]，点选用精确中点。
 
     棱两侧的面都得是目标圆柱面，且轴向 |cos| ≤ parallel_cos（同向的是台阶或同一孔）。
     真机待验证：body.GetFaces()、face.GetEdges()。
@@ -55,10 +63,11 @@ def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, 
                     continue
                 if abs(sum(a[3 + i] * b[3 + i] for i in range(3))) > parallel_cos:
                     continue
-                key = _edge_key(edge, gm)
+                mid = _edge_mid_mm(edge, gm)
+                key = _round_key(mid)
                 if key not in seen:
                     seen.add(key)
-                    out.append((edge, key))
+                    out.append((edge, key, mid) if with_mid else (edge, key))
     return out
 
 
@@ -73,21 +82,32 @@ def _same(x, y):
         return False
 
 
-def select_edges(part, keys, edges=None, nodisp=None):
-    """选中棱并返回选中数量。edges 为 {key: IEdge} 时按对象选，否则按坐标选。
+def select_edges(part, keys, edges=None, nodisp=None, mids=None, get_member=None):
+    """选中棱并返回选中数量；按坐标选时还核对选到的棱就是目标，核对不上返回 -1。
 
+    edges 为 {key: IEdge} 时按对象选；否则按 mids（{key: 精确中点 mm}，缺省退回 key）坐标选。
     真机待验证：Extension.SelectByID2(..., "EDGE", ...)、Edge.Select4、
-    SelectionManager.GetSelectedObjectCount2(-1)。
+    SelectionManager.GetSelectedObjectCount2(-1) 和 GetSelectedObject6(i, -1)。
     """
+    gm = get_member or _default_get_member()
     nodisp = nodisp or _default_nodisp
     part.ClearSelection2(True)
     for key in keys:
         if edges is not None:
             edges[key].Select4(True, nodisp())
         else:
-            x, y, z = (v / 1000 for v in key)
+            x, y, z = (v / 1000 for v in (mids or {}).get(key, key))
             part.Extension.SelectByID2("", "EDGE", x, y, z, True, 0, nodisp(), 0)
-    return part.SelectionManager.GetSelectedObjectCount2(-1)
+    sm = part.SelectionManager
+    n = sm.GetSelectedObjectCount2(-1)
+    if edges is None and n == len(keys):
+        got = set()
+        for i in range(1, n + 1):
+            obj = sm.GetSelectedObject6(i, -1)
+            got.add(_round_key(_edge_mid_mm(obj, gm)) if obj is not None else None)
+        if got != set(keys):
+            return -1
+    return n
 
 
 def _volume(part):
@@ -95,55 +115,78 @@ def _volume(part):
     return part.Extension.CreateMassProperty().Volume
 
 
-def fillet_selected(part, r, volume_fn=None, nbodies=1, get_member=None, min_dvol_mm3=0.01):
+class FilletRollbackError(RuntimeError):
+    """倒角失败后回滚没成功，模型里可能残留特征，必须停下人工处理。"""
+
+
+def _rollback(part, f):
+    name = getattr(f, "Name", "?")
+    part.ClearSelection2(True)
+    if f.Select2(False, 0) is False or part.Extension.DeleteSelection2(2) is False:
+        raise FilletRollbackError("回滚失败，残留特征：%s" % name)
+
+
+def fillet_selected(part, r, volume_fn=None, nbodies=None, get_member=None, min_dvol_mm3=0.01):
     """对当前选择倒圆角 r（mm）。成功返回特征；失败删除特征并返回 None。
 
-    成功判据：特征非空、实体数仍为 nbodies、无错误码、体积变化不小于 min_dvol_mm3（mm³）。
+    成功判据：特征非空、实体数等于 nbodies（缺省为试倒前的实体数）、无错误码、
+    体积变化不小于 min_dvol_mm3（mm³）。回滚不成功或建特征后读状态出错时抛异常（带残留特征名）。
     真机待验证：FeatureManager.FeatureFillet(195, r/1000, 0, 0)、GetErrorCode、
-    Extension.DeleteSelection2(2)。
+    Feature.Select2、Extension.DeleteSelection2(2)。
     """
     gm = get_member or _default_get_member()
     volume_fn = volume_fn or _volume
     before = volume_fn(part)
+    nb = len(part.GetBodies2(0, False)) if nbodies is None else nbodies
     f = part.FeatureManager.FeatureFillet(195, r / 1000, 0, 0)
     if f is None:
         return None
-    bad = gm(f, "GetErrorCode") if hasattr(f, "GetErrorCode") else 0
-    # volume_fn 返回 m³，阈值参数单位 mm³（1 mm³ = 1e-9 m³）
-    if len(part.GetBodies2(0, False)) != nbodies or bad or abs(volume_fn(part) - before) * 1e9 < min_dvol_mm3:
-        part.ClearSelection2(True)
-        f.Select2(False, 0)
-        part.Extension.DeleteSelection2(2)
-        return None
-    return f
+    try:
+        bad = gm(f, "GetErrorCode") if hasattr(f, "GetErrorCode") else 0
+        # volume_fn 返回 m³，阈值参数单位 mm³（1 mm³ = 1e-9 m³）
+        ok = (len(part.GetBodies2(0, False)) == nb and not bad
+              and abs(volume_fn(part) - before) * 1e9 >= min_dvol_mm3)
+    except Exception as e:
+        try:
+            _rollback(part, f)
+        except FilletRollbackError as e2:
+            raise e2 from e
+        raise
+    if ok:
+        return f
+    _rollback(part, f)
+    return None
 
 
 def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, fillet_fn=None,
-                       select_fn=None, say=print, rounds=4, name_fmt="圆角_相贯棱_R{r:g}_{n:02d}"):
+                       select_fn=None, say=print, rounds=4, name_fmt="圆角_相贯棱_R{r:g}_{n:02d}", nbodies=None):
     """对每个半径：按坐标选棱成组倒角，失败对半拆分到单条。
 
-    keys: 初始相贯棱 key 集合（来自 enumerate_intersection_edges，只枚举这一次）。
+    keys: 初始相贯棱 key 集合，或 {key: 精确中点 mm}（枚举时 with_mid=True 得到，点选用精确中点）。
+    nbodies: 期望实体数，缺省为每次试倒前的实体数（多实体零件也能用）。
     diameters / enumerate_fn: 需要重新枚举时用，二选一。
     选择数量对不上（倒角后旧棱被裁短、中点不在棱上）时才重新枚举一次再按对象选。
     返回 {"features": 成功圆角特征数, "failed": {r: [key...]}, "remaining": 剩余相贯棱数}。
-    EnableFeatureTree 关闭期间执行，异常时也恢复。
+    EnableFeatureTree 关闭期间执行，退出时恢复为原值；恢复失败会抛出。回滚失败（FilletRollbackError）直接停止。
     """
     if enumerate_fn is None:
-        enumerate_fn = lambda p: enumerate_intersection_edges(p, diameters)
-    fillet_fn = fillet_fn or (lambda p, r: fillet_selected(p, r))
+        enumerate_fn = lambda p: enumerate_intersection_edges(p, diameters, with_mid=True)
+    fillet_fn = fillet_fn or (lambda p, r: fillet_selected(p, r, nbodies=nbodies))
     select_fn = select_fn or select_edges
-    state = {"count": 0, "edges": None, "enum": 0}   # edges: 最近一次枚举 {key: edge}
+    mids = dict(keys) if isinstance(keys, dict) else {}   # key -> 精确中点
+    state = {"count": 0}
 
     def refresh():
-        state["edges"] = dict((k, e) for e, k in enumerate_fn(part))
-        state["enum"] += 1
-        return state["edges"]
+        items = enumerate_fn(part)
+        mids.clear()
+        mids.update((it[1], it[2]) for it in items if len(it) > 2)
+        return dict((it[1], it[0]) for it in items)
 
     def attempt(group, r, failed):
         group = [k for k in group]
         if not group:
             return
-        n = select_fn(part, group)
+        n = select_fn(part, group, mids=mids)
         if n != len(group):
             edges = refresh()
             group = [k for k in group if k in edges]   # 已不存在的（被倒掉或合并）直接丢
@@ -157,7 +200,6 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         if f is not None:
             state["count"] += 1
             f.Name = name_fmt.format(r=r, n=state["count"])
-            state["edges"] = None   # 缓存的 IEdge 已失效
             return
         if len(group) == 1:
             failed.append(group[0])
@@ -169,13 +211,15 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     failed_all = {}
     cur = list(keys)
     stale = False
-    toggled = False
+    fm = part.FeatureManager
+    orig = None
     try:
         try:
-            part.FeatureManager.EnableFeatureTree = False
-            toggled = True
+            orig = fm.EnableFeatureTree
+            fm.EnableFeatureTree = False
         except Exception as e:
             say("关特征树失败", e)
+            orig = None
         for r in radii:
             failed = failed_all.setdefault(r, [])
             for _ in range(rounds):
@@ -197,9 +241,10 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
             if not cur:
                 break
     finally:
-        if toggled:
+        if orig is not None:
             try:
-                part.FeatureManager.EnableFeatureTree = True
-            except Exception:
-                pass
+                fm.EnableFeatureTree = orig
+            except Exception as e:
+                say("恢复特征树失败，请手动打开 EnableFeatureTree", e)
+                raise
     return {"features": state["count"], "failed": failed_all, "remaining": len(cur)}
