@@ -54,6 +54,12 @@ GH_TOKEN="$(gh auth token)" node scripts/ci/capture_governance_attestation.cjs -
 
 ## 如何贡献
 
+### 记录踩到的问题
+
+- 使用 MCP 时遇到的 Bug、缺少的工具、用过的绕路办法、反复手写的脚本，都要记录。每个问题一个 Issue，使用「记录 MCP 使用问题」模板写清楚现象、期望和临时办法。
+- 提交前先查已有 Issue。同类问题第二次出现时，到原 Issue 的评论里补充这次的情况，不新开 Issue。
+- 在别的项目里使用 MCP 时遇到问题，先绕过问题继续手头的工作，再记到 Issue 里，不当场修改 MCP。
+
 ### 报告 Bug
 
 如果你发现了 Bug,请创建一个 Issue 并包含以下信息:
