@@ -90,6 +90,8 @@ def _load_automation_modules() -> None:
     design_spec = importlib.import_module("scripts.design_spec")
     build_spec = importlib.import_module("scripts.build_from_spec")
 
+    documents_module = importlib.import_module("scripts.sw_documents")
+
     exports = {
         "connect_solidworks": connect.connect_solidworks,
         "create_empty_dispatch_variant": connect.create_empty_dispatch_variant,
@@ -97,6 +99,8 @@ def _load_automation_modules() -> None:
         "mm": connect.mm,
         "new_document": connect.new_document,
         "open_document": connect.open_document,
+        "list_open_documents": documents_module.list_documents,
+        "activate_open_document": documents_module.activate_document,
         "save_document": connect.save_document,
         "extrude_boss": part.extrude_boss,
         "extrude_cut": part.extrude_cut,
@@ -872,6 +876,20 @@ class SolidWorksOpenDocumentInput(BaseInput):
         if not Path(os.path.expandvars(value)).expanduser().exists():
             raise ValueError(f"File does not exist: {value}")
         return value
+
+
+class SolidWorksListDocumentsInput(BaseInput):
+    """Input for listing open documents."""
+
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SolidWorksActivateDocumentInput(BaseInput):
+    """Input for bringing an open document to the foreground."""
+
+    path: str = Field(..., min_length=1, description="Absolute path of the document to activate (case/separator-insensitive).")
+    open_if_needed: bool = Field(default=False, description="Open the document first if it is not already open.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
 class SolidWorksSaveDocumentInput(BaseInput):
@@ -3046,6 +3064,43 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
             raise_on_error=True,
         )
         return {"status": "ok", "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_list_documents",
+    title="List Open SolidWorks Documents",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_list_documents(params: SolidWorksListDocumentsInput = SolidWorksListDocumentsInput()) -> str:
+    """List open documents with title, path, type, unsaved-changes flag, read-only flag and which one is active. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
+
+    def op():
+        sw, _ = connect_solidworks(wait_seconds=1)
+        result = list_open_documents(sw)
+        result["status"] = "ok"
+        return result
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_activate_document",
+    title="Activate Open SolidWorks Document",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_activate_document(params: SolidWorksActivateDocumentInput) -> str:
+    """Bring an already-open document to the foreground and verify ActiveDoc; optionally open it first."""
+
+    def op():
+        sw, _ = connect_solidworks(wait_seconds=1)
+        return activate_open_document(
+            sw,
+            params.path,
+            open_if_needed=params.open_if_needed,
+            open_fn=lambda app, p: open_document(app, p, silent=True, raise_on_error=True),
+        )
 
     return _run_locked(op, params.response_format)
 
