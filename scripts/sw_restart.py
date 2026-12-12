@@ -37,6 +37,8 @@ AUTO_MIN_PROCESS_AGE_SECONDS = 120.0
 # 自动路径下结论前的探测窗口：不沿用调用方传的 wait_seconds（可能只有 0~1 秒）。
 AUTO_PROBE_SECONDS = 15.0
 AUTO_PROBE_INTERVAL_SECONDS = 1.0
+# 探测期内 CPU 时间增长超过这个值就算“在干活”（重建、打开大文件），不是卡死。
+AUTO_BUSY_CPU_SECONDS = 1.0
 LAUNCH_TASK_ENV = "SW_MCP_RESTART_TASK"
 RESTART_LOG_ENV = "SW_MCP_RESTART_LOG"
 KILL_WAIT_SECONDS = 30.0
@@ -192,8 +194,8 @@ def _default_get_active_object(prog_id: str) -> Any:
     return win32com.client.GetActiveObject(prog_id)
 
 
-def _default_process_age(pid: int) -> float | None:
-    """@brief 进程已运行秒数（GetProcessTimes）；读不到返回 None。真机待验证。"""
+def _process_times(pid: int) -> tuple[float, float] | None:
+    """@brief (进程已运行秒数, 累计 CPU 秒数=内核+用户)，GetProcessTimes；读不到返回 None。真机待验证。"""
     if os.name != "nt":
         return None
     try:
@@ -213,12 +215,28 @@ def _default_process_age(pid: int) -> float | None:
             if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
                                             ctypes.byref(kernel), ctypes.byref(user)):
                 return None
-            ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
-            return max(0.0, time.time() - (ticks / 1e7 - 11644473600))
+
+            def ticks(value):
+                return (value.dwHighDateTime << 32) | value.dwLowDateTime
+
+            age = max(0.0, time.time() - (ticks(created) / 1e7 - 11644473600))
+            return age, (ticks(kernel) + ticks(user)) / 1e7
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
         return None
+
+
+def _default_process_age(pid: int) -> float | None:
+    """@brief 进程已运行秒数；读不到返回 None。"""
+    times = _process_times(pid)
+    return times[0] if times else None
+
+
+def _default_cpu_seconds(pid: int) -> float | None:
+    """@brief 进程累计 CPU 秒数（内核+用户）；读不到返回 None。用来区分“忙碌”和“卡死”。"""
+    times = _process_times(pid)
+    return times[1] if times else None
 
 
 @dataclass
@@ -232,6 +250,7 @@ class Platform:
     get_active_object: Callable[[str], Any] = _default_get_active_object
     memory_mb: Callable[[int], float | None] = lambda pid: None
     process_age: Callable[[int], float | None] = _default_process_age
+    cpu_seconds: Callable[[int], float | None] = _default_cpu_seconds
     same_session: Callable[[int], bool | None] = _default_same_session
     window_state: Callable[[int], str | None] = _default_window_state
     log_file: Callable[[], str | None] = lambda: _default_log_file()
@@ -299,7 +318,11 @@ def _snapshot_documents(plat: Platform, pids: list[int]) -> dict[str, Any]:
     except Exception as exc:
         return {"readable": False, "com_reachable": False, "documents": [], "error": f"读不到：COM 不可达（{exc}）"}
     try:
-        return {**read_documents(sw), "com_reachable": True}
+        try:
+            process_id = int(_member(sw, "GetProcessID")) or None
+        except Exception:
+            process_id = None
+        return {**read_documents(sw), "com_reachable": True, "process_id": process_id}
     finally:
         del sw
         gc.collect()  # 杀进程前尽量释放 COM 代理
@@ -357,6 +380,11 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     if all_pids is None:
         return failed("SW_PROCESS_STATE_UNAVAILABLE", "无法枚举 SolidWorks 进程（非 Windows 或枚举失败），已放弃重启。")
     pids = [pid for pid in all_pids if only_pids is None or pid in only_pids]
+    # 只动和服务同会话的实例；别的会话或会话读不到的实例列出来但不碰。
+    untouched = [pid for pid in pids if plat.same_session(pid) is not True] if only_pids is None else []
+    pids = [pid for pid in pids if pid not in untouched]
+    if untouched:
+        note(logging.WARNING, f"另有 SLDWORKS 进程 {untouched} 不在本服务所在会话（或会话读不到），不会被重启")
 
     documents = _snapshot_documents(plat, pids)
     docs = documents["documents"]
@@ -370,11 +398,20 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         note(logging.WARNING, f"重启前打开文档 {len(docs)} 个，未存盘 {len(dirty)} 个: "
              f"{[d['title'] or d['path'] for d in dirty]}，未存盘状态不明 {len(unknown)} 个: "
              f"{[d['title'] or d['path'] for d in unknown]}；全部文档: {[d['title'] or d['path'] for d in docs]}")
+        # 文档清单只覆盖 ROT 里的那一个实例；其余要被杀的进程按“读不到”处理。
+        doc_pid = documents.get("process_id")
+        uncovered = [pid for pid in pids if pid != doc_pid and not (doc_pid is None and len(pids) == 1)]
+        if uncovered and not force:
+            return blocked("SW_RESTART_DIRTY_UNKNOWN",
+                           f"文档清单只覆盖 PID {doc_pid} 的实例，进程 {uncovered} 的未存盘状态读不到；"
+                           "确认可丢弃后传 force=true。", uncovered_pids=uncovered, untouched_pids=untouched,
+                           documents_before=documents)
         if (dirty or unknown) and not force:
             return blocked("SW_RESTART_DIRTY_DOCUMENTS",
                            f"有 {len(dirty)} 个未存盘文档、{len(unknown)} 个未存盘状态读不出的文档；"
                            "先保存，或确认可丢弃后传 force=true。",
-                           dirty_documents=dirty, unknown_documents=unknown, documents_before=documents)
+                           dirty_documents=dirty, unknown_documents=unknown, untouched_pids=untouched,
+                           documents_before=documents)
     else:
         note(logging.WARNING, f"重启前已打开文档和未存盘列表读不到（{documents.get('error')}）")
         if pids and not force:
@@ -443,6 +480,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         "status": "ok", "restarted": True, "auto_restarted": bool(auto), "reason": reason,
         "killed_pids": pids, "new_pid": new_pid, "memory_mb": memory, "elapsed_seconds": elapsed,
         "documents_before": documents, "executable": executable, "log": log, "log_file": log_path,
+        "untouched_pids": untouched,
     }
     if auto:
         result["message"] = f"已自动重启 SolidWorks，原因：{reason}"
@@ -465,6 +503,7 @@ class AutoRestartLimiter:
         self.window_seconds = window_seconds
         self._clock = clock
         self._last: float | None = None
+        self._previous: float | None = None
         self._lock = threading.Lock()
 
     def acquire(self) -> float | None:
@@ -473,21 +512,40 @@ class AutoRestartLimiter:
             now = self._clock()
             if self._last is not None and now - self._last < self.window_seconds:
                 return self.window_seconds - (now - self._last)
-            self._last = now
+            self._previous, self._last = self._last, now
             return None
+
+    def refund(self) -> None:
+        """@brief 退还最近一次登记（这次其实没有杀进程）。"""
+        with self._lock:
+            self._last = self._previous
 
 
 _limiter = AutoRestartLimiter()
 
 
-def _stuck_evidence(states: list[str | None], age: float | None) -> tuple[str | None, str]:
-    """@brief 由探测期间的主窗口状态序列判断单个进程：返回 (卡死证据或 None, 不满足时的说明)。"""
+def _stuck_evidence(states: list[str | None], age: float | None,
+                    cpu: list[float | None] | None = None) -> tuple[str | None, str]:
+    """@brief 由探测期间的主窗口状态和 CPU 时间判断单个进程：返回 (卡死证据或 None, 不满足时的说明)。
+
+    CPU 时间在探测期内明显增长说明在干活（重建、打开大文件），不算卡死；CPU 读不到按“排除不了忙碌”处理。
+    窗口持续 hung 也要过了加载保护期，避免杀掉正在加载插件的新实例。
+    """
+    known = [value for value in (cpu or []) if value is not None]
+    if len(known) < 2:
+        return None, "CPU 时间读不到，排除不了正在忙碌"
+    if known[-1] - known[0] > AUTO_BUSY_CPU_SECONDS:
+        return None, f"探测期内 CPU 时间增长 {known[-1] - known[0]:.1f} 秒，仍在干活（重建/打开文件等），不是卡死"
+    loaded = age is not None and age >= AUTO_MIN_PROCESS_AGE_SECONDS
+    age_text = "读不到" if age is None else f"仅 {age:.0f} 秒"
     if states and all(state == "hung" for state in states):
-        return "主窗口持续无响应（IsHungAppWindow）", ""
+        if loaded:
+            return "主窗口持续无响应（IsHungAppWindow）且 CPU 几乎不动", ""
+        return None, f"主窗口无响应，但进程年龄{age_text}，可能仍在加载"
     if states and all(state == "none" for state in states):
-        if age is not None and age >= AUTO_MIN_PROCESS_AGE_SECONDS:
-            return f"进程已运行 {age:.0f} 秒（超过 {AUTO_MIN_PROCESS_AGE_SECONDS:.0f} 秒加载保护期）仍没有主窗口", ""
-        return None, f"没有主窗口，但进程年龄 {'读不到' if age is None else f'仅 {age:.0f} 秒'}，可能仍在加载"
+        if loaded:
+            return f"进程已运行 {age:.0f} 秒（超过 {AUTO_MIN_PROCESS_AGE_SECONDS:.0f} 秒加载保护期）仍没有主窗口，CPU 几乎不动", ""
+        return None, f"没有主窗口，但进程年龄{age_text}，可能仍在加载"
     if any(state == "responsive" for state in states):
         return None, "主窗口能响应（不是卡死）"
     return None, "主窗口状态读不到或时好时坏，没有持续卡死的证据"
@@ -501,7 +559,8 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
     条件（全部满足才杀）：
     1. 只考虑和本服务进程同会话的 SLDWORKS.exe，其它会话的一律不碰；
     2. 探测 ``AUTO_PROBE_SECONDS`` 秒内 GetActiveObject 始终取不到（取到就说明 COM 可达，报错不杀）；
-    3. 每个同会话进程都有卡死证据：主窗口持续 IsHungAppWindow，或超过加载保护期仍没有主窗口。
+    3. 每个同会话进程都有卡死证据：过了加载保护期，且主窗口持续 IsHungAppWindow 或始终没有主窗口，
+       并且探测期内 CPU 时间几乎不增长（增长说明在重建/打开文件，不是卡死）。
     不满足时抛 code=SW_INSTANCE_NOT_READY 的 RestartError，信息里写明为什么没重启，不占频率额度。
     读不到未存盘列表照 12-08 的决定仍重启，日志里写明。真机待验证：同会话/窗口判定在 318 上的表现。
     """
@@ -525,6 +584,7 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
         raise refuse([f"SLDWORKS 进程 {other} 不在本服务所在会话（或会话读不到），不处理"])
 
     states: dict[int, list[str | None]] = {pid: [] for pid in same}
+    cpu: dict[int, list[float | None]] = {pid: [] for pid in same}
     end = plat.clock() + AUTO_PROBE_SECONDS
     while True:
         try:
@@ -535,6 +595,7 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
             raise refuse(["探测期间 COM 已可达（能取到 SolidWorks 实例），不是卡死，请直接重试连接"])
         for pid in same:
             states[pid].append(plat.window_state(pid))
+            cpu[pid].append(plat.cpu_seconds(pid))
         if plat.clock() >= end:
             break
         plat.sleep(AUTO_PROBE_INTERVAL_SECONDS)
@@ -542,7 +603,7 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
     evidence: dict[int, str] = {}
     reasons = []
     for pid in same:
-        found, why = _stuck_evidence(states[pid], plat.process_age(pid))
+        found, why = _stuck_evidence(states[pid], plat.process_age(pid), cpu[pid])
         if found:
             evidence[pid] = found
         else:
@@ -557,6 +618,8 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
                            f"不再重复以防循环。原错误: {original}")
     result = restart_solidworks(confirm=True, force=True, auto=True, only_pids=same, platform=plat, environ=environ,
                                 reason=f"connect 遇到 SW_INSTANCE_NOT_READY，卡死证据 {evidence}: {original}")
+    if result["status"] == "blocked":
+        (limiter or _limiter).refund()  # 复核时没有杀进程，不占额度
     if result["status"] != "ok":
         raise RestartError(result.get("error_code", "SW_RESTART_FAILED"), result.get("message", "自动重启失败"), result)
     return result

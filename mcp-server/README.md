@@ -65,15 +65,16 @@ python mcp-server\server.py
 
 ### 重启 SolidWorks
 
-`solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值，再强杀 `SLDWORKS.exe`、重新启动（不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档、读不出是否未存盘的文档、或有进程但读不到文档列表（COM 不可达，无法确认有没有未存盘修改）时，没传 `force=true` 一律拒绝。
+`solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值，再强杀 `SLDWORKS.exe`、重新启动（不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档、读不出是否未存盘的文档、或有进程但读不到文档列表（COM 不可达，无法确认有没有未存盘修改）时，没传 `force=true` 一律拒绝。手动重启只处理和服务同会话的 `SLDWORKS.exe`，别的会话里的实例在返回的 `untouched_pids` 里列出、不会被碰；文档清单只覆盖 ROT 里的那一个实例，同会话还有其它实例时，它们按“读不到”处理，同样需要 `force=true`。
 
 `solidworks_connect` 和 `solidworks_health_check(start_solidworks=true)` 遇到 `SW_INSTANCE_NOT_READY` 时，**只有拿到卡死证据才自动重启**，结果里写明“已自动重启”和原因。条件全部满足才杀：
 
 - 只处理和 MCP 服务同一 Windows 会话的 `SLDWORKS.exe`；
 - 探测 15 秒（不沿用调用方的 `wait_seconds`）内 `GetActiveObject` 始终取不到，取到则报错不杀；
-- 主窗口持续无响应（`IsHungAppWindow`），或进程已超过 120 秒加载保护期仍没有主窗口。
+- 进程已超过 120 秒加载保护期，且主窗口持续无响应（`IsHungAppWindow`）或始终没有主窗口；
+- 探测期内进程 CPU 时间几乎不增长（增长超过 1 秒说明在重建或打开文件，不算卡死；CPU 时间读不到时同样不杀）。
 
-不满足时照旧报 `SW_INSTANCE_NOT_READY`，信息里写明没重启的原因（权限级别/会话不同导致 ROT 看不见、仍在加载、窗口可响应等），不占频率额度。另外：同一服务进程 10 分钟内自动重启最多 1 次，超过报 `SW_RESTART_RATE_LIMITED`；`SW_MCP_AUTO_RESTART=0` 关闭；进程不存在时 `connect` 照旧直接启动，不算重启。杀进程时读不到未存盘列表，照常重启并在日志里写明。
+不满足时照旧报 `SW_INSTANCE_NOT_READY`，信息里写明没重启的原因（权限级别/会话不同导致 ROT 看不见、仍在加载、窗口可响应等），不占频率额度。另外：同一服务进程 10 分钟内自动重启最多 1 次，超过报 `SW_RESTART_RATE_LIMITED`；`SW_MCP_AUTO_RESTART=0` 关闭；进程不存在时 `connect` 照旧直接启动，不算重启。杀进程时读不到未存盘列表，照常重启并在日志里写明。如果根因其实是“COM 启动的实例不在 ROT 里”，此时主窗口响应正常，自动路径按设计不会重启，需要手动调用 `solidworks_restart`。
 
 重启日志除返回值外，追加写入 `SW_MCP_RESTART_LOG`（默认 `%TEMP%\sw-mcp-restart.log`）。
 

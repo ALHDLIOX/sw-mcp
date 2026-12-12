@@ -66,6 +66,7 @@ class FakeWorld:
         self.windows = {}       # pid -> "hung"/"responsive"/"none"；默认 hung
         self.log_file = log_file
         self.launch_error = None
+        self.cpu_rate = {}      # pid -> 每个假时钟秒增加的 CPU 秒数；默认 0（不占 CPU）
 
     def get_active_object(self, prog_id):
         assert prog_id == "SldWorks.Application"
@@ -99,6 +100,7 @@ class FakeWorld:
             list_pids=lambda: list(self.pids), kill=self.kill, launch=self.launch,
             executable=lambda: self.exe, get_active_object=self.get_active_object,
             memory_mb=lambda pid: 1234.5, process_age=lambda pid: self.ages.get(pid),
+            cpu_seconds=lambda pid: self.cpu_rate.get(pid, 0.0) * self.now + 50.0,
             same_session=lambda pid: self.sessions.get(pid, True),
             window_state=lambda pid: self.windows.get(pid, "hung"),
             log_file=lambda: self.log_file,
@@ -281,6 +283,68 @@ def test_young_process_without_window_is_not_killed():
     assert caught.value.code == "SW_INSTANCE_NOT_READY" and "仅 40 秒" in str(caught.value)
     assert world.killed == []
     assert limiter.acquire() is None  # 没占频率额度
+
+
+def test_busy_cpu_means_working_not_stuck():
+    # 窗口冻结（hung）但 CPU 在涨：正在重建，不杀
+    world = FakeWorld(com_docs=None)
+    world.ages = {100: 3600.0}
+    world.cpu_rate = {100: 0.8}
+    with pytest.raises(RestartError) as caught:
+        auto(world)
+    assert caught.value.code == "SW_INSTANCE_NOT_READY"
+    assert "仍在干活" in str(caught.value)
+    assert world.killed == [] and world.launched == []
+
+
+def test_unreadable_cpu_time_is_not_evidence():
+    world = FakeWorld(com_docs=None)
+    world.ages = {100: 3600.0}
+    plat = world.platform()
+    plat.cpu_seconds = lambda pid: None
+    with pytest.raises(RestartError) as caught:
+        connect_with_auto_restart(make_connect(world, []), platform=plat,
+                                  limiter=AutoRestartLimiter(clock=lambda: world.now), environ={})
+    assert "CPU 时间读不到" in str(caught.value)
+    assert world.killed == []
+
+
+def test_hung_window_of_young_process_is_not_killed():
+    world = FakeWorld(com_docs=None)
+    world.ages = {100: 40.0}   # 刚启动，还在加载插件
+    with pytest.raises(RestartError) as caught:
+        auto(world)
+    assert "可能仍在加载" in str(caught.value)
+    assert world.killed == []
+
+
+def test_blocked_recheck_refunds_the_rate_limit_slot():
+    world = FakeWorld(com_docs=None)
+    world.ages = {100: 3600.0}
+    plat = world.platform()
+    reachable = {"on": False}
+    real = plat.get_active_object
+
+    def flaky(prog_id):
+        # 探测期不可达，复核快照时变得可达
+        if reachable["on"]:
+            return FakeSW(100, [FakeDoc("dirty", True)])
+        return real(prog_id)
+    plat.get_active_object = flaky
+    real_window = plat.window_state
+
+    def window(pid):
+        # 探测的最后一轮采样之后 COM 才变得可达，于是走到 restart 内部的复核
+        reachable["on"] = world.now >= sw_restart.AUTO_PROBE_SECONDS
+        return real_window(pid)
+    plat.window_state = window
+    limiter = AutoRestartLimiter(clock=lambda: world.now)
+    with pytest.raises(RestartError) as caught:
+        connect_with_auto_restart(make_connect(world, []), platform=plat, limiter=limiter, environ={})
+    assert caught.value.code == "SW_INSTANCE_NOT_READY"
+    assert "复核时 COM 可达" in str(caught.value)  # 确认走的是 restart 内部复核而不是探测期
+    assert world.killed == []
+    assert limiter.acquire() is None  # 额度已退还
 
 
 def test_unknown_window_state_is_not_evidence():

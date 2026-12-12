@@ -2018,7 +2018,7 @@ def _connect_with_auto_restart(**kwargs):
     from scripts.sw_restart import connect_with_auto_restart
 
     def connect():
-        _lock_state["operation"] = "solidworks_connect（可能正在自动重启 SolidWorks，最长约 150 秒）"
+        _lock_state["operation"] = "solidworks_connect（可能正在自动重启 SolidWorks，最长约 3 分钟）"
         return connect_solidworks(**kwargs)
 
     result, info = connect_with_auto_restart(connect, platform=_restart_platform())
@@ -2106,7 +2106,7 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
     def op():
         from scripts.sw_restart import restart_solidworks
 
-        _lock_state["operation"] = "solidworks_restart（重启中，最长约 150 秒）"
+        _lock_state["operation"] = f"solidworks_restart（重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
         result = restart_solidworks(confirm=params.confirm, force=params.force, reason="solidworks_restart 调用",
                                     timeout_seconds=params.start_timeout_seconds, platform=_restart_platform())
         if result.get("restarted"):
