@@ -251,9 +251,12 @@ class CloseTargetError(RuntimeError):
     """关闭目标无法唯一确定（未打开或匹配到多个），此时一个文档都不关。"""
 
 
-def close_by_title(sw, title: str) -> Any:
-    """按标题关闭文档，不保存。真机待验证：``CloseDoc`` 的返回值（可能为 None）。"""
-    return sw.CloseDoc(title)
+def close_by_name(sw, name: str) -> Any:
+    """按名称关闭文档，不保存。调用方传完整路径（有路径时），避免隐藏扩展名下同名文档关错。
+
+    真机待验证：``CloseDoc`` 是否接受完整路径、返回值（可能为 None）。
+    """
+    return sw.CloseDoc(name)
 
 
 def _match_target(models: List[Any], target: str) -> List[Any]:
@@ -282,19 +285,31 @@ def _doc_key(model) -> str:
     return path or "title:" + str(get_com_member(model, "GetTitle") or "")
 
 
+class CloseMismatchError(RuntimeError):
+    """关闭后回读发现多关了别的文档；调用方应停止并把已关情况报告出去。"""
+
+
+def _snapshot(models: List[Any]) -> Dict[str, Dict[str, str]]:
+    return {_doc_key(m): {"title": str(get_com_member(m, "GetTitle") or ""),
+                          "path": str(get_com_member(m, "GetPathName") or "")} for m in models}
+
+
 def close_documents(sw, targets: List[str], *, save_changes: bool = False,
                     save: Optional[Callable[[Any], bool]] = None,
-                    close: Callable = close_by_title,
+                    close: Callable = close_by_name,
                     documents: Callable = read_open_documents,
                     active: Callable = read_active_document,
                     activate: Callable = activate_by_name,
                     on_closed: Optional[Callable[[Any], None]] = None) -> Dict[str, Any]:
     """只关指定文档（路径或文件名），不先激活，也不动其他文档。
 
-    - 先全部解析：任一目标未打开或匹配多个（同名不同目录）就抛 CloseTargetError，一个都不关。
+    - 先全部解析：任一目标未打开或匹配多个就抛 CloseTargetError，一个都不关。
+    - 关闭时传完整路径（无路径的新文档才用标题），关前核对目标仍开着，关后按路径回读：
+      目标之外的文档少了就停止并报错（``error``，``unexpectedly_closed`` 列出多关的），不再关后面的。
     - ``save_changes`` 为真且文档有未保存修改时先保存，保存失败则不关；为假则丢弃修改。
     - 关前记下活动文档；关完后若它还开着但前台变了，切回去并回读；它自己被关掉则不切。
-    - 关后回读已打开文档，仍在的记入 ``still_open``（例如还被已打开装配体引用的零件关不掉）。
+    - 目标关后仍开着的（例如还被已打开装配体引用）记入 ``still_open``，不带 discarded_changes。
+    - 中途抛异常时不丢进度：返回已关掉的 ``closed`` 加 ``error``，状态 ``partial``。
     """
     if not targets:
         raise ValueError("targets 不能为空")
@@ -320,36 +335,59 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
     before_title = str(get_com_member(before, "GetTitle") or "") if before is not None else ""
 
     closed: List[Dict[str, Any]] = []
+    still_open: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
-    for model in resolved:
-        info = _describe(model)
-        entry = {"title": info["title"], "path": info["path"]}
-        saved = False
-        if info["dirty"] and save_changes:
-            if not save(model):
-                failed.append({**entry, "reason": "保存失败，未关闭"})
-                continue
-            saved = True
-        close(sw, info["title"])
-        if on_closed is not None:
-            on_closed(model)
-        closed.append({**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved})
-
-    remaining = {_doc_key(m) for m in documents(sw)}
-    still_open = [c for c in closed if (normalize_path(c["path"]) or "title:" + c["title"]) in remaining]
-    closed = [c for c in closed if c not in still_open]
+    unexpected: List[Dict[str, str]] = []
+    error: Optional[str] = None
+    try:
+        for model in resolved:
+            info = _describe(model)
+            entry = {"title": info["title"], "path": info["path"]}
+            key = _doc_key(model)
+            snap = _snapshot(documents(sw))
+            if key not in snap:
+                raise CloseMismatchError(f"关闭前目标已不在已打开文档中: {info['path'] or info['title']}")
+            saved = False
+            if info["dirty"] and save_changes:
+                if not save(model):
+                    failed.append({**entry, "reason": "保存失败，未关闭"})
+                    continue
+                saved = True
+            close(sw, info["path"] or info["title"])
+            if on_closed is not None:
+                on_closed(model)
+            after = _snapshot(documents(sw))
+            unexpected = [v for k, v in snap.items() if k != key and k not in after]
+            if unexpected:
+                if key not in after:
+                    closed.append({**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved})
+                raise CloseMismatchError("关闭后发现多关了别的文档，已停止: "
+                                         + ", ".join(u["path"] or u["title"] for u in unexpected))
+            if key in after:
+                still_open.append({**entry, "saved": saved,
+                                   "reason": "关闭后仍在已打开文档中（可能被其他已打开文档引用）"})
+            else:
+                closed.append({**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved})
+    except Exception as exc:  # 含 COM 异常：保住已关闭的进度，不让调用方以为一个都没关
+        error = f"{type(exc).__name__}: {exc}"
 
     restored = False
-    now = active(sw)
-    if before is not None and before_key in remaining and (now is None or _doc_key(now) != before_key):
-        activate(sw, before_title or before_path)
+    now = None
+    restore_error: Optional[str] = None
+    try:
+        remaining = {_doc_key(m) for m in documents(sw)}
         now = active(sw)
-        if now is None or _doc_key(now) != before_key:
-            activate(sw, before_path)
+        if before is not None and before_key in remaining and (now is None or _doc_key(now) != before_key):
+            activate(sw, before_title or before_path)
             now = active(sw)
-        restored = now is not None and _doc_key(now) == before_key
-    result = {
-        "status": "ok" if not failed and not still_open else "partial",
+            if now is None or _doc_key(now) != before_key:
+                activate(sw, before_path)
+                now = active(sw)
+            restored = now is not None and _doc_key(now) == before_key
+    except Exception as exc:
+        restore_error = f"{type(exc).__name__}: {exc}"
+    result: Dict[str, Any] = {
+        "status": "ok" if not (failed or still_open or error or restore_error) else "partial",
         "closed": closed,
         "active_path": str(get_com_member(now, "GetPathName") or "") if now is not None else None,
         "active_restored": restored,
@@ -357,5 +395,11 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
     if failed:
         result["failed"] = failed
     if still_open:
-        result["still_open"] = [{**c, "reason": "关闭后仍在已打开文档中（可能被其他已打开文档引用）"} for c in still_open]
+        result["still_open"] = still_open
+    if unexpected:
+        result["unexpectedly_closed"] = unexpected
+    if error:
+        result["error"] = error
+    if restore_error:
+        result["restore_error"] = restore_error
     return result

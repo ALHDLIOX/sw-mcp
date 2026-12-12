@@ -103,6 +103,7 @@ def _load_automation_modules() -> None:
         "list_open_documents": documents_module.list_documents,
         "activate_open_document": documents_module.activate_document,
         "close_open_documents": documents_module.close_documents,
+        "read_document_dirty": documents_module.read_save_flag,
         "CloseTargetError": documents_module.CloseTargetError,
         "save_document": connect.save_document,
         "extrude_boss": part.extrude_boss,
@@ -3335,7 +3336,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
         title = get_com_member(model, "GetTitle")
         saved = False
-        if params.save_changes and bool(get_com_member(model, "GetSaveFlag", False)):
+        if params.save_changes and read_document_dirty(model):
             if not save_document(model):
                 return {"status": "error", "error_type": "SaveFailed", "message": f"保存失败，未关闭: {title}"}
             saved = True

@@ -15,12 +15,29 @@ from scripts import sw_documents as docs  # noqa: E402
 from tests.test_sw_documents import CloseSW, FakeDoc  # noqa: E402
 
 
+_UNSET = object()
+
+
+def sw_connect_get_com_member(obj, attr_name, *args, default=_UNSET):
+    """和 sw_connect.get_com_member 同签名：位置参数是调用参数，默认值只能用 default=。"""
+    try:
+        member = getattr(obj, attr_name)
+    except AttributeError:
+        if default is not _UNSET:
+            return default
+        raise
+    if args:
+        return member(*args)
+    return member() if callable(member) else member
+
+
 def _call(monkeypatch, sw, params, save=lambda m: True):
     cleared = []
     monkeypatch.setattr(server, "_run_locked", lambda op, fmt, *a, **k: op())
     for name, value in {
         "connect_solidworks": lambda wait_seconds=1: (sw, sw.ActiveDoc),
-        "get_com_member": docs.get_com_member,
+        "get_com_member": sw_connect_get_com_member,
+        "read_document_dirty": docs.read_save_flag,
         "save_document": save,
         "close_open_documents": docs.close_documents,
         "CloseTargetError": docs.CloseTargetError,

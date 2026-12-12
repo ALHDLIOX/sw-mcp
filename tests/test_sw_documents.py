@@ -213,22 +213,40 @@ def test_activate_by_file_name_with_open_if_needed_already_open_skips_open_fn():
 # ---- close_documents --------------------------------------------------------
 
 class CloseSW(FakeSW):
-    """CloseDoc 会真的从列表里移除；关掉活动文档后前台落到列表里下一个（模拟 SolidWorks 乱切）。"""
+    """CloseDoc 会真的从列表里移除；关掉文档后前台漂到第一个文档（模拟 SolidWorks 乱切）。
 
-    def __init__(self, documents, active=None, keep_open=()):
+    name 先按完整路径匹配，再按标题（隐藏扩展名时同名文档取列表里第一个，和真机的歧义一致）。
+    blind_title=True 时无视路径、只按标题关，模拟 CloseDoc 不认路径。
+    """
+
+    def __init__(self, documents, active=None, keep_open=(), blind_title=False, fail_on=None):
         super().__init__(documents, active)
         self.closed = []
+        self.close_names = []
         self.keep_open = set(keep_open)
+        self.blind_title = blind_title
+        self.fail_on = fail_on
 
-    def CloseDoc(self, title):
-        self.closed.append(title)
-        if title in self.keep_open:
+    def CloseDoc(self, name):
+        self.close_names.append(name)
+        if name == self.fail_on:
+            raise RuntimeError("COM 异常")
+        gone = None
+        if not self.blind_title:
+            gone = next((d for d in self.documents if docs.normalize_path(d.GetPathName()) == docs.normalize_path(name)), None)
+        if gone is None:
+            # 不认路径时按“隐藏扩展名后的标题”关：取路径的文件名主干，或直接是标题
+            stem = name.replace("\\", "/").rsplit("/", 1)[-1]
+            titles = {stem, stem.rsplit(".", 1)[0]}
+            gone = next(d for d in self.documents if d.GetTitle() in titles)
+        self.closed.append(gone.GetTitle())
+        if gone.GetTitle() in self.keep_open:
             return
-        gone = next(d for d in self.documents if d.GetTitle() == title)
         self.documents.remove(gone)
-        if self.active is gone or (self.documents and self.active is not None):
-            # 关后台文档也让前台漂到第一个文档
-            self.active = self.documents[0] if self.documents else None
+        if self.documents and self.active is not None:
+            self.active = self.documents[0]
+        elif not self.documents:
+            self.active = None
 
 
 def _trio():
@@ -319,6 +337,7 @@ def test_close_still_open_is_reported_not_claimed():
     result = docs.close_documents(sw, ["wrench_up.SLDPRT"])
     assert result["status"] == "partial" and result["closed"] == []
     assert result["still_open"][0]["title"] == "wrench_up.SLDPRT"
+    assert "discarded_changes" not in result["still_open"][0]
 
 
 def test_close_calls_on_closed_hook_and_dedupes_targets():
@@ -327,3 +346,48 @@ def test_close_calls_on_closed_hook_and_dedupes_targets():
     hooked = []
     docs.close_documents(sw, ["wrench_up.SLDPRT", r"C:\W\wrench_up.SLDPRT"], on_closed=hooked.append)
     assert hooked == [b] and sw.closed == ["wrench_up.SLDPRT"]
+
+
+def _same_title_pair():
+    """隐藏扩展名：同名零件和装配体标题都是 A024。"""
+    part = FakeDoc("A024", r"C:\W\A024.SLDPRT", doc_type=1, dirty=True)
+    asm = FakeDoc("A024", r"C:\W\A024.SLDASM", doc_type=2, dirty=True)
+    return part, asm
+
+
+def test_close_passes_full_path_so_same_title_documents_are_not_mixed_up():
+    part, asm = _same_title_pair()
+    sw = CloseSW([asm, part], active=asm)  # 装配体排在前面：按标题关会先命中它
+    result = docs.close_documents(sw, [r"C:\W\A024.SLDPRT"])
+    assert sw.close_names == [r"C:\W\A024.SLDPRT"]
+    assert sw.documents == [asm]
+    assert [c["path"] for c in result["closed"]] == [r"C:\W\A024.SLDPRT"]
+    assert result["status"] == "ok"
+
+
+def test_close_stops_when_wrong_document_was_closed():
+    part, asm = _same_title_pair()
+    other = FakeDoc("B.SLDPRT", r"C:\W\B.SLDPRT")
+    sw = CloseSW([asm, part, other], active=other, blind_title=True)  # CloseDoc 只认标题，关到装配体
+    result = docs.close_documents(sw, [r"C:\W\A024.SLDPRT", r"C:\W\B.SLDPRT"])
+    assert result["status"] == "partial" and "多关了" in result["error"]
+    assert result["unexpectedly_closed"] == [{"title": "A024", "path": r"C:\W\A024.SLDASM"}]
+    assert sw.close_names == [r"C:\W\A024.SLDPRT"]  # 没有继续关后面的 B
+    assert other in sw.documents
+
+
+def test_close_extensionless_name_matching_part_and_assembly_is_ambiguous():
+    part, asm = _same_title_pair()
+    sw = CloseSW([asm, part], active=asm)
+    with pytest.raises(docs.CloseTargetError, match="完整路径"):
+        docs.close_documents(sw, ["A024"])
+    assert sw.close_names == []
+
+
+def test_close_exception_midway_keeps_progress_and_restores_active():
+    a, b, c = _trio()
+    sw = CloseSW([b, c, a], active=a, fail_on=r"C:\W\sub\wrench_down.SLDPRT")
+    result = docs.close_documents(sw, [r"C:\W\wrench_up.SLDPRT", r"C:\W\sub\wrench_down.SLDPRT"])
+    assert result["status"] == "partial" and "COM 异常" in result["error"]
+    assert [d["title"] for d in result["closed"]] == ["wrench_up.SLDPRT"]
+    assert result["active_path"] == r"C:\W\A024.SLDASM" and result["active_restored"] is True
