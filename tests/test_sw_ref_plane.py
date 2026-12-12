@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import dataclasses
 import sys
 import types
@@ -694,7 +695,7 @@ def _fake_hole_pipeline(holes_mod, monkeypatch, ops, cut_results):
     def fake_sketch(model, plane):
         if getattr(plane, "point_m", None) is not None:
             rp.select_face_for_sketch(model, plane, ops)
-        yield types.SimpleNamespace(sketch="SK", __str__=lambda self: "草图")
+        yield types.SimpleNamespace(sketch="SK", name="草图9")
 
     def fake_cut(model, sketch_ref, depth, direction=True):
         log["cuts"].append((depth, direction))
@@ -743,7 +744,7 @@ def test_counterbore_second_cut_failure_names_half_built_feature(holes_mod, monk
         return types.SimpleNamespace(Name="", cylinders=[((0.02, 0.01, 0.0), (0.0, 0.0, 1.0), 0.003)])
 
     _fake_hole_pipeline(holes_mod, monkeypatch, ops, [first])
-    with pytest.raises(RuntimeError, match="沉孔第二刀失败，已建的 沉孔_通孔 只有通孔"):
+    with pytest.raises(rp.RefPlaneError, match="找不到原来那个平面.*沉孔第二刀没建出来，已建的 沉孔_通孔 只有通孔"):
         holes_mod.create_counterbore_hole(FakeModel(), rp.ModelPoint(point), 0.006, 0.010, 0.004,
                                           plane_name=rp.FaceSketchTarget(point), name="沉孔")
 
@@ -761,3 +762,91 @@ def test_hole_axis_mismatch_errors_after_build(holes_mod, monkeypatch):
                         [types.SimpleNamespace(Name="", cylinders=[((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.0025)])])
     with pytest.raises(rp.RefPlaneError, match="孔.*偏离给定点"):
         holes_mod.create_through_hole(FakeModel(), rp.ModelPoint((0.01, 0.01, 0.02)), 0.005, plane_name="RP1", name="孔")
+
+
+@pytest.fixture
+def deleted_sketches(monkeypatch):
+    """sw_edit.delete_feature 换成桩，记下删除的草图名。"""
+    deleted = []
+    stub = types.ModuleType("scripts.sw_edit")
+    stub.delete_feature = lambda model, name, allow_sketch=True: deleted.append(name) or {"success": True}
+    monkeypatch.setitem(sys.modules, "scripts.sw_edit", stub)
+    return deleted
+
+
+def test_counterbore_second_cut_not_built_keeps_error_contract(holes_mod, monkeypatch, server_mod):
+    # 标准面上：通孔切到了材料，沉孔定深切除够不着，FeatureCut4 返回空
+    _fake_hole_pipeline(holes_mod, monkeypatch, FakeOps(), [types.SimpleNamespace(Name=""), None])
+    with pytest.raises(holes_mod.HoleFeatureCreationError) as caught:
+        holes_mod.create_counterbore_hole(FakeModel(), (0.0, 0.0), 0.006, 0.010, 0.004, plane_name="Front Plane", name="沉孔")
+    error = caught.value
+    assert error.code == "SW_HOLE_NOT_CREATED"
+    assert error.diagnostics["already_built"] == ["沉孔_通孔"]
+    assert "沉孔第二刀没建出来，已建的 沉孔_通孔 只有通孔" in str(error)
+    payload = json.loads(server_mod._tool_error(error))
+    assert payload["error_code"] == "SW_HOLE_NOT_CREATED" and payload["retryable"] is False
+    assert payload["diagnostics"]["already_built"] == ["沉孔_通孔"]
+
+
+def test_counterbore_second_cut_axis_mismatch_says_both_built(holes_mod, monkeypatch, server_mod):
+    ops = FakeOps()
+    axis = ((0.01, 0.01, 0.0), (0.0, 0.0, 1.0))
+    good = types.SimpleNamespace(Name="", cylinders=[axis + (0.003,)])
+    off = types.SimpleNamespace(Name="", cylinders=[((0.0115, 0.01, 0.0), (0.0, 0.0, 1.0), 0.005)])
+    _fake_hole_pipeline(holes_mod, monkeypatch, ops, [good, off])
+    with pytest.raises(rp.FeatureAxisError, match="偏离给定点 1.5000 mm.*沉孔_通孔 和 沉孔_沉孔 两个特征都在") as caught:
+        holes_mod.create_counterbore_hole(FakeModel(), rp.ModelPoint((0.01, 0.01, 0.02)), 0.006, 0.010, 0.004,
+                                          plane_name="RP1", name="沉孔")
+    payload = json.loads(server_mod._tool_error(caught.value))
+    assert payload["error_code"] == "SW_FEATURE_POSITION_MISMATCH" and payload["retryable"] is False
+    assert "solidworks_delete_feature" in payload["suggestion"]
+
+
+def test_hole_placement_failure_deletes_empty_sketch(holes_mod, monkeypatch, deleted_sketches):
+    ops = FakeOps()
+    ops.sketch_transform_data = lambda sketch: (_ for _ in ()).throw(RuntimeError("no"))
+    log = _fake_hole_pipeline(holes_mod, monkeypatch, ops, [])
+    with pytest.raises(rp.RefPlaneError, match="读不到草图坐标系.*已删除留下的空草图 草图9"):
+        holes_mod.create_through_hole(FakeModel(), rp.ModelPoint((0.01, 0.01, 0.02)), 0.005, plane_name="RP1", name="孔")
+    assert deleted_sketches == ["草图9"] and log["cuts"] == []
+    # 槽两端投影后重合：同样删掉空草图
+    ops.sketch_transform_data = lambda sketch: list(TOP_FRAME)
+    with pytest.raises(ValueError, match="投影到草图平面后重合.*已删除留下的空草图"):
+        holes_mod.create_semicircular_slot(FakeModel(), rp.ModelPoint((0.01, 0.01, 0.0)), rp.ModelPoint((0.01, 0.01, 0.02)),
+                                           0.004, plane_name="RP1", name="槽")
+    assert deleted_sketches == ["草图9", "草图9"]
+
+
+def test_hole_face_not_found_creates_no_sketch_to_delete(holes_mod, monkeypatch, deleted_sketches):
+    ops = FakeOps()
+    _fake_hole_pipeline(holes_mod, monkeypatch, ops, [])
+    with pytest.raises(rp.RefPlaneError, match="找不到面"):
+        holes_mod.create_through_hole(FakeModel(), (0.0, 0.0), 0.005, plane_name=rp.FaceSketchTarget((0.9, 0.9, 0.9)))
+    assert deleted_sketches == []
+
+
+def test_sketch_and_extrude_placement_failure_deletes_empty_sketch(server_mod, monkeypatch, deleted_sketches):
+    from contextlib import contextmanager
+    ops = FakeOps()
+    ops.sketch_transform_data = lambda sketch: (_ for _ in ()).throw(RuntimeError("no"))
+    seen = {}
+    _fake_sketch_pipeline(server_mod, monkeypatch, ops, seen)
+
+    @contextmanager
+    def fake_sketch(model, plane):
+        yield types.SimpleNamespace(sketch="SK", name="草图3")
+
+    monkeypatch.setattr(server_mod, "sketch", fake_sketch, raising=False)
+    with pytest.raises(rp.RefPlaneError, match="已删除留下的空草图 草图3"):
+        server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+            plane_name="RP1", shape="circle", radius_mm=3.0, depth_mm=2.0, center_model_mm=(1.0, 2.0, 3.0)))
+    assert deleted_sketches == ["草图3"] and "cut_kw" not in seen and "boss_kw" not in seen
+
+
+def test_discard_sketch_reports_when_delete_fails(monkeypatch):
+    stub = types.ModuleType("scripts.sw_edit")
+    stub.delete_feature = lambda model, name, allow_sketch=True: (_ for _ in ()).throw(LookupError(name))
+    monkeypatch.setitem(sys.modules, "scripts.sw_edit", stub)
+    error = ValueError("坏了")
+    rp.discard_sketch_after_error(FakeModel(), types.SimpleNamespace(name="草图5"), error)
+    assert str(error) == "坏了；留下的空草图 草图5 没删掉，请手动删除"

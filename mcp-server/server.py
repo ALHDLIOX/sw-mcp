@@ -1601,6 +1601,11 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
         if hasattr(exc, "warnings") and hasattr(exc, "error_code"):
             payload["file_load_errors"] = exc.error_code
             payload["file_load_warnings"] = exc.warnings
+        if str(code) == "SW_FEATURE_POSITION_MISMATCH":
+            payload["suggestion"] = (
+                "The feature was built but its read-back axis misses the requested model-space point. Inspect it, "
+                "delete it with solidworks_delete_feature, then retry with corrected coordinates; do not automatically retry."
+            )
         if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL"}:
             payload["status"] = "blocked"
     return _result(payload, response_format)
@@ -2639,30 +2644,37 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         plane = _sketch_plane_arg(params)
         points = [center] + ([corner2] if params.shape == "corner_rectangle" else []) + (
             [slot_end] if params.shape == "slot" else [])
-        with sketch(model, plane) as sketch_ref:
-            # 模型坐标点在这里按草图坐标系换算；非标准面时顺带返回草图坐标系
-            active = getattr(sketch_ref, "sketch", None)
-            if active is None and not sw_ref_plane.is_standard_plane(plane):
-                active = get_com_member(model.SketchManager, "ActiveSketch")
-            sketch_xy, placement = sw_ref_plane.place_points(active, points, plane)
-            (cx, cy) = sketch_xy[0]
-            if params.shape == "circle":
-                sketch_circle(model, cx, cy, mm(params.radius_mm))
-            elif params.shape == "rectangle":
-                sketch_rectangle(model, cx, cy, mm(params.width_mm), mm(params.height_mm))
-            elif params.shape == "corner_rectangle":
-                sketch_corner_rectangle(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1])
-            elif params.shape == "slot":
-                sketch_slot(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1], mm(params.radius_mm))
-            elif params.shape == "polygon":
-                sketch_polygon(model, cx, cy, mm(params.radius_mm or 10.0), params.sides)
-            sketch_quality = None
-            if params.fully_define:
-                from scripts.sw_sketch_quality import fully_define_sketch
-                try:
-                    sketch_quality = fully_define_sketch(model)
-                except Exception as error:
-                    sketch_quality = {"status": "error", "error": str(error)}
+        sketch_ref = None
+        try:
+            with sketch(model, plane) as sketch_ref:
+                # 模型坐标点在这里按草图坐标系换算；非标准面时顺带返回草图坐标系
+                active = getattr(sketch_ref, "sketch", None)
+                if active is None and not sw_ref_plane.is_standard_plane(plane):
+                    active = get_com_member(model.SketchManager, "ActiveSketch")
+                sketch_xy, placement = sw_ref_plane.place_points(active, points, plane)
+                (cx, cy) = sketch_xy[0]
+                if params.shape == "circle":
+                    sketch_circle(model, cx, cy, mm(params.radius_mm))
+                elif params.shape == "rectangle":
+                    sketch_rectangle(model, cx, cy, mm(params.width_mm), mm(params.height_mm))
+                elif params.shape == "corner_rectangle":
+                    sketch_corner_rectangle(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1])
+                elif params.shape == "slot":
+                    sketch_slot(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1], mm(params.radius_mm))
+                elif params.shape == "polygon":
+                    sketch_polygon(model, cx, cy, mm(params.radius_mm or 10.0), params.sides)
+                sketch_quality = None
+                if params.fully_define:
+                    from scripts.sw_sketch_quality import fully_define_sketch
+                    try:
+                        sketch_quality = fully_define_sketch(model)
+                    except Exception as error:
+                        sketch_quality = {"status": "error", "error": str(error)}
+        except sw_ref_plane.RefPlaneError as error:
+            # 草图里按模型坐标换算失败：退出草图后留下空草图，尽力删掉
+            if sketch_ref is not None:
+                sw_ref_plane.discard_sketch_after_error(model, sketch_ref, error)
+            raise
 
         # 318 实测：direction=True 时凸台逆草图法向、切除顺草图法向；面上草图法向朝外，默认取 False
         direction = _face_cut_into_material(params, "direction", False)

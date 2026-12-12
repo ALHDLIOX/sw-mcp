@@ -51,6 +51,36 @@ class RefPlaneError(RuntimeError):
     """参考面或平面定位失败；信息保持简短。"""
 
 
+class FeatureAxisError(RefPlaneError):
+    """特征已建，但回读的圆柱面轴和给定点对不上；调用方应检查并删除该特征，不要自动重试。"""
+
+    code = "SW_FEATURE_POSITION_MISMATCH"
+
+
+def add_error_note(error: BaseException, note: str) -> None:
+    """在异常信息后补一句说明，异常类型和属性（code、diagnostics 等）保持不变。"""
+    if error.args and isinstance(error.args[0], str):
+        error.args = (f"{error.args[0]}；{note}",) + tuple(error.args[1:])
+    else:
+        error.args = (note,) + tuple(error.args)
+
+
+def discard_sketch_after_error(model: Any, sketch_ref: Any, error: BaseException) -> None:
+    """草图里抛错后，退出草图会留下空草图：尽力删掉（sw_edit.delete_feature），结果写进异常信息。"""
+    name = str(getattr(sketch_ref, "name", "") or sketch_ref or "")
+    if not name:
+        return
+    try:
+        try:
+            from scripts.sw_edit import delete_feature
+        except ImportError:
+            from sw_edit import delete_feature
+        deleted = bool(delete_feature(model, name, allow_sketch=True).get("success"))
+    except Exception:
+        deleted = False
+    add_error_note(error, f"已删除留下的空草图 {name}" if deleted else f"留下的空草图 {name} 没删掉，请手动删除")
+
+
 def _member(obj: Any, name: str, *args: Any) -> Any:
     try:
         from scripts.sw_connect import get_com_member
@@ -477,10 +507,10 @@ def check_feature_axes(feature: Any, placement: Optional[dict], radius_m: float,
             off = math.sqrt(max(_dot(rel, rel) - along * along, 0.0))
             best = off if best is None else min(best, off)
         if best is None:
-            raise RefPlaneError(f"{feature_label} 已建，但回读不到半径 {radius_m * 1000.0:g} mm、"
+            raise FeatureAxisError(f"{feature_label} 已建，但回读不到半径 {radius_m * 1000.0:g} mm、"
                                 "轴沿草图法向的圆柱面（凸台可能整个长进了实体或方向反了），请检查后删除")
         if best > AXIS_TOL_M:
-            raise RefPlaneError(f"{feature_label} 已建，但轴线偏离给定点 {best * 1000.0:.4f} mm"
+            raise FeatureAxisError(f"{feature_label} 已建，但轴线偏离给定点 {best * 1000.0:.4f} mm"
                                 f"（给定 {item['model_mm']} mm），请删除后改用草图坐标")
         checks.append({"model_mm": item["model_mm"], "axis_offset_mm": round(best * 1000.0, 6)})
     return checks

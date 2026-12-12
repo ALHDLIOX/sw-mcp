@@ -132,11 +132,17 @@ def _circle_cut(model, plane_name: str, center, diameter: float, depth: float,
     按模型坐标给时建完回读孔轴，对不上报错。
     """
     direction = not reverse_direction
-    with sketch(model, plane_name) as sketch_name:
-        (sketch_xy,), placement = sw_ref_plane.place_points(_active_sketch(model, sketch_name), [center], plane_name)
-        segment = sketch_circle(model, sketch_xy[0], sketch_xy[1], diameter / 2.0)
-        if segment is None:
-            raise RuntimeError(f"创建圆草图失败: {feature_name}")
+    sketch_name = None
+    try:
+        with sketch(model, plane_name) as sketch_name:
+            (sketch_xy,), placement = sw_ref_plane.place_points(_active_sketch(model, sketch_name), [center], plane_name)
+            segment = sketch_circle(model, sketch_xy[0], sketch_xy[1], diameter / 2.0)
+            if segment is None:
+                raise RuntimeError(f"创建圆草图失败: {feature_name}")
+    except Exception as error:
+        if sketch_name is not None:   # 草图已开、在里面出错：退出后留下空草图
+            sw_ref_plane.discard_sketch_after_error(model, sketch_name, error)
+        raise
     feature = extrude_cut(model, sketch_name, depth, direction=direction)
     if feature is None:
         raise HoleFeatureCreationError(feature_name,
@@ -247,7 +253,15 @@ def create_counterbore_hole(
         recess_name, _xy, recess_placement = _circle_cut(
             model, plane_name, center, counterbore_diameter, counterbore_depth, f"{name}_沉孔", reverse_direction)
     except Exception as error:
-        raise RuntimeError(f"沉孔第二刀失败，已建的 {through_name} 只有通孔、没有沉孔，请删除后重试: {error}") from error
+        # 原样抛出（保留 HoleFeatureCreationError 的 code、diagnostics），只补上已建通孔的说明
+        if isinstance(error, sw_ref_plane.FeatureAxisError):
+            note = f"沉孔第二刀已建但位置不对，{through_name} 和 {name}_沉孔 两个特征都在，请检查后删除"
+        else:
+            note = f"沉孔第二刀没建出来，已建的 {through_name} 只有通孔、没有沉孔，请删除后重试"
+        if isinstance(error, HoleFeatureCreationError):
+            error.diagnostics = {**(error.diagnostics or {}), "already_built": [through_name]}
+        sw_ref_plane.add_error_note(error, note)
+        raise
     if placement is not None and recess_placement and recess_placement.get("axis_check") is not None:
         placement["axis_check"] = placement.get("axis_check", []) + recess_placement["axis_check"]
     return HoleFeatureEvidence(
@@ -311,14 +325,20 @@ def create_semicircular_slot(
     depth = 0.0 if float(depth) == 0.0 else _positive("depth", depth)
     if len(start) == len(end) and math.dist(start, end) <= 1e-12:
         raise ValueError("槽起点和终点不能重合")
-    with sketch(model, plane_name) as sketch_name:
-        (start, end), placement = sw_ref_plane.place_points(
-            _active_sketch(model, sketch_name), [start, end], plane_name)
-        if math.dist(start, end) <= 1e-12:
-            raise ValueError("槽起点和终点投影到草图平面后重合")
-        segments = sketch_slot(model, start[0], start[1], end[0], end[1], width / 2.0)
-        if segments is None:
-            raise RuntimeError(f"创建半圆端槽草图失败: {name}")
+    sketch_name = None
+    try:
+        with sketch(model, plane_name) as sketch_name:
+            (start, end), placement = sw_ref_plane.place_points(
+                _active_sketch(model, sketch_name), [start, end], plane_name)
+            if math.dist(start, end) <= 1e-12:
+                raise ValueError("槽起点和终点投影到草图平面后重合")
+            segments = sketch_slot(model, start[0], start[1], end[0], end[1], width / 2.0)
+            if segments is None:
+                raise RuntimeError(f"创建半圆端槽草图失败: {name}")
+    except Exception as error:
+        if sketch_name is not None:
+            sw_ref_plane.discard_sketch_after_error(model, sketch_name, error)
+        raise
     feature = extrude_cut(model, sketch_name, depth, direction=not reverse_direction)
     feature_name = _feature_name(feature, name)
     checks = sw_ref_plane.check_feature_axes(feature, placement, width / 2.0, feature_name)
