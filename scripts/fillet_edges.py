@@ -280,7 +280,7 @@ def _edge_alive(edge, mid, get_member=None, tol_mm=0.01):
 
 def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, fillet_fn=None,
                        select_fn=None, say=print, rounds=4, name_fmt="圆角_相贯棱_R{r:g}_{n:02d}", nbodies=None,
-                       edges=None, alive_fn=None, persist_fn=None, resolve_fn=None):
+                       edges=None, alive_fn=None, persist_fn=None, resolve_fn=None, passes=2):
     """对每个半径：成组倒角，失败对半拆分到单条。
 
     keys: 初始相贯棱 key 集合，或 {key: 参考点 mm}（枚举时 with_mid=True 得到）。
@@ -290,7 +290,9 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     选棱：枚举时给每条棱记持久引用（persist_fn），每次试倒前用 resolve_fn 把引用解析成当前有效的 IEdge
     （失败回滚后旧 IEdge 会失效，引用仍有效），然后 Select4。解析到的棱不再核对中点：邻棱倒成功后它会被裁短、
     中点会变，但仍是要倒的那条（12-09 版因此每倒成功一次就重新枚举一遍，约 40 s）。
-    引用解析不到说明棱已被倒掉或合并，直接从组里去掉，不枚举；每轮结束后统一枚举一次看还剩哪些。
+    引用解析不到说明棱已被倒掉或合并，直接从组里去掉，不枚举；每轮结束后也只按引用判断哪些还在。
+    所有半径过一遍后，只要有倒成功的就统一枚举一次核对（倒角会裁出新棱）；核对出还有剩，
+    再按全部半径过一遍（最多 passes 遍）。全部倒成功时函数内只枚举这一次。
     只有取不到持久引用的棱才用缓存的 IEdge 加 alive_fn(edge, 中点) 核对，核对不上才在试倒前重新枚举。
     不按坐标选：真机上 SelectByID2 按点选棱只选中 28 条里的 8 条，且选到的是别处的棱。
     返回 {"features": 成功圆角特征数, "failed": {r: [key...]}, "remaining": 剩余相贯棱数,
@@ -306,6 +308,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     persist_fn = persist_fn or _default_persist
     resolve_fn = resolve_fn or _default_resolve
     state = {"count": 0, "enums": 0}
+    done = set()                                          # 本次倒成功的 key（枚举刷新后清空）
     cache = {}                                            # key -> IEdge，最近一次枚举或解析的结果
     pids = {}                                             # key -> 持久引用
 
@@ -327,6 +330,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         mids.update((it[1], it[2]) for it in items if len(it) > 2)
         cache.clear()
         pids.clear()
+        done.clear()
         for it in items:
             remember(it[1], it[0])
         return cache
@@ -376,6 +380,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         say("  组 %d 条 R%g %s" % (len(group), r, "成功" if f is not None else "失败"))
         if f is not None:
             state["count"] += 1
+            done.update(group)                          # 倒成功的棱已经没了
             f.Name = name_fmt.format(r=r, n=state["count"])
             return
         if len(group) == 1:
@@ -385,9 +390,20 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         attempt(group[:h], r, failed)
         attempt(group[h:], r, failed)
 
+    def survivors(ks):
+        """倒完一轮后还在的棱：持久引用还能解析的。没持久引用的棱失效时退回枚举。"""
+        out, need_enum = [], False
+        for k in ks:
+            if k in done:
+                continue
+            e, need = current(k)
+            need_enum = need_enum or need
+            if e is not None:
+                out.append(k)
+        return list(refresh()) if need_enum else out
+
     failed_all = {}
     cur = list(keys)
-    stale = False
     fm = part.FeatureManager
     orig = None
     try:
@@ -399,24 +415,27 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
             fm.EnableFeatureTree = False
         except Exception as e:
             say("关特征树失败", e)
-        for r in radii:
-            failed = failed_all.setdefault(r, [])
-            for _ in range(rounds):
-                if stale:
-                    cur = list(refresh())
-                    stale = False
-                todo = [k for k in cur if k not in failed]
-                if not todo:
+        for _pass in range(passes):
+            changed = False
+            for r in radii:
+                failed = failed_all.setdefault(r, [])
+                for _ in range(rounds):
+                    todo = [k for k in cur if k not in failed]
+                    if not todo:
+                        break
+                    before = state["count"]
+                    attempt(todo, r, failed)
+                    if state["count"] == before:
+                        break
+                    changed = True
+                    cur = survivors(cur)
+                say("R%g 后剩 %d" % (r, len(cur)))
+                if not cur:
                     break
-                before = state["count"]
-                attempt(todo, r, failed)
-                if state["count"] == before:
-                    break
-                stale = True
-            if stale:
-                cur = list(refresh())
-                stale = False
-            say("R%g 后剩 %d" % (r, len(cur)))
+            if not changed:
+                break                                   # 本遍一条没倒成，拓扑没变，cur 就是实际剩余
+            cur = list(refresh())                       # 倒角会裁出新棱、合并棱：统一枚举一次核对
+            say("枚举核对剩 %d" % len(cur))
             if not cur:
                 break
     finally:

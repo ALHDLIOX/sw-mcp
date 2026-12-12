@@ -206,9 +206,11 @@ def test_selection_count_mismatch_re_enumerates():
     calls = {"enum": 0, "obj": 0}
     edge_objs = {k: object() for k in keys}
 
+    feats = []
+
     def enum(p):
         calls["enum"] += 1
-        return [(edge_objs[k], k) for k in keys]
+        return [] if feats else [(edge_objs[k], k) for k in keys]   # 倒成功后棱就没了
 
     def select_fn(p, ks, edges=None, **kw):
         if edges is None:
@@ -216,9 +218,13 @@ def test_selection_count_mismatch_re_enumerates():
         calls["obj"] += 1
         return len(ks)
 
+    def fillet_fn(p, r):
+        feats.append(Feat())
+        return feats[-1]
+
     res = fillet_edge_groups(part, keys, (2.0,), enumerate_fn=enum, select_fn=select_fn,
-                             fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
-    assert calls["obj"] == 1 and res["features"] == 1
+                             fillet_fn=fillet_fn, say=lambda *a: None, rounds=1)
+    assert calls["obj"] == 1 and res["features"] == 1 and res["remaining"] == 0
     assert calls["enum"] >= 1
 
 
@@ -454,7 +460,7 @@ def test_dead_or_moved_edge_triggers_one_enumeration():
 
     def enum(p):
         enum_calls.append(1)
-        return [(new[k], k, k) for k in (k1, k2)]
+        return [(new[k], k, k) for k in (k1, k2)] if len(enum_calls) == 1 else []   # 末尾核对时都倒完了
 
     def select_fn(p, ks, edges=None, **kw):
         picked.append(([edges[k] for k in ks], len(enum_calls)))
@@ -556,3 +562,33 @@ def test_keys_without_edges_enumerate_once_up_front():
                              select_fn=lambda p, ks, edges=None, **kw: picked.append(dict(edges)) or len(ks),
                              fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
     assert picked == [{k1: "new"}] and res["enumerations"] == 2 and res["remaining"] == 0
+
+
+def test_two_radii_enumerate_once_at_end_then_second_pass_for_new_edge():
+    """R2 失败的棱在 R1.5 倒；两个半径之间不枚举，只在最后核对一次。核对出新裁出的棱再过一遍。"""
+    ks = [(float(i), 0, 0) for i in range(3)]
+    new_k = (9.0, 0, 0)
+    gone, enum_calls, log = set(), [], []
+
+    def enum(p):
+        enum_calls.append(1)
+        return [("e-new", new_k, new_k)] if len(enum_calls) == 1 else []
+
+    def select_fn(p, group, edges=None, **kw):
+        log.append(list(group))
+        return len(group)
+
+    def fillet_fn(p, r):
+        g = log[-1]
+        if r == 2.0 and ks[2] in g:                # ks[2] 只能倒 R1.5
+            return None
+        gone.update(g)
+        return Feat()
+
+    res = fillet_edge_groups(Part([]), {k: k for k in ks}, (2.0, 1.5), edges={k: str(k) for k in ks},
+                             persist_fn=lambda p, e: e, resolve_fn=lambda p, pid: None if any(str(k) == pid for k in gone) else pid,
+                             enumerate_fn=enum, select_fn=select_fn, fillet_fn=fillet_fn,
+                             say=lambda *a: None, rounds=2)
+    assert res["failed"][2.0] == [ks[2]] and res["remaining"] == 0
+    assert res["enumerations"] == 2                # 第一遍末尾核对一次（发现新棱），第二遍末尾再核对一次
+    assert [new_k] in log and log.index([new_k]) > log.index([ks[2]])
