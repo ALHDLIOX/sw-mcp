@@ -93,6 +93,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_generate_drawing_from_recipe",
     "solidworks_review_drawing",
     "solidworks_create_hole_feature",
+    "solidworks_create_ref_plane",
     "solidworks_add_rotary_motor",
     "solidworks_build_round_sweeps",
     "solidworks_import_step_part",
@@ -151,7 +152,7 @@ _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_pack_and_go", "solidworks_review_active", "solidworks_create_hole_feature",
     "solidworks_add_rotary_motor", "solidworks_build_round_sweeps", "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",
-    "solidworks_set_component_state",
+    "solidworks_set_component_state", "solidworks_create_ref_plane",
 })
 
 

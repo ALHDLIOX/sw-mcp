@@ -495,8 +495,22 @@ def start_sketch(model, plane_name="Front Plane"):
         plane_name: 基准面名称
             英文: "Front Plane", "Top Plane", "Right Plane"
             中文: "前视基准面", "上视基准面", "右视基准面"
+            也可以是已建参考面的名字，或 sw_ref_plane.FaceSketchTarget（按面上一点定位平的面）
     """
     model.ClearSelection2(True)
+
+    face_point = getattr(plane_name, "point_m", None)
+    if face_point is not None:
+        # 按面上一点选平的面（sw_ref_plane.FaceSketchTarget）；找不到、非平面会直接报错
+        try:
+            from .sw_ref_plane import select_face_for_sketch
+        except ImportError:
+            from sw_ref_plane import select_face_for_sketch
+        select_face_for_sketch(model, face_point)
+        model.SketchManager.InsertSketch(True)
+        if model.SketchManager.ActiveSketch is None:
+            raise ValueError(f"在面上起草图失败: {plane_name}")
+        return str(plane_name)
 
     selected_plane = _select_first_candidate(
         model.Extension, _get_plane_name_candidates(plane_name), "PLANE"

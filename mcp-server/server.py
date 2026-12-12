@@ -56,6 +56,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
+from scripts import sw_ref_plane  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
 from document_identity import has_bound_document, verify_bound_document  # noqa: E402
 
@@ -630,7 +631,16 @@ class SolidWorksHealthCheckInput(BaseInput):
 class SolidWorksSketchOnPlaneInput(BaseInput):
     """Input for sketching on a plane and creating a boss extrude."""
 
-    plane_name: str = Field(default="Front Plane", description="Sketch plane, English or Chinese name.")
+    plane_name: str = Field(
+        default="Front Plane",
+        description="Sketch plane, English or Chinese name; also an existing reference plane name from solidworks_create_ref_plane.",
+    )
+    face_point_mm: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Sketch on the planar face containing this model-space point (mm) instead of plane_name. "
+                    "Do not combine with plane_name; center/size values are then in that sketch's own X/Y, "
+                    "and the result returns the sketch frame and this point in sketch coordinates.",
+    )
     shape: Literal["circle", "rectangle", "corner_rectangle", "slot", "polygon"] = Field(
         default="circle", description="Profile shape to draw."
     )
@@ -1233,7 +1243,12 @@ class SolidWorksHoleFeatureInput(BaseInput):
     included_angle_deg: float = Field(default=90.0, ge=10.0, lt=170.0, description="Countersink included angle, degrees.")
     slot_end_x_mm: Optional[float] = Field(default=None, description="Slot end X on the sketch plane, mm.")
     slot_end_y_mm: Optional[float] = Field(default=None, description="Slot end Y on the sketch plane, mm.")
-    plane_name: str = Field(default="Front Plane", min_length=1, max_length=120, description="Standard sketch plane.")
+    plane_name: str = Field(default="Front Plane", min_length=1, max_length=120, description="Sketch plane: a standard plane or an existing reference plane name.")
+    face_point_mm: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Sketch on the planar face containing this model-space point (mm) instead of plane_name; "
+                    "center/slot values are then in that sketch's own X/Y. Not supported for countersink.",
+    )
     reverse_direction: bool = Field(default=False, description="Reverse the one-sided cut direction so the hole extends to the opposite side of the sketch plane; omit to keep the existing direction.")
     feature_name: str = Field(default="MCP_孔槽", min_length=1, max_length=120, description="Feature tree name.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
@@ -1365,10 +1380,36 @@ class SolidWorksMotionValidationInput(BaseInput):
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
+class SolidWorksRefPlaneInput(BaseInput):
+    """Input for creating an offset reference plane from a plane or a planar face."""
+
+    base_plane_name: Optional[str] = Field(
+        default=None, min_length=1, max_length=120,
+        description="Base plane: standard plane (English/Chinese) or an existing reference plane name.",
+    )
+    face_point_mm: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Base planar face: any model-space point (mm) on it. Give exactly one of base_plane_name / face_point_mm.",
+    )
+    offset_mm: float = Field(..., gt=0.0, le=5000.0, description="Offset distance, mm; positive is along the base normal (outward for a face).")
+    reverse: bool = Field(default=False, description="Offset against the base normal instead.")
+    feature_name: Optional[str] = Field(default=None, min_length=1, max_length=120, description="Optional new plane name.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
 def _coinitialize() -> None:
     """Initialize COM for the current MCP worker thread."""
     if pythoncom is not None:
         pythoncom.CoInitialize()
+
+
+def _sketch_plane_arg(params):
+    """plane_name 或 face_point_mm 二选一；face_point_mm 时返回按坐标定位平的面的目标。"""
+    if params.face_point_mm is None:
+        return params.plane_name
+    if "plane_name" in params.model_fields_set:
+        raise ValueError("plane_name 与 face_point_mm 二选一")
+    return sw_ref_plane.FaceSketchTarget([v / 1000.0 for v in params.face_point_mm])
 
 
 def _active_model_required():
@@ -2542,7 +2583,8 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         if params.shape == "slot" and params.radius_mm is None:
             raise ValueError("shape='slot' requires radius_mm (slot half-width).")
 
-        with sketch(model, params.plane_name) as sketch_ref:
+        plane = _sketch_plane_arg(params)
+        with sketch(model, plane) as sketch_ref:
             if params.shape == "circle":
                 sketch_circle(model, mm(params.center_x_mm), mm(params.center_y_mm), mm(params.radius_mm))
             elif params.shape == "rectangle":
@@ -2600,6 +2642,10 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             "dimensions": list_feature_dimensions(model, str(sketch_ref)),
             "feature_dimensions": list_feature_dimensions(model, str(get_com_member(feature, "Name"))),
             "document": _model_summary(model),
+            **({"sketch_plane": {
+                "face_point_mm": list(params.face_point_mm),
+                "frame": sw_ref_plane.read_sketch_frame(getattr(sketch_ref, "sketch", None), params.face_point_mm),
+            }} if params.face_point_mm is not None else {}),
         }
 
     return _run_locked(op, params.response_format)
@@ -3907,9 +3953,14 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
         blocked = _host_version_blocked(_sw, "holes_and_finishing")
         if blocked:
             return blocked
+        plane = _sketch_plane_arg(params)
+        if params.feature_kind == HoleFeatureKind.COUNTERSINK and (
+                params.face_point_mm is not None
+                or params.plane_name not in ("Front Plane", "Top Plane", "Right Plane", "前视基准面", "上视基准面", "右视基准面")):
+            raise ValueError("倒锥孔入口棱按标准基准面定位，暂不支持参考面或面上取点")
         center = (mm(params.center_x_mm), mm(params.center_y_mm))
         common = {
-            "plane_name": params.plane_name,
+            "plane_name": plane,
             "name": params.feature_name,
             "reverse_direction": params.reverse_direction,
         }
@@ -3954,6 +4005,28 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
             )
         get_com_member(model, "ForceRebuild3", False)
         return {"status": "ok", "feature_evidence": evidence, "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_create_ref_plane",
+    title="Create Offset Reference Plane",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_create_ref_plane(params: SolidWorksRefPlaneInput) -> str:
+    """Create a reference plane offset from a plane or planar face, then read back its origin, normal and offset.
+
+    The new plane name can be passed as plane_name to solidworks_sketch_and_extrude and
+    solidworks_create_hole_feature.
+    """
+
+    def op():
+        _sw, model = _active_part_required()
+        result = sw_ref_plane.create_offset_ref_plane(
+            model, params.offset_mm, base_plane_name=params.base_plane_name,
+            face_point_mm=params.face_point_mm, reverse=params.reverse, feature_name=params.feature_name)
+        return {"status": "ok", **result, "document": _model_summary(model)}
 
     return _run_locked(op, params.response_format)
 
