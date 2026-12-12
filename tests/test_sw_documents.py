@@ -76,7 +76,9 @@ def test_activate_not_open_reports_open_documents():
     sw = FakeSW([A], active=A)
     with pytest.raises(docs.DocumentNotOpenError) as info:
         docs.activate_document(sw, r"C:\Work\Other.SLDPRT")
-    assert r"C:\Work\A.SLDPRT" in str(info.value)
+    # 只列文件名，不暴露目录
+    listing = str(info.value).split("。", 1)[1]
+    assert "A.SLDPRT" in listing and r"C:\Work" not in listing
     assert sw.activated == []
 
 
@@ -152,3 +154,58 @@ def test_activate_open_if_needed_but_still_missing_raises():
     sw = FakeSW([A], active=A)
     with pytest.raises(docs.ActivationMismatchError):
         docs.activate_document(sw, r"C:\Work\B.SLDASM", open_if_needed=True, open_fn=lambda app, p: None)
+
+
+# ---- issue #41：按文件名激活、歧义、列表截断 ---------------------------------------
+
+def test_activate_by_unique_file_name_case_insensitive():
+    sw = FakeSW([A, B], active=A)
+    result = docs.activate_document(sw, "B.sldasm")
+    assert sw.activated == ["b.SLDASM"]
+    assert result["status"] == "ok" and result["activated_path"] == r"C:\Work\sub\B.SLDASM"
+
+
+def test_activate_ambiguous_file_name_lists_only_matches():
+    x1 = FakeDoc("x.SLDPRT", r"C:\P1\X.SLDPRT")
+    x2 = FakeDoc("x.SLDPRT", r"D:\P2\x.sldprt")
+    sw = FakeSW([A, x1, x2], active=A)
+    with pytest.raises(docs.AmbiguousDocumentError) as info:
+        docs.activate_document(sw, "x.SLDPRT")
+    text = str(info.value)
+    assert r"C:\P1\X.SLDPRT" in text and r"D:\P2\x.sldprt" in text and "A.SLDPRT" not in text
+    assert sw.activated == []
+
+
+def test_activate_unknown_file_name_not_open():
+    sw = FakeSW([A], active=A)
+    with pytest.raises(docs.DocumentNotOpenError):
+        docs.activate_document(sw, "Other.SLDPRT")
+    # 只给文件名时不能打开（没有目录）
+    with pytest.raises(docs.DocumentNotOpenError, match="完整路径"):
+        docs.activate_document(sw, "Other.SLDPRT", open_if_needed=True, open_fn=lambda app, p: None)
+    assert sw.activated == []
+
+
+def test_not_open_listing_truncated_to_ten_with_total():
+    many = [FakeDoc(f"p{i}.SLDPRT", rf"C:\Work\P{i}.SLDPRT") for i in range(59)]
+    sw = FakeSW(many, active=many[0])
+    with pytest.raises(docs.DocumentNotOpenError) as info:
+        docs.activate_document(sw, r"C:\Work\Other.SLDPRT")
+    text = str(info.value)
+    assert "共 59 个" in text and "P9.SLDPRT" in text and "P10.SLDPRT" not in text
+
+
+def test_is_bare_file_name():
+    assert docs.is_bare_file_name("a.SLDPRT")
+    assert not docs.is_bare_file_name(r"C:\Work\a.SLDPRT")
+    assert not docs.is_bare_file_name("sub/a.SLDPRT")
+    assert not docs.is_bare_file_name("C:a.SLDPRT")
+
+
+def test_activate_by_file_name_with_open_if_needed_already_open_skips_open_fn():
+    sw = FakeSW([A, B], active=A)
+    calls = []
+    result = docs.activate_document(sw, "b.sldasm", open_if_needed=True,
+                                    open_fn=lambda app, p: calls.append(p))
+    assert calls == [] and sw.activated == ["b.SLDASM"]
+    assert result["status"] == "ok" and result["opened"] is False

@@ -888,7 +888,7 @@ class SolidWorksListDocumentsInput(BaseInput):
 class SolidWorksActivateDocumentInput(BaseInput):
     """Input for bringing an open document to the foreground."""
 
-    path: str = Field(..., min_length=1, description="Absolute path of the document to activate (case/separator-insensitive).")
+    path: str = Field(..., min_length=1, description="Absolute path of the open document, or just its file name (case-insensitive) when exactly one open document has that name.")
     open_if_needed: bool = Field(default=False, description="Open the document first if it is not already open.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
@@ -3128,7 +3128,7 @@ def solidworks_list_documents(params: SolidWorksListDocumentsInput = SolidWorksL
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_activate_document(params: SolidWorksActivateDocumentInput) -> str:
-    """Bring an already-open document to the foreground and verify ActiveDoc; optionally open it first."""
+    """Bring an already-open document to the foreground (by full path or unique file name) and verify ActiveDoc; optionally open it first (full path only)."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
@@ -3194,15 +3194,15 @@ def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
     },
 )
 def solidworks_set_component_fixed(params: SolidWorksSetComponentFixedInput) -> str:
-    """Fix or float a component in the active assembly by component name keyword."""
+    """Fix or float a component in the active assembly by component name keyword; returns before/after fixed (read back from IsFixed)."""
 
     def op():
         _sw, asm = _active_assembly_required()
         component = find_component_by_name(asm, params.component_keyword)
-        ok = _set_component_fixed(asm, component, fixed=params.fixed)
+        result = sw_component_state.set_fixed_with_readback(
+            asm, component, params.fixed, lambda a, c, f: _set_component_fixed(a, c, fixed=f))
         return {
-            "status": "ok" if ok else "failed",
-            "fixed": params.fixed,
+            **result,
             "component": _component_summary(component),
             "document": _model_summary(asm),
         }

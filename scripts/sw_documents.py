@@ -46,6 +46,30 @@ class ActivationMismatchError(RuntimeError):
     """ActivateDoc3 之后回读的活动文档与目标不一致。"""
 
 
+class AmbiguousDocumentError(RuntimeError):
+    """只给了文件名，已打开文档里有多个同名文件。"""
+
+
+# 错误信息里最多列出的文档数（issue #41：几十个文档全列出来太长）
+LISTING_LIMIT = 10
+
+
+def _short_listing(items: List[str], limit: int = LISTING_LIMIT) -> str:
+    """列出前 limit 项并注明总数。"""
+    if not items:
+        return "（无）"
+    shown = ", ".join(items[:limit])
+    if len(items) > limit:
+        return f"共 {len(items)} 个，前 {limit} 个: {shown}"
+    return f"共 {len(items)} 个: {shown}"
+
+
+def is_bare_file_name(path: Any) -> bool:
+    """只有文件名、不含目录（展开环境变量和 ~ 之后看）。"""
+    text = os.path.expanduser(os.path.expandvars(str(path or ""))).strip()
+    return bool(text) and not any(ch in text for ch in "/\\:")
+
+
 def normalize_path(path: Any) -> str:
     """统一分隔符、折叠 ``.``/``..``、不分大小写，用于路径比较。空值返回空串。"""
     if not path:
@@ -148,20 +172,33 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
                       activate: Callable = activate_by_name) -> Dict[str, Any]:
     """把已打开文档切到前台，并回读 ActiveDoc 路径核对。
 
+    - ``path`` 可以是完整路径，也可以只给文件名（不分大小写）：文件名唯一匹配时激活，
+      多个匹配抛 AmbiguousDocumentError 并只列匹配项。
     - 已打开：``ActivateDoc3``。
-    - 未打开且 ``open_if_needed`` 为假：抛 DocumentNotOpenError，列出已打开文档。
-    - 未打开且为真：用 ``open_fn(sw, path)``（现有 open_document）打开后再核对。
+    - 未打开且 ``open_if_needed`` 为假：抛 DocumentNotOpenError，列出已打开文档的文件名（截断）。
+    - 未打开且为真：用 ``open_fn(sw, path)``（现有 open_document）打开后再核对；只给文件名时不能打开。
     """
     target = normalize_path(path)
     if not target:
         raise ValueError("path 不能为空")
-    found = _find(documents(sw), target)
+    models = documents(sw)
+    if is_bare_file_name(path):
+        hits = [m for m in models if _file_name(m) == target]
+        if len(hits) > 1:
+            paths = [str(get_com_member(m, "GetPathName") or "") for m in hits]
+            raise AmbiguousDocumentError(
+                f"文件名 {path} 匹配到多个已打开文档，请给完整路径。匹配项（{_short_listing(paths)}）")
+        if hits:
+            target = normalize_path(get_com_member(hits[0], "GetPathName"))
+        elif open_if_needed:
+            raise DocumentNotOpenError(f"文档未打开: {path}。只给文件名时无法打开，请给完整路径。")
+    found = _find(models, target)
     opened = False
     if found is None:
         if not open_if_needed:
-            listing = list_documents(sw, documents=documents, active=active, top_level=lambda _sw: set())["documents"]
-            names = ", ".join(d["path"] or d["title"] for d in listing) or "（无）"
-            raise DocumentNotOpenError(f"文档未打开: {path}。已打开文档: {names}")
+            names = [_file_name_or_title(m) for m in models]
+            raise DocumentNotOpenError(
+                f"文档未打开: {path}。已打开文档（{_short_listing(names)}）；完整路径用 solidworks_list_documents 查。")
         if open_fn is None:
             raise ValueError("open_if_needed 需要提供 open_fn")
         open_fn(sw, path)
@@ -188,6 +225,17 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
 def _active_path(sw, active: Callable) -> str:
     now = active(sw)
     return str(get_com_member(now, "GetPathName") or "") if now is not None else ""
+
+
+def _file_name(model) -> str:
+    """文档文件名（不分大小写的比较用）；未保存的新文档没有路径，返回空串。"""
+    path = normalize_path(get_com_member(model, "GetPathName"))
+    return posixpath.basename(path) if path else ""
+
+
+def _file_name_or_title(model) -> str:
+    path = str(get_com_member(model, "GetPathName") or "")
+    return os.path.basename(path.replace("\\", "/")) if path else str(get_com_member(model, "GetTitle") or "")
 
 
 def _find(models: List[Any], target: str) -> Optional[Any]:
