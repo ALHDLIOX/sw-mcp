@@ -413,3 +413,121 @@ def test_server_set_component_fixed_payload_keys(monkeypatch):
     assert out["status"] == "ok" and out["fixed"] is True
     assert out["before"] == {"fixed": False} and out["after"] == {"fixed": True}
     assert out["component"] == {"name": "A<1>"} and out["document"] == {"type": 2}
+
+
+# ---- issue #33：add_component 的旋转 ----
+
+ROT_Z90 = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+
+
+def test_place_inserted_component_sets_and_reads_back():
+    comp = FakeComponent("A<1>", xyz_mm=(5, 5, 5))  # 插入时在包围盒中心附近
+    ops, log = make_ops()
+    out = cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [10, 20, 30], ROT_Z90)
+    assert out["xyz_mm"] == pytest.approx([10, 20, 30])
+    assert out["rot3x3"] == [0, -1, 0, 1, 0, 0, 0, 0, 1]
+    assert out["fixed"] is False
+    assert ("rebuild",) in log and not [e for e in log if e[0] == "fixed"]
+
+
+def test_place_inserted_component_fix_after():
+    comp = FakeComponent("A<1>")
+    ops, log = make_ops()
+    out = cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [1, 2, 3], ROT_Z90, fix_after=True)
+    assert out["fixed"] is True and comp.fixed is True
+    assert [e for e in log if e[0] == "fixed"] == [("fixed", True)]
+    assert [e[0] for e in log].index("apply") < log.index(("fixed", True))  # 先设变换再固定
+
+
+def test_place_inserted_component_unfixes_before_transform():
+    comp = FakeComponent("A<1>", fixed=True)
+    ops, log = make_ops()
+    out = cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [1, 2, 3], ROT_Z90, fix_after=False)
+    assert out["fixed"] is False
+    assert [e for e in log if e[0] == "fixed"] == [("fixed", False), ("fixed", True), ("fixed", False)]
+    assert log.index(("fixed", False)) < [e[0] for e in log].index("apply")
+
+
+def test_place_inserted_component_readback_mismatch_names_component():
+    comp = FakeComponent("A<1>", xyz_mm=(5, 5, 5))
+    ops, _ = make_ops(drift=1e-5)
+    with pytest.raises(RuntimeError, match=r"组件 A<1> 已插入但.*旋转回读不符"):
+        cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [10, 20, 30], ROT_Z90)
+    assert comp.Transform2.ArrayData[9:12] == pytest.approx([0.005, 0.005, 0.005])  # 已恢复
+
+
+def test_place_inserted_component_rejects_bad_input():
+    comp = FakeComponent("A<1>")
+    ops, _ = make_ops()
+    with pytest.raises(ValueError, match="rot3x3"):
+        cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [0, 0, 0], [1, 0, 0])
+    with pytest.raises(ValueError, match="xyz_mm"):
+        cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [0, 0], ROT_Z90)
+    sup = FakeComponent("B<1>", suppressed=True)
+    with pytest.raises(RuntimeError, match="压缩"):
+        cs.place_inserted_component(None, FakeAsm([sup]), ops, sup, [0, 0, 0], ROT_Z90)
+
+
+def _patch_add_tool(monkeypatch, comp, calls):
+    import server
+
+    asm = FakeAsm([comp])
+    monkeypatch.setattr(server, "_active_assembly_required", lambda: (object(), asm))
+    monkeypatch.setattr(server, "assembly_add_component", lambda *a, **k: comp, raising=False)
+    monkeypatch.setattr(server, "resolve_component", lambda c: None, raising=False)
+    monkeypatch.setattr(server, "mm", lambda v: v / 1000.0, raising=False)
+    monkeypatch.setattr(server, "assembly_create_math_transform", lambda sw, v: None, raising=False)
+    monkeypatch.setattr(server, "get_components", lambda a: a.comps, raising=False)
+    monkeypatch.setattr(server, "_component_summary", lambda c: {"name": c.Name2}, raising=False)
+    monkeypatch.setattr(server, "_model_summary", lambda a: {}, raising=False)
+    monkeypatch.setattr(server, "_set_component_fixed", lambda a, c, fixed=True: calls.append(fixed) or True)
+    monkeypatch.setattr(server, "_run_locked", lambda op, fmt: op())
+    return server
+
+
+def test_add_component_tool_without_rotation_is_unchanged(monkeypatch, tmp_path):
+    part = tmp_path / "p.SLDPRT"
+    part.write_text("x")
+    comp, calls = FakeComponent("A<1>"), []
+    server = _patch_add_tool(monkeypatch, comp, calls)
+    called = []
+    monkeypatch.setattr(sw_component_state_mod(), "place_inserted_component", lambda *a, **k: called.append(1))
+    out = server.solidworks_add_component(server.SolidWorksAddComponentInput(path=str(part), fix_component=True))
+    assert out["transform"] is None and out["fixed"] is True and calls == [True] and not called
+
+
+def sw_component_state_mod():
+    import server
+
+    return server.sw_component_state
+
+
+def test_add_component_tool_with_rotation_reads_back(monkeypatch, tmp_path):
+    part = tmp_path / "p.SLDPRT"
+    part.write_text("x")
+    comp, calls = FakeComponent("A<1>", xyz_mm=(5, 5, 5)), []
+    server = _patch_add_tool(monkeypatch, comp, calls)
+    ops, _ = make_ops()
+    monkeypatch.setattr(server.sw_component_state, "ComponentOps", lambda **k: ops)
+    out = server.solidworks_add_component(server.SolidWorksAddComponentInput(
+        path=str(part), x_mm=10, y_mm=20, z_mm=30, rot3x3=[0, -1, 0, 1, 0, 0, 0, 0, 1], fix_component=True))
+    assert out["transform"]["xyz_mm"] == pytest.approx([10, 20, 30])
+    assert out["transform"]["rot3x3"] == [0, -1, 0, 1, 0, 0, 0, 0, 1]
+    assert out["fixed"] is True and comp.fixed is True and calls == []  # 走 ComponentOps，不走旧的固定函数
+    with pytest.raises(ValueError):
+        server.SolidWorksAddComponentInput(path=str(part), rot3x3=[1, 0, 0])
+
+
+def test_place_inserted_component_fix_uses_empty_dispatch_not_none(monkeypatch):
+    """旋转路径的 Fix 走默认 set_fixed → _select_component：Select4 的 SelectData 必须是空 Dispatch，不是 None。"""
+    from tests.fakes import FakeVariant
+    monkeypatch.setattr(cs, "_empty_dispatch", lambda: FakeVariant("VT_DISPATCH", None))
+    comp = SelectableComponent("A<1>")
+    comp.fixed = False
+    asm = StrictAsm([comp])
+    asm.FixComponent = lambda: comp.__setattr__("fixed", True)
+    ops, _ = make_ops()
+    ops.set_fixed = cs.ComponentOps().set_fixed  # 用默认实现，别用假的
+    out = cs.place_inserted_component(None, asm, ops, comp, [10, 20, 30], ROT_Z90, fix_after=True)
+    assert out["fixed"] is True
+    assert len(comp.data) == 1 and comp.data[0] is not None and isinstance(comp.data[0], FakeVariant)

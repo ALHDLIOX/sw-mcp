@@ -369,3 +369,39 @@ def _apply_transform(sw: Any, asm: Any, ops: ComponentOps, target: Any, before: 
         raise RuntimeError(text) from failure
     if fix_failure is not None:
         raise FixedRestoreError(f"变换已生效，但未能恢复 Fixed，组件当前浮动: {fix_failure}") from fix_failure
+
+
+def place_inserted_component(sw: Any, asm: Any, ops: ComponentOps, component: Any,
+                             xyz_mm: Sequence[float], rot3x3: Sequence[Any],
+                             fix_after: bool = False) -> Dict[str, Any]:
+    """给刚插入的组件显式设定位变换（add_component 的旋转，issue #33），返回回读后的状态。
+
+    AddComponent5 的坐标是包围盒中心而不是零件原点，所以插入后要显式设变换：
+    若已固定先 Unfix → 设 Transform2 → 重建并回读核对（平移 1e-3 mm、旋转 1e-6）→ 按 fix_after 决定是否 Fix。
+    ``xyz_mm`` 是零件原点在装配体坐标里的位置；``rot3x3`` 约定与 list_components 一致（行向量）。
+    变换失败时组件仍留在装配体里（已尽量恢复插入时的位置），错误信息里带组件名。
+    """
+    if len(xyz_mm) != 3:
+        raise ValueError("xyz_mm 需要 3 个数。")
+    rot = normalize_rot3x3(rot3x3)
+    name = _member(component, "Name2")
+    if bool(_member(component, "IsSuppressed")):
+        raise RuntimeError(f"组件 {name} 处于压缩状态，不能设变换。")
+    try:
+        was_fixed = bool(ops.is_fixed(component))
+    except Exception:
+        was_fixed = False
+    try:
+        # was_fixed 时 _apply_transform 会先 Unfix，设完变换后恢复 Fixed
+        _apply_transform(sw, asm, ops, component, {"fixed": was_fixed},
+                         [float(v) for v in xyz_mm], rot)
+    except FixedRestoreError:
+        raise
+    except RuntimeError as exc:
+        raise RuntimeError(f"组件 {name} 已插入但{exc}") from exc
+    if fix_after != was_fixed:
+        ops.set_fixed(asm, component, fix_after)
+    state = read_component_state(component, ops)
+    if state["fixed"] is not None and state["fixed"] != fix_after:
+        raise RuntimeError(f"组件 {name} 的 Fixed 回读不符: 期望 {fix_after} 实际 {state['fixed']}")
+    return state

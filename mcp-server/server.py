@@ -175,6 +175,7 @@ def _load_automation_modules() -> None:
         "SW_MATE_COINCIDENT": assembly.SW_MATE_COINCIDENT,
         "SW_MATE_DISTANCE": assembly.SW_MATE_DISTANCE,
         "assembly_add_component": assembly.add_component,
+        "assembly_create_math_transform": assembly.create_math_transform,
         "add_concentric_mate_by_cylinders": assembly.add_concentric_mate_by_cylinders,
         "add_mate5_checked": assembly.add_mate5_checked,
         "collect_mate_feature_summary": assembly.collect_mate_feature_summary,
@@ -917,6 +918,13 @@ class SolidWorksAddComponentInput(BaseInput):
     z_mm: float = Field(default=0.0, description="Insertion Z coordinate in mm.")
     config_name: str = Field(default="", description="Optional component configuration name.")
     fix_component: bool = Field(default=False, description="Fix the inserted component in the assembly.")
+    rot3x3: Optional[list[float]] = Field(
+        default=None, min_length=9, max_length=9,
+        description=(
+            "Optional rotation, same convention as list_components rot3x3 (SolidWorks ArrayData[0:9], "
+            "row i = component axis i in assembly coords). When given, x/y/z_mm is the part ORIGIN in assembly "
+            "coords (not the bbox center): the transform is set explicitly after insertion and read back "
+            "(1e-3 mm, 1e-6). Omitted = old behavior (AddComponent5 position, no explicit transform)."))
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
     @field_validator("path")
@@ -3153,7 +3161,7 @@ def solidworks_activate_document(params: SolidWorksActivateDocumentInput) -> str
     },
 )
 def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
-    """Add an existing part/subassembly to the active assembly, optionally fixing it."""
+    """Add an existing part/subassembly to the active assembly, optionally rotated (rot3x3) and fixed."""
 
     def op():
         sw, asm = _active_assembly_required()
@@ -3170,12 +3178,20 @@ def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
             raise RuntimeError(f"AddComponent4 failed: {params.path}")
         resolve_component(component)
         fixed = None
-        if params.fix_component:
+        transform = None
+        if params.rot3x3 is not None:
+            ops = sw_component_state.ComponentOps(make_transform=assembly_create_math_transform)
+            transform = sw_component_state.place_inserted_component(
+                sw, asm, ops, component, [params.x_mm, params.y_mm, params.z_mm], params.rot3x3,
+                fix_after=params.fix_component)
+            fixed = transform["fixed"]
+        elif params.fix_component:
             fixed = _set_component_fixed(asm, component, fixed=True)
         return {
             "status": "ok",
             "component": _component_summary(component),
             "fixed": fixed,
+            "transform": transform,
             "component_count": len(get_components(asm)),
             "document": _model_summary(asm),
         }
