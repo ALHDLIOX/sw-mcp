@@ -501,12 +501,13 @@ def start_sketch(model, plane_name="Front Plane"):
 
     face_point = getattr(plane_name, "point_m", None)
     if face_point is not None:
-        # 按面上一点选平的面（sw_ref_plane.FaceSketchTarget）；找不到、非平面会直接报错
+        # 按面上一点选平的面（sw_ref_plane.FaceSketchTarget）；找不到、非平面会直接报错。
+        # 同一目标第二次起草图时沿用第一次解析出的平面，不再按点找面
         try:
             from .sw_ref_plane import select_face_for_sketch
         except ImportError:
             from sw_ref_plane import select_face_for_sketch
-        select_face_for_sketch(model, face_point)
+        select_face_for_sketch(model, plane_name)
         model.SketchManager.InsertSketch(True)
         if model.SketchManager.ActiveSketch is None:
             raise ValueError(f"在面上起草图失败: {plane_name}")

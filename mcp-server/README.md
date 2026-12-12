@@ -332,7 +332,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_review_drawing` | 按 DrawingSpec 审查工程图结构、布局、尺寸链、孔槽和最终 PDF 尺寸文字边界 | 否，写审查输出 |
 | `solidworks_inspect_drawing` | 只读读取工程图页、视图、尺寸、注释、表格和 BMP 预览证据 | 否，写审查输出 |
 | `solidworks_create_hole_feature` | 创建盲孔、通孔、沉孔、沉头孔或半圆端槽，并返回参数证据 | 是 |
-| `solidworks_create_ref_plane` | 以基准面（标准面或已建参考面）或平的面（给面上一点，mm）为基准建偏置参考面，可反向，返回新面名及回读的原点、法向、实测偏置；新面名可作 `plane_name` 传给草图拉伸和孔工具，这两个工具也可用 `face_point_mm` 直接在平的面上起草图（按面枚举找面，与视向无关；面上默认凸台向外、切除和孔向里） | 是 |
+| `solidworks_create_ref_plane` | 以基准面（标准面或已建参考面）或平的面（给面上一点，mm）为基准建偏置参考面，可反向，返回新面名及回读的原点、法向、实测偏置；新面名可作 `plane_name` 传给草图拉伸和孔工具，这两个工具也可用 `face_point_mm` 直接在平的面上起草图（按面枚举找面，与视向无关；面上默认凸台向外、切除和孔向里）。参考面和面上的草图 X/Y 由 SolidWorks 定，位置用 `center_model_mm` 等模型坐标给，工具换算并回读孔轴核对；返回里带草图坐标系 | 是 |
 | `solidworks_inspect_hole_features` | 读取 B-Rep 孔段、复合孔、槽端圆弧并验证孔位 | 否 |
 | `solidworks_add_rotary_motor` | 在活动装配体中新建 Motion Study 并添加匀速旋转马达 | 是 |
 | `solidworks_inspect_motion_studies` | 读取算例、马达/外力数量和结果新鲜度 | 否 |

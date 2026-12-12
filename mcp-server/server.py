@@ -638,15 +638,24 @@ class SolidWorksSketchOnPlaneInput(BaseInput):
     face_point_mm: Optional[tuple[float, float, float]] = Field(
         default=None,
         description="Sketch on the planar face containing this model-space point (mm) instead of plane_name. "
-                    "Do not combine with plane_name; center/size values are then in that sketch's own X/Y, "
-                    "and the result returns the sketch frame and this point in sketch coordinates. "
+                    "Do not combine with plane_name. The profile is centered on this point unless a center is given. "
                     "On a face, unless direction is given, a boss grows outward and a cut goes into the material.",
     )
+    center_model_mm: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Profile center as a model-space point (mm), projected onto the sketch plane along its normal. "
+                    "Use instead of center_x_mm/center_y_mm on reference planes and faces, whose sketch X/Y axes are "
+                    "chosen by SolidWorks; circle and slot positions are read back from the built feature.",
+    )
+    corner2_model_mm: Optional[tuple[float, float, float]] = Field(
+        default=None, description="Corner rectangle second corner as a model-space point (mm); replaces corner_x2_mm/corner_y2_mm.")
+    slot_end_model_mm: Optional[tuple[float, float, float]] = Field(
+        default=None, description="Slot end as a model-space point (mm); replaces slot_end_x_mm/slot_end_y_mm.")
     shape: Literal["circle", "rectangle", "corner_rectangle", "slot", "polygon"] = Field(
         default="circle", description="Profile shape to draw."
     )
-    center_x_mm: float = Field(default=0.0, description="Profile center X on the sketch plane, mm.")
-    center_y_mm: float = Field(default=0.0, description="Profile center Y on the sketch plane, mm.")
+    center_x_mm: float = Field(default=0.0, description="Profile center X in sketch coordinates (the sketch's own X axis), mm.")
+    center_y_mm: float = Field(default=0.0, description="Profile center Y in sketch coordinates (the sketch's own Y axis), mm.")
     radius_mm: Optional[float] = Field(default=None, gt=0.0, le=2500.0, description="Circle radius, mm.")
     width_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Rectangle width, mm.")
     height_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Rectangle height, mm.")
@@ -1235,20 +1244,28 @@ class SolidWorksHoleFeatureInput(BaseInput):
     """Input for creating a constrained hole or semicircular slot on the active part."""
 
     feature_kind: HoleFeatureKind = Field(..., description="Hole or slot kind.")
-    center_x_mm: float = Field(default=0.0, description="Hole center X on the sketch plane, mm.")
-    center_y_mm: float = Field(default=0.0, description="Hole center Y on the sketch plane, mm.")
+    center_x_mm: float = Field(default=0.0, description="Hole center X in sketch coordinates (the sketch's own X axis), mm.")
+    center_y_mm: float = Field(default=0.0, description="Hole center Y in sketch coordinates (the sketch's own Y axis), mm.")
+    center_model_mm: Optional[tuple[float, float, float]] = Field(
+        default=None,
+        description="Hole center as a model-space point (mm), projected onto the sketch plane along its normal; "
+                    "replaces center_x_mm/center_y_mm. The hole axis is read back and must pass through it. "
+                    "Use this on reference planes and faces, whose sketch X/Y axes are chosen by SolidWorks.",
+    )
     diameter_mm: float = Field(default=5.0, gt=0.0, le=1000.0, description="Main hole diameter, mm.")
     depth_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Blind depth, mm.")
     secondary_diameter_mm: Optional[float] = Field(default=None, gt=0.0, le=2000.0, description="Counterbore/countersink diameter, mm.")
     secondary_depth_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Counterbore depth, mm.")
     included_angle_deg: float = Field(default=90.0, ge=10.0, lt=170.0, description="Countersink included angle, degrees.")
-    slot_end_x_mm: Optional[float] = Field(default=None, description="Slot end X on the sketch plane, mm.")
-    slot_end_y_mm: Optional[float] = Field(default=None, description="Slot end Y on the sketch plane, mm.")
+    slot_end_x_mm: Optional[float] = Field(default=None, description="Slot end X in sketch coordinates, mm.")
+    slot_end_y_mm: Optional[float] = Field(default=None, description="Slot end Y in sketch coordinates, mm.")
+    slot_end_model_mm: Optional[tuple[float, float, float]] = Field(
+        default=None, description="Slot end as a model-space point (mm); replaces slot_end_x_mm/slot_end_y_mm.")
     plane_name: str = Field(default="Front Plane", min_length=1, max_length=120, description="Sketch plane: a standard plane or an existing reference plane name.")
     face_point_mm: Optional[tuple[float, float, float]] = Field(
         default=None,
         description="Sketch on the planar face containing this model-space point (mm) instead of plane_name; "
-                    "center/slot values are then in that sketch's own X/Y. Not supported for countersink. "
+                    "the hole is centered on this point unless a center is given. Not supported for countersink. "
                     "On a face, unless reverse_direction is given, the cut goes into the material.",
     )
     reverse_direction: bool = Field(default=False, description="Reverse the one-sided cut direction so the hole extends to the opposite side of the sketch plane; omit to keep the existing direction.")
@@ -1412,6 +1429,23 @@ def _sketch_plane_arg(params):
     if "plane_name" in params.model_fields_set:
         raise ValueError("plane_name 与 face_point_mm 二选一")
     return sw_ref_plane.FaceSketchTarget([v / 1000.0 for v in params.face_point_mm])
+
+
+def _model_or_sketch_point(params, model_field: str, x_field: str, y_field: str, default_to_face: bool = False):
+    """模型坐标点（mm → ModelPoint，米）或草图坐标 (x, y)（米）；两套坐标只能给一套。
+
+    default_to_face：给了 face_point_mm、两套都没给时，取面上那一点。
+    """
+    model_point = getattr(params, model_field)
+    sketch_given = {x_field, y_field} & params.model_fields_set
+    if model_point is not None:
+        if sketch_given:
+            raise ValueError(f"{model_field} 与 {x_field}/{y_field} 二选一")
+        return sw_ref_plane.ModelPoint([v / 1000.0 for v in model_point])
+    if default_to_face and params.face_point_mm is not None and not sketch_given:
+        return sw_ref_plane.ModelPoint([v / 1000.0 for v in params.face_point_mm])
+    x, y = getattr(params, x_field), getattr(params, y_field)
+    return None if x is None or y is None else (mm(x), mm(y))
 
 
 def _face_cut_into_material(params, field: str, value):
@@ -2576,6 +2610,13 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
 
     This is the main modeling entry point: one call creates a sketch and the feature built
     from it, so the sketch object reference is never lost between calls.
+
+    Position: center/corner/slot-end x_mm/y_mm fields are sketch coordinates (the sketch's own
+    X/Y axes). On a reference plane or a face give the *_model_mm fields instead (model-space
+    points, converted into the sketch; circle and slot positions are read back and must match).
+    With face_point_mm and no center the profile is centered on that point. On non-standard
+    planes the result's sketch_plane gives the sketch frame (origin, x/y axes, normal) and each
+    point in both sketch and model coordinates.
     """
 
     def op():
@@ -2585,29 +2626,36 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             raise ValueError("shape='circle' requires radius_mm.")
         if params.shape == "rectangle" and (params.width_mm is None or params.height_mm is None):
             raise ValueError("shape='rectangle' requires width_mm and height_mm.")
-        if params.shape == "corner_rectangle" and (params.corner_x2_mm is None or params.corner_y2_mm is None):
-            raise ValueError("shape='corner_rectangle' requires corner_x2_mm and corner_y2_mm.")
-        if params.shape == "slot" and (params.slot_end_x_mm is None or params.slot_end_y_mm is None):
-            raise ValueError("shape='slot' requires slot_end_x_mm, slot_end_y_mm and radius_mm.")
+        center = _model_or_sketch_point(params, "center_model_mm", "center_x_mm", "center_y_mm", default_to_face=True)
+        corner2 = _model_or_sketch_point(params, "corner2_model_mm", "corner_x2_mm", "corner_y2_mm")
+        slot_end = _model_or_sketch_point(params, "slot_end_model_mm", "slot_end_x_mm", "slot_end_y_mm")
+        if params.shape == "corner_rectangle" and corner2 is None:
+            raise ValueError("shape='corner_rectangle' requires corner_x2_mm and corner_y2_mm (or corner2_model_mm).")
+        if params.shape == "slot" and slot_end is None:
+            raise ValueError("shape='slot' requires slot_end_x_mm, slot_end_y_mm (or slot_end_model_mm) and radius_mm.")
         if params.shape == "slot" and params.radius_mm is None:
             raise ValueError("shape='slot' requires radius_mm (slot half-width).")
 
         plane = _sketch_plane_arg(params)
+        points = [center] + ([corner2] if params.shape == "corner_rectangle" else []) + (
+            [slot_end] if params.shape == "slot" else [])
         with sketch(model, plane) as sketch_ref:
+            # 模型坐标点在这里按草图坐标系换算；非标准面时顺带返回草图坐标系
+            active = getattr(sketch_ref, "sketch", None)
+            if active is None and not sw_ref_plane.is_standard_plane(plane):
+                active = get_com_member(model.SketchManager, "ActiveSketch")
+            sketch_xy, placement = sw_ref_plane.place_points(active, points, plane)
+            (cx, cy) = sketch_xy[0]
             if params.shape == "circle":
-                sketch_circle(model, mm(params.center_x_mm), mm(params.center_y_mm), mm(params.radius_mm))
+                sketch_circle(model, cx, cy, mm(params.radius_mm))
             elif params.shape == "rectangle":
-                sketch_rectangle(model, mm(params.center_x_mm), mm(params.center_y_mm),
-                                 mm(params.width_mm), mm(params.height_mm))
+                sketch_rectangle(model, cx, cy, mm(params.width_mm), mm(params.height_mm))
             elif params.shape == "corner_rectangle":
-                sketch_corner_rectangle(model, mm(params.center_x_mm), mm(params.center_y_mm),
-                                        mm(params.corner_x2_mm), mm(params.corner_y2_mm))
+                sketch_corner_rectangle(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1])
             elif params.shape == "slot":
-                sketch_slot(model, mm(params.center_x_mm), mm(params.center_y_mm),
-                            mm(params.slot_end_x_mm), mm(params.slot_end_y_mm), mm(params.radius_mm))
+                sketch_slot(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1], mm(params.radius_mm))
             elif params.shape == "polygon":
-                sketch_polygon(model, mm(params.center_x_mm), mm(params.center_y_mm),
-                               mm(params.radius_mm or 10.0), params.sides)
+                sketch_polygon(model, cx, cy, mm(params.radius_mm or 10.0), params.sides)
             sketch_quality = None
             if params.fully_define:
                 from scripts.sw_sketch_quality import fully_define_sketch
@@ -2633,6 +2681,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 "shape": params.shape,
                 "feature_created": False,
                 "sketch_name": str(sketch_ref),
+                **({"sketch_plane": sw_ref_plane.public_placement(placement)} if placement is not None else {}),
                 "suggestion": (
                     "The sketch was created but the feature did not build. Check that the profile is "
                     "closed and does not self-intersect, and that the depth is non-zero in the "
@@ -2640,6 +2689,17 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 ),
             }
 
+        # 按模型坐标给的圆心、槽端回读圆柱面轴核对；对不上报错（特征已建，提示删除）
+        checks = None
+        if params.shape in ("circle", "slot"):
+            checks = sw_ref_plane.check_feature_axes(
+                feature, placement, mm(params.radius_mm), str(get_com_member(feature, "Name")))
+        sketch_plane = sw_ref_plane.public_placement(placement)
+        if sketch_plane is not None:
+            if params.face_point_mm is not None:
+                sketch_plane["face_point_mm"] = list(params.face_point_mm)
+            if checks is not None:
+                sketch_plane["axis_check"] = checks
         return {
             "status": "ok",
             "shape": params.shape,
@@ -2653,10 +2713,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             "dimensions": list_feature_dimensions(model, str(sketch_ref)),
             "feature_dimensions": list_feature_dimensions(model, str(get_com_member(feature, "Name"))),
             "document": _model_summary(model),
-            **({"sketch_plane": {
-                "face_point_mm": list(params.face_point_mm),
-                "frame": sw_ref_plane.read_sketch_frame(getattr(sketch_ref, "sketch", None), params.face_point_mm),
-            }} if params.face_point_mm is not None else {}),
+            **({"sketch_plane": sketch_plane} if sketch_plane is not None else {}),
         }
 
     return _run_locked(op, params.response_format)
@@ -3957,6 +4014,13 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
 
     Set reverse_direction=true when the material lies on the opposite side of the sketch plane
     so the one-sided cut extends into the body; omitting it keeps the existing direction.
+
+    Position: center_x_mm/center_y_mm are sketch coordinates (the sketch's own X/Y axes; on the
+    standard planes these are the usual Front/Top/Right sketch axes). On a reference plane or a
+    face (face_point_mm) give center_model_mm instead: the tool converts it into the sketch,
+    reads the hole axis back and fails if it misses the point. With face_point_mm and no center the
+    hole is centered on that point. On non-standard planes feature_evidence.placement returns the
+    sketch frame (origin, x/y axes, normal) and each point in both sketch and model coordinates.
     """
 
     def op():
@@ -3966,10 +4030,10 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
             return blocked
         plane = _sketch_plane_arg(params)
         if params.feature_kind == HoleFeatureKind.COUNTERSINK and (
-                params.face_point_mm is not None
-                or params.plane_name not in ("Front Plane", "Top Plane", "Right Plane", "前视基准面", "上视基准面", "右视基准面")):
-            raise ValueError("倒锥孔入口棱按标准基准面定位，暂不支持参考面或面上取点")
-        center = (mm(params.center_x_mm), mm(params.center_y_mm))
+                params.face_point_mm is not None or params.center_model_mm is not None
+                or not sw_ref_plane.is_standard_plane(params.plane_name)):
+            raise ValueError("倒锥孔入口棱按标准基准面的草图坐标定位，暂不支持参考面、面上取点或模型坐标孔心")
+        center = _model_or_sketch_point(params, "center_model_mm", "center_x_mm", "center_y_mm", default_to_face=True)
         common = {
             "plane_name": plane,
             "name": params.feature_name,
@@ -4004,12 +4068,13 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
                 **common,
             )
         else:
-            if params.slot_end_x_mm is None or params.slot_end_y_mm is None:
-                raise ValueError("slot_end_x_mm and slot_end_y_mm are required for a semicircular slot")
+            slot_end = _model_or_sketch_point(params, "slot_end_model_mm", "slot_end_x_mm", "slot_end_y_mm")
+            if slot_end is None:
+                raise ValueError("slot_end_x_mm and slot_end_y_mm (or slot_end_model_mm) are required for a semicircular slot")
             evidence = create_semicircular_slot(
                 model,
                 center,
-                (mm(params.slot_end_x_mm), mm(params.slot_end_y_mm)),
+                slot_end,
                 width=mm(params.diameter_mm),
                 depth=mm(params.depth_mm) if params.depth_mm is not None else 0.0,
                 **common,

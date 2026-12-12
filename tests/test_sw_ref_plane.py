@@ -50,6 +50,9 @@ class FakeFeature:
 TOP = ("plane", rp.PlaneGeometry((0.0, 0.0, 0.02), Z_UP))
 SIDE = ("plane", rp.PlaneGeometry((0.05, 0.0, 0.0), (1.0, 0.0, 0.0)))
 CYL = ("cylinder", None)
+BOTTOM_OF_UPPER = ("plane", rp.PlaneGeometry((0.0, 0.0, 0.02), (0.0, 0.0, -1.0)))
+# 顶面 z=20mm 上的草图：X 轴 = 模型 +Y，Y 轴 = 模型 -X，原点 (5, 0, 20) mm。M 的列 = 草图轴，t = -原点·M
+TOP_FRAME = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.005, -0.02, 1.0]
 
 
 class FakeOps(rp.PlaneOps):
@@ -66,6 +69,7 @@ class FakeOps(rp.PlaneOps):
             (0.05, 0.01, 0.02): [(0.0, TOP), (0.0, SIDE)],                    # 顶面与侧面的交棱
             (0.02, 0.01, 0.02): [(0.0, CYL), (0.0, TOP)],                     # 孔口：圆柱面与顶面
             (0.03, 0.01, 0.02): [(0.0, TOP), (0.0, ("plane", TOP[1]))],       # 两块共面的面
+            (0.04, 0.01, 0.02): [(0.0, TOP), (0.0, BOTTOM_OF_UPPER)],         # 两块实体贴面：法向相反
         }
         self.planes = planes or {"Front Plane": self.base}
         self.insert_returns = insert_returns
@@ -115,6 +119,14 @@ class FakeOps(rp.PlaneOps):
             raise RuntimeError("rename failed")
         feature.Name = name
 
+    frame_data = TOP_FRAME
+
+    def sketch_transform_data(self, sketch):
+        return list(self.frame_data)
+
+    def feature_cylinders(self, feature):
+        return list(getattr(feature, "cylinders", []))
+
 
 # ---- 建参考面 ----
 
@@ -153,6 +165,17 @@ def test_rename_failure_keeps_default_name():
     ops = FakeOps(rename_ok=False)
     result = rp.create_offset_ref_plane(FakeModel(), 5.0, base_plane_name="Front Plane", feature_name="x", ops=ops)
     assert result["plane_name"] == "基准面1"
+    # 改名失败要提示：调用方拿自己给的名字当 plane_name 会画到别的面上
+    assert any("基准面1" in w and "x" in w for w in result["warnings"])
+    assert "warnings" not in rp.create_offset_ref_plane(
+        FakeModel(), 5.0, base_plane_name="Front Plane", feature_name="RP_a", ops=FakeOps())
+
+
+def test_readback_failure_names_new_plane_for_deletion():
+    ops = FakeOps()
+    ops.feature_geometry = lambda feature: (_ for _ in ()).throw(RuntimeError("Transform 读不到"))
+    with pytest.raises(rp.RefPlaneError, match="基准面1.*solidworks_delete_feature"):
+        rp.create_offset_ref_plane(FakeModel(), 5.0, base_plane_name="Front Plane", ops=ops)
 
 
 def test_base_must_be_exactly_one():
@@ -230,6 +253,12 @@ def test_face_point_on_hole_rim_picks_the_plane():
 def test_face_point_on_coplanar_faces_is_fine():
     face, geometry = rp.resolve_planar_face(FakeModel(), (30.0, 10.0, 20.0), FakeOps())
     assert face is TOP
+
+
+def test_face_point_where_two_bodies_touch_errors():
+    # 同一平面、法向相反的两个面：外法向随枚举顺序变，不能静默取一个
+    with pytest.raises(rp.RefPlaneError, match="交界"):
+        rp.resolve_planar_face(FakeModel(), (40.0, 10.0, 20.0), FakeOps())
 
 
 def test_face_point_on_edge_between_planes_errors():
@@ -332,7 +361,8 @@ def test_start_sketch_on_face_selects_face_then_inserts_sketch(monkeypatch, sw_p
     model = types.SimpleNamespace(ClearSelection2=lambda _all: None, SketchManager=manager)
     target = rp.FaceSketchTarget((0.01, 0.01, 0.02))
     assert sw_part_mod.start_sketch(model, target) == str(target)
-    assert calls == [("select", (0.01, 0.01, 0.02)), ("insert",)]
+    # 传的是目标本身（带 point_m 和解析后记下的 plane），不是裸坐标
+    assert calls == [("select", target), ("insert",)]
 
 
 def test_start_sketch_on_face_fails_when_no_sketch_started(monkeypatch, sw_part_mod):
@@ -452,38 +482,53 @@ def test_countersink_rejects_custom_plane_and_face_point(server_mod):
             server_mod.solidworks_create_hole_feature(params)
 
 
-def test_sketch_and_extrude_on_face_passes_target_and_returns_frame(server_mod, monkeypatch):
+def _fake_sketch_pipeline(server_mod, monkeypatch, ops, seen):
     from contextlib import contextmanager
-    seen = {}
 
     @contextmanager
     def fake_sketch(model, plane):
         seen["plane"] = plane
         yield types.SimpleNamespace(sketch="SK", __str__=lambda self: "草图1")
 
+    def feature(name, **kw):
+        return types.SimpleNamespace(Name=name, cylinders=seen.get("cylinders", []))
+
+    monkeypatch.setattr(rp, "PlaneOps", lambda: ops)
     monkeypatch.setattr(server_mod, "sketch", fake_sketch, raising=False)
     monkeypatch.setattr(server_mod, "mm", lambda v: v / 1000.0, raising=False)
-    monkeypatch.setattr(server_mod, "sketch_circle", lambda *a: seen.setdefault("circle", a), raising=False)
+    monkeypatch.setattr(server_mod, "sketch_circle", lambda *a: seen.setdefault("circle", []).append(a[1:]), raising=False)
+    monkeypatch.setattr(server_mod, "sketch_slot", lambda *a: seen.setdefault("slot", []).append(a[1:]), raising=False)
     monkeypatch.setattr(server_mod, "extrude_cut",
-                        lambda *a, **k: seen.setdefault("cut_kw", []).append(k) or types.SimpleNamespace(Name="切除-拉伸1"),
-                        raising=False)
+                        lambda *a, **k: seen.setdefault("cut_kw", []).append(k) or feature("切除-拉伸1"), raising=False)
     monkeypatch.setattr(server_mod, "extrude_boss",
-                        lambda *a, **k: seen.setdefault("boss_kw", []).append(k) or types.SimpleNamespace(Name="凸台-拉伸1"),
-                        raising=False)
+                        lambda *a, **k: seen.setdefault("boss_kw", []).append(k) or feature("凸台-拉伸1"), raising=False)
     monkeypatch.setattr(server_mod, "get_com_member", gm, raising=False)
     monkeypatch.setattr(server_mod, "list_feature_dimensions", lambda model, name: [], raising=False)
-    monkeypatch.setattr(rp, "read_sketch_frame", lambda sk, point: {"point_in_sketch_mm": [1.0, 2.0], "sketch": sk})
+
+
+def test_sketch_and_extrude_on_face_centers_on_point_and_returns_frame(server_mod, monkeypatch):
+    seen = {"cylinders": [((0.01, 0.01, 0.0), (0.0, 0.0, 1.0), 0.005)]}
+    _fake_sketch_pipeline(server_mod, monkeypatch, FakeOps(), seen)
     params = server_mod.SolidWorksSketchOnPlaneInput(
         shape="circle", radius_mm=5.0, depth_mm=3.0, cut=True, face_point_mm=(10.0, 10.0, 20.0))
     payload = server_mod.solidworks_sketch_and_extrude(params)
     assert payload["status"] == "ok" and payload["feature_name"] == "切除-拉伸1"
     assert isinstance(seen["plane"], rp.FaceSketchTarget)
-    assert payload["sketch_plane"]["face_point_mm"] == [10.0, 10.0, 20.0]
-    assert payload["sketch_plane"]["frame"]["point_in_sketch_mm"] == [1.0, 2.0]
-    # 不给 face_point_mm 时返回值不变
+    # 没给圆心：圆心取面上那一点，换算到草图坐标（X=模型 +Y，Y=模型 -X，原点 (5,0,20)）
+    assert seen["circle"][0] == pytest.approx((0.010, -0.005, 0.005))
+    plane = payload["sketch_plane"]
+    assert plane["face_point_mm"] == [10.0, 10.0, 20.0]
+    assert plane["sketch_frame"] == {"origin_mm": pytest.approx([5.0, 0.0, 20.0]), "x_axis": pytest.approx([0, 1, 0]),
+                                     "y_axis": pytest.approx([-1, 0, 0]), "normal": pytest.approx([0, 0, 1])}
+    assert plane["points"][0]["given"] == "model"
+    assert plane["points"][0]["sketch_mm"] == pytest.approx([10.0, -5.0])
+    assert plane["points"][0]["model_mm"] == pytest.approx([10.0, 10.0, 20.0])
+    assert plane["axis_check"][0]["axis_offset_mm"] == pytest.approx(0.0)
+    # 不给 face_point_mm、在标准面上按草图坐标画：返回值不变
     plain = server_mod.solidworks_sketch_and_extrude(
         server_mod.SolidWorksSketchOnPlaneInput(shape="circle", radius_mm=5.0, depth_mm=3.0, cut=True))
     assert "sketch_plane" not in plain and seen["plane"] == "Front Plane"
+    assert seen["circle"][1] == pytest.approx((0.0, 0.0, 0.005))
     # 面上草图：没给 direction 时切除、凸台都取 False（向里切、向外长）；显式给了照用；基准面不变
     assert [k["direction"] for k in seen["cut_kw"]] == [False, True]
     server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
@@ -493,6 +538,75 @@ def test_sketch_and_extrude_on_face_passes_target_and_returns_frame(server_mod, 
     server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
         shape="circle", radius_mm=5.0, depth_mm=3.0, plane_name="Top Plane"))
     assert [k["direction"] for k in seen["boss_kw"]] == [False, True, True]
+
+
+def test_sketch_and_extrude_on_ref_plane_takes_model_points(server_mod, monkeypatch):
+    # 参考面 RP1（草图坐标系同顶面）；槽两端按模型坐标给，点在面下 20mm，沿法向投影
+    seen = {"cylinders": [((0.02, 0.01, 0.0), (0.0, 0.0, -1.0), 0.003), ((0.04, 0.01, 0.0), (0.0, 0.0, 1.0), 0.003)]}
+    _fake_sketch_pipeline(server_mod, monkeypatch, FakeOps(), seen)
+    payload = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        plane_name="RP1", shape="slot", radius_mm=3.0, depth_mm=2.0, cut=True,
+        center_model_mm=(20.0, 10.0, 0.0), slot_end_model_mm=(40.0, 10.0, 0.0)))
+    assert seen["slot"][0] == pytest.approx((0.010, -0.015, 0.010, -0.035, 0.003))
+    points = payload["sketch_plane"]["points"]
+    assert [p["offset_from_plane_mm"] for p in points] == pytest.approx([-20.0, -20.0])
+    assert [p["model_mm"] for p in points] == [pytest.approx([20.0, 10.0, 20.0]), pytest.approx([40.0, 10.0, 20.0])]
+    assert len(payload["sketch_plane"]["axis_check"]) == 2
+    # 参考面上按草图坐标画：照画，但也返回草图坐标系和对应的模型坐标
+    payload = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        plane_name="RP1", shape="circle", radius_mm=3.0, depth_mm=2.0, center_x_mm=10.0, center_y_mm=-15.0))
+    assert seen["circle"][0] == pytest.approx((0.010, -0.015, 0.003))
+    assert payload["sketch_plane"]["points"][0] == {"given": "sketch", "model_mm": pytest.approx([20.0, 10.0, 20.0]),
+                                                     "sketch_mm": pytest.approx([10.0, -15.0])}
+    assert "axis_check" not in payload["sketch_plane"]
+
+
+def test_sketch_and_extrude_model_point_axis_mismatch_errors(server_mod, monkeypatch):
+    seen = {"cylinders": [((0.0105, 0.01, 0.0), (0.0, 0.0, 1.0), 0.005)]}
+    _fake_sketch_pipeline(server_mod, monkeypatch, FakeOps(), seen)
+    with pytest.raises(rp.RefPlaneError, match="凸台-拉伸1.*偏离给定点 0.5000 mm"):
+        server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+            shape="circle", radius_mm=5.0, depth_mm=3.0, face_point_mm=(10.0, 10.0, 20.0)))
+    seen["cylinders"] = []
+    with pytest.raises(rp.RefPlaneError, match="回读不到半径 5 mm"):
+        server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+            shape="circle", radius_mm=5.0, depth_mm=3.0, face_point_mm=(10.0, 10.0, 20.0)))
+
+
+def test_model_and_sketch_coordinates_are_exclusive(server_mod):
+    both = server_mod.SolidWorksHoleFeatureInput(
+        feature_kind=server_mod.HoleFeatureKind.THROUGH, center_x_mm=1.0, center_model_mm=(1.0, 2.0, 3.0))
+    with pytest.raises(ValueError, match="二选一"):
+        server_mod.solidworks_create_hole_feature(both)
+
+
+def test_hole_center_resolution(server_mod, monkeypatch):
+    seen = []
+    monkeypatch.setattr(server_mod, "mm", lambda v: v / 1000.0, raising=False)
+    monkeypatch.setattr(server_mod, "get_com_member", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(server_mod, "create_through_hole",
+                        lambda model, center, diameter, **kw: seen.append(center) or {"kind": "through"}, raising=False)
+    kinds = server_mod.HoleFeatureKind
+    for extra in ({"face_point_mm": (1.0, 2.0, 3.0)},
+                  {"face_point_mm": (1.0, 2.0, 3.0), "center_model_mm": (4.0, 5.0, 6.0)},
+                  {"face_point_mm": (1.0, 2.0, 3.0), "center_x_mm": 7.0},
+                  {"plane_name": "RP1", "center_model_mm": (4.0, 5.0, 6.0)},
+                  {}):
+        server_mod.solidworks_create_hole_feature(
+            server_mod.SolidWorksHoleFeatureInput(feature_kind=kinds.THROUGH, diameter_mm=5.0, **extra))
+    assert [type(c) for c in seen] == [rp.ModelPoint, rp.ModelPoint, tuple, rp.ModelPoint, tuple]
+    assert seen[0] == pytest.approx((0.001, 0.002, 0.003))
+    assert seen[1] == pytest.approx((0.004, 0.005, 0.006))
+    assert seen[2] == pytest.approx((0.007, 0.0))
+    assert seen[4] == pytest.approx((0.0, 0.0))
+
+
+def test_countersink_rejects_model_center(server_mod):
+    params = server_mod.SolidWorksHoleFeatureInput(
+        feature_kind=server_mod.HoleFeatureKind.COUNTERSINK, diameter_mm=5.0, secondary_diameter_mm=9.0,
+        center_model_mm=(1.0, 2.0, 3.0))
+    with pytest.raises(ValueError, match="倒锥孔"):
+        server_mod.solidworks_create_hole_feature(params)
 
 
 def test_hole_on_face_cuts_into_material_by_default(server_mod, monkeypatch):
@@ -507,3 +621,143 @@ def test_hole_on_face_cuts_into_material_by_default(server_mod, monkeypatch):
         server_mod.solidworks_create_hole_feature(
             server_mod.SolidWorksHoleFeatureInput(feature_kind=kinds.THROUGH, diameter_mm=5.0, **extra))
     assert [kw["reverse_direction"] for kw in seen] == [True, False, False]
+
+
+# ---- 模型坐标换算、面复用、孔模块 ----
+
+def test_sketch_frame_round_trip():
+    frame = rp.sketch_frame(object(), FakeOps())
+    x, y, off = frame.to_sketch((0.01, 0.01, 0.025))
+    assert (x, y, off) == pytest.approx((0.010, -0.005, 0.005))
+    assert frame.to_model(x, y) == pytest.approx((0.01, 0.01, 0.02))
+
+
+def test_place_points_keeps_standard_plane_sketch_coords():
+    pts, placement = rp.place_points(None, [(0.001, 0.002)], "Front Plane", FakeOps())
+    assert pts == [(0.001, 0.002)] and placement is None
+
+
+def test_place_points_model_point_needs_frame():
+    ops = FakeOps()
+    ops.sketch_transform_data = lambda sketch: (_ for _ in ()).throw(RuntimeError("no"))
+    with pytest.raises(rp.RefPlaneError, match="读不到草图坐标系"):
+        rp.place_points(object(), [rp.ModelPoint((0.0, 0.0, 0.0))], "Front Plane", ops)
+    # 只给草图坐标时读不到坐标系不算错，只是不返回坐标系
+    assert rp.place_points(object(), [(0.0, 0.0)], "RP1", ops) == ([(0.0, 0.0)], {"sketch_frame": None})
+
+
+def test_check_feature_axes_rejects_tilted_or_wrong_radius_cylinders():
+    ops = FakeOps()
+    _pts, placement = rp.place_points(object(), [rp.ModelPoint((0.01, 0.01, 0.02))], "RP1", ops)
+    feature = types.SimpleNamespace(cylinders=[((0.01, 0.01, 0.0), (1.0, 0.0, 0.0), 0.002),   # 轴不沿法向
+                                               ((0.01, 0.01, 0.0), (0.0, 0.0, 1.0), 0.0021)])  # 半径不对
+    with pytest.raises(rp.RefPlaneError, match="回读不到"):
+        rp.check_feature_axes(feature, placement, 0.002, "孔1", ops)
+    feature.cylinders.append(((0.01, 0.01, 0.5), (0.0, 0.0, -1.0), 0.002))
+    assert rp.check_feature_axes(feature, placement, 0.002, "孔1", ops) == [
+        {"model_mm": pytest.approx([10.0, 10.0, 20.0]), "axis_offset_mm": pytest.approx(0.0)}]
+
+
+def test_face_target_resolves_once_then_reuses_plane():
+    """第二次起草图不按点重新找面：点已被第一刀切掉时，在原平面上、reuse 半径内找外法向相同的面。"""
+    ops = FakeOps()
+    point = (0.02, 0.01, 0.02)
+    ops.near[point] = [(0.0, TOP)]
+    target = rp.FaceSketchTarget(point)
+    assert rp.select_face_for_sketch(FakeModel(), target, ops) == TOP[1]
+    assert target.plane == TOP[1]
+    # 第一刀切出 Ø6 的孔：点处只剩孔壁（圆柱面）和 3mm 外的环形面；贴面的反向面、别的平面都不能选
+    ops.near[point] = [(0.0, CYL), (0.0, BOTTOM_OF_UPPER), (0.0025, SIDE), (0.003, TOP)]
+    ops.selected.clear()
+    with pytest.raises(rp.RefPlaneError, match="找不到原来那个平面"):
+        rp.select_face_for_sketch(FakeModel(), target, ops)   # 默认 reuse 半径 2mm
+    target.reuse_radius_m = 0.003 + rp.NEAR_MARGIN_M
+    assert rp.select_face_for_sketch(FakeModel(), target, ops) == TOP[1]
+    assert ops.selected == [TOP]
+
+
+@pytest.fixture
+def holes_mod(sw_part_mod, monkeypatch):
+    monkeypatch.delitem(sys.modules, "scripts.sw_hole_features", raising=False)
+    import importlib
+    module = importlib.import_module("scripts.sw_hole_features")
+    yield module
+    sys.modules.pop("scripts.sw_hole_features", None)
+
+
+def _fake_hole_pipeline(holes_mod, monkeypatch, ops, cut_results):
+    """sketch() 走真的 select_face_for_sketch（FakeOps），每刀按 cut_results 依次返回特征或 None。"""
+    from contextlib import contextmanager
+    log = {"circles": [], "cuts": []}
+
+    @contextmanager
+    def fake_sketch(model, plane):
+        if getattr(plane, "point_m", None) is not None:
+            rp.select_face_for_sketch(model, plane, ops)
+        yield types.SimpleNamespace(sketch="SK", __str__=lambda self: "草图")
+
+    def fake_cut(model, sketch_ref, depth, direction=True):
+        log["cuts"].append((depth, direction))
+        result = cut_results.pop(0)
+        return result(log) if callable(result) else result
+
+    monkeypatch.setattr(rp, "PlaneOps", lambda: ops)
+    monkeypatch.setattr(holes_mod, "sketch", fake_sketch)
+    monkeypatch.setattr(holes_mod, "sketch_circle", lambda model, x, y, r: log["circles"].append((x, y, r)) or object())
+    monkeypatch.setattr(holes_mod, "extrude_cut", fake_cut)
+    monkeypatch.setattr(holes_mod, "_failed_cut_diagnostics", lambda *a, **k: {})
+    return log
+
+
+def test_counterbore_on_face_reuses_plane_for_second_cut(holes_mod, monkeypatch):
+    ops = FakeOps()
+    point = (0.02, 0.01, 0.02)
+    ops.near[point] = [(0.0, TOP)]
+    axis = ((0.02, 0.01, 0.0), (0.0, 0.0, 1.0))
+
+    def first(log):
+        ops.near[point] = [(0.0, CYL), (0.003, TOP)]   # 点落进了刚切的 Ø6 通孔
+        return types.SimpleNamespace(Name="", cylinders=[axis + (0.003,)])
+
+    second = types.SimpleNamespace(Name="", cylinders=[axis + (0.005,)])
+    log = _fake_hole_pipeline(holes_mod, monkeypatch, ops, [first, second])
+    target = rp.FaceSketchTarget(point)
+    evidence = holes_mod.create_counterbore_hole(
+        FakeModel(), rp.ModelPoint(point), 0.006, 0.010, 0.004, plane_name=target, name="沉孔", reverse_direction=True)
+    assert list(evidence["feature_names"]) == ["沉孔_通孔", "沉孔_沉孔"]
+    # 两刀都画在点换算出的同一草图坐标上，都向里切
+    assert log["circles"] == [pytest.approx((0.010, -0.015, 0.003)), pytest.approx((0.010, -0.015, 0.005))]
+    assert log["cuts"] == [(0.0, False), (0.004, False)]
+    assert evidence["center_mm"] == pytest.approx([10.0, -15.0])
+    assert [c["axis_offset_mm"] for c in evidence["placement"]["axis_check"]] == pytest.approx([0.0, 0.0])
+    assert evidence["placement"]["sketch_frame"]["normal"] == pytest.approx([0, 0, 1])
+
+
+def test_counterbore_second_cut_failure_names_half_built_feature(holes_mod, monkeypatch):
+    ops = FakeOps()
+    point = (0.02, 0.01, 0.02)
+    ops.near[point] = [(0.0, TOP)]
+
+    def first(log):
+        ops.near[point] = [(0.0, CYL)]   # 第二刀找不到原平面
+        return types.SimpleNamespace(Name="", cylinders=[((0.02, 0.01, 0.0), (0.0, 0.0, 1.0), 0.003)])
+
+    _fake_hole_pipeline(holes_mod, monkeypatch, ops, [first])
+    with pytest.raises(RuntimeError, match="沉孔第二刀失败，已建的 沉孔_通孔 只有通孔"):
+        holes_mod.create_counterbore_hole(FakeModel(), rp.ModelPoint(point), 0.006, 0.010, 0.004,
+                                          plane_name=rp.FaceSketchTarget(point), name="沉孔")
+
+
+def test_hole_on_standard_plane_with_sketch_coords_is_unchanged(holes_mod, monkeypatch):
+    ops = FakeOps()
+    _fake_hole_pipeline(holes_mod, monkeypatch, ops, [types.SimpleNamespace(Name="")])
+    evidence = holes_mod.create_through_hole(FakeModel(), (0.001, 0.002), 0.005, plane_name="Top Plane", name="孔")
+    assert "placement" not in evidence and evidence["center_mm"] == [1.0, 2.0]
+
+
+def test_hole_axis_mismatch_errors_after_build(holes_mod, monkeypatch):
+    ops = FakeOps()
+    _fake_hole_pipeline(holes_mod, monkeypatch, ops,
+                        [types.SimpleNamespace(Name="", cylinders=[((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.0025)])])
+    with pytest.raises(rp.RefPlaneError, match="孔.*偏离给定点"):
+        holes_mod.create_through_hole(FakeModel(), rp.ModelPoint((0.01, 0.01, 0.02)), 0.005, plane_name="RP1", name="孔")

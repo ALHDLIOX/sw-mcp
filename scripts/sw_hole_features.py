@@ -10,9 +10,11 @@ from typing import Iterable, Sequence
 try:
     from .sw_connect import get_com_member
     from .sw_part import _select_com_object, extrude_cut, sketch, sketch_circle, sketch_slot
+    from . import sw_ref_plane
 except ImportError:
     from sw_connect import get_com_member
     from sw_part import _select_com_object, extrude_cut, sketch, sketch_circle, sketch_slot
+    import sw_ref_plane
 
 
 class HoleFeatureCreationError(RuntimeError):
@@ -63,10 +65,14 @@ class HoleFeatureEvidence:
     countersink_diameter_m: float | None = None
     countersink_angle_deg: float | None = None
     reverse_direction: bool = False
+    # 非标准面或按模型坐标给孔心时：草图坐标系、孔心的草图/模型坐标、孔轴回读偏差
+    placement: dict | None = None
 
     def to_dict(self) -> dict:
         """@brief 返回可序列化证据，并附加毫米值。"""
         value = asdict(self)
+        if value["placement"] is None:
+            value.pop("placement")
         value["center_mm"] = [round(item * 1000.0, 6) for item in self.center_m]
         for key in ("diameter_m", "depth_m", "counterbore_diameter_m", "counterbore_depth_m", "countersink_diameter_m"):
             if value.get(key) is not None:
@@ -82,8 +88,10 @@ def _positive(name: str, value: float) -> float:
     return number
 
 
-def _center(center: Sequence[float]) -> tuple[float, float]:
-    """@brief 校验二维孔中心坐标。"""
+def _center(center: Sequence[float]):
+    """@brief 校验孔中心：草图坐标 (x, y)，或 sw_ref_plane.ModelPoint（模型坐标，米）原样返回。"""
+    if isinstance(center, sw_ref_plane.ModelPoint):
+        return center
     if len(center) != 2:
         raise ValueError("center 必须包含两个草图平面坐标，单位为米")
     values = (float(center[0]), float(center[1]))
@@ -106,19 +114,39 @@ def _feature_name(feature, fallback: str) -> str:
         return fallback
 
 
-def _circle_cut(model, plane_name: str, center: tuple[float, float], diameter: float, depth: float,
+def _active_sketch(model, sketch_ref):
+    sketch_object = getattr(sketch_ref, "sketch", None)
+    if sketch_object is not None:
+        return sketch_object
+    try:
+        return model.SketchManager.ActiveSketch
+    except Exception:
+        return None
+
+
+def _circle_cut(model, plane_name: str, center, diameter: float, depth: float,
                 feature_name: str, reverse_direction: bool = False):
-    """@brief 创建单个圆形草图并执行定深或贯穿切除；reverse_direction 显式反向单侧切除。"""
+    """@brief 创建单个圆形草图并执行定深或贯穿切除；reverse_direction 显式反向单侧切除。
+
+    center 是草图坐标 (x, y) 或 ModelPoint；返回 (特征名, 实际草图坐标, 定位信息)。
+    按模型坐标给时建完回读孔轴，对不上报错。
+    """
     direction = not reverse_direction
     with sketch(model, plane_name) as sketch_name:
-        segment = sketch_circle(model, center[0], center[1], diameter / 2.0)
+        (sketch_xy,), placement = sw_ref_plane.place_points(_active_sketch(model, sketch_name), [center], plane_name)
+        segment = sketch_circle(model, sketch_xy[0], sketch_xy[1], diameter / 2.0)
         if segment is None:
             raise RuntimeError(f"创建圆草图失败: {feature_name}")
     feature = extrude_cut(model, sketch_name, depth, direction=direction)
     if feature is None:
         raise HoleFeatureCreationError(feature_name,
             _failed_cut_diagnostics(model, sketch_name, plane_name, depth, direction))
-    return _feature_name(feature, feature_name)
+    name = _feature_name(feature, feature_name)
+    checks = sw_ref_plane.check_feature_axes(feature, placement, diameter / 2.0, name)
+    placement = sw_ref_plane.public_placement(placement)
+    if checks is not None:
+        placement["axis_check"] = checks
+    return name, sketch_xy, placement
 
 
 def _entry_point_3d(plane_name: str, center: tuple[float, float]) -> tuple[float, float, float]:
@@ -177,9 +205,9 @@ def create_blind_hole(model, center, diameter, depth, plane_name="Front Plane", 
     center = _center(center)
     diameter = _positive("diameter", diameter)
     depth = _positive("depth", depth)
-    feature_name = _circle_cut(model, plane_name, center, diameter, depth, name, reverse_direction)
+    feature_name, center, placement = _circle_cut(model, plane_name, center, diameter, depth, name, reverse_direction)
     return HoleFeatureEvidence("blind", center, diameter, depth, False, plane_name, (feature_name,),
-                               reverse_direction=bool(reverse_direction)).to_dict()
+                               reverse_direction=bool(reverse_direction), placement=placement).to_dict()
 
 
 def create_through_hole(model, center, diameter, plane_name="Front Plane", name="通孔",
@@ -187,9 +215,9 @@ def create_through_hole(model, center, diameter, plane_name="Front Plane", name=
     """@brief 创建完全贯穿圆孔，并返回创建参数证据。"""
     center = _center(center)
     diameter = _positive("diameter", diameter)
-    feature_name = _circle_cut(model, plane_name, center, diameter, 0.0, name, reverse_direction)
+    feature_name, center, placement = _circle_cut(model, plane_name, center, diameter, 0.0, name, reverse_direction)
     return HoleFeatureEvidence("through", center, diameter, None, True, plane_name, (feature_name,),
-                               reverse_direction=bool(reverse_direction)).to_dict()
+                               reverse_direction=bool(reverse_direction), placement=placement).to_dict()
 
 
 def create_counterbore_hole(
@@ -209,13 +237,25 @@ def create_counterbore_hole(
     counterbore_depth = _positive("counterbore_depth", counterbore_depth)
     if counterbore_diameter <= hole_diameter:
         raise ValueError("counterbore_diameter 必须大于 hole_diameter")
-    through_name = _circle_cut(model, plane_name, center, hole_diameter, 0.0, f"{name}_通孔", reverse_direction)
-    recess_name = _circle_cut(model, plane_name, center, counterbore_diameter, counterbore_depth, f"{name}_沉孔", reverse_direction)
+    through_name, sketch_xy, placement = _circle_cut(
+        model, plane_name, center, hole_diameter, 0.0, f"{name}_通孔", reverse_direction)
+    if getattr(plane_name, "point_m", None) is not None:
+        # 面上取点：第一刀已按点解析出平面；面上那一点可能落在刚切的孔里，第二刀在同一平面上、
+        # 通孔半径加余量以内找面，不再按点重新找面
+        plane_name.reuse_radius_m = hole_diameter / 2.0 + sw_ref_plane.NEAR_MARGIN_M
+    try:
+        recess_name, _xy, recess_placement = _circle_cut(
+            model, plane_name, center, counterbore_diameter, counterbore_depth, f"{name}_沉孔", reverse_direction)
+    except Exception as error:
+        raise RuntimeError(f"沉孔第二刀失败，已建的 {through_name} 只有通孔、没有沉孔，请删除后重试: {error}") from error
+    if placement is not None and recess_placement and recess_placement.get("axis_check") is not None:
+        placement["axis_check"] = placement.get("axis_check", []) + recess_placement["axis_check"]
     return HoleFeatureEvidence(
-        "counterbore", center, hole_diameter, None, True, plane_name, (through_name, recess_name),
+        "counterbore", sketch_xy, hole_diameter, None, True, plane_name, (through_name, recess_name),
         counterbore_diameter_m=counterbore_diameter,
         counterbore_depth_m=counterbore_depth,
         reverse_direction=bool(reverse_direction),
+        placement=placement,
     ).to_dict()
 
 
@@ -239,7 +279,10 @@ def create_countersink_hole(
     if not math.isfinite(angle) or not 10.0 <= angle < 170.0:
         raise ValueError("included_angle_deg 必须在 [10, 170) 范围内")
     half_angle = math.radians(angle / 2.0)
-    through_name = _circle_cut(model, plane_name, center, hole_diameter, 0.0, f"{name}_通孔", reverse_direction)
+    if isinstance(center, sw_ref_plane.ModelPoint):
+        raise ValueError("倒锥孔入口棱按标准基准面的草图坐标定位，暂不支持按模型坐标给孔心")
+    through_name, _xy, _placement = _circle_cut(
+        model, plane_name, center, hole_diameter, 0.0, f"{name}_通孔", reverse_direction)
     sink_name = _chamfer_hole_entry(
         model, plane_name, center, hole_diameter, countersink_diameter, half_angle, f"{name}_锥面"
     )
@@ -266,15 +309,22 @@ def create_semicircular_slot(
     end = _center(end)
     width = _positive("width", width)
     depth = 0.0 if float(depth) == 0.0 else _positive("depth", depth)
-    if math.dist(start, end) <= 1e-12:
+    if len(start) == len(end) and math.dist(start, end) <= 1e-12:
         raise ValueError("槽起点和终点不能重合")
     with sketch(model, plane_name) as sketch_name:
+        (start, end), placement = sw_ref_plane.place_points(
+            _active_sketch(model, sketch_name), [start, end], plane_name)
+        if math.dist(start, end) <= 1e-12:
+            raise ValueError("槽起点和终点投影到草图平面后重合")
         segments = sketch_slot(model, start[0], start[1], end[0], end[1], width / 2.0)
         if segments is None:
             raise RuntimeError(f"创建半圆端槽草图失败: {name}")
-    feature_name = _feature_name(
-        extrude_cut(model, sketch_name, depth, direction=not reverse_direction), name
-    )
+    feature = extrude_cut(model, sketch_name, depth, direction=not reverse_direction)
+    feature_name = _feature_name(feature, name)
+    checks = sw_ref_plane.check_feature_axes(feature, placement, width / 2.0, feature_name)
+    placement = sw_ref_plane.public_placement(placement)
+    if checks is not None:
+        placement["axis_check"] = checks
     return {
         "feature_kind": "semicircular_slot",
         "start_m": list(start),
@@ -289,6 +339,7 @@ def create_semicircular_slot(
         "plane_name": plane_name,
         "feature_names": [feature_name],
         "reverse_direction": bool(reverse_direction),
+        **({"placement": placement} if placement is not None else {}),
     }
 
 
