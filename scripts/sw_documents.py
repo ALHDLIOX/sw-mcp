@@ -182,23 +182,15 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
     if not target:
         raise ValueError("path 不能为空")
     models = documents(sw)
-    if is_bare_file_name(path):
-        hits = [m for m in models if _file_name(m) == target]
-        if len(hits) > 1:
-            paths = [str(get_com_member(m, "GetPathName") or "") for m in hits]
-            raise AmbiguousDocumentError(
-                f"文件名 {path} 匹配到多个已打开文档，请给完整路径。匹配项（{_short_listing(paths)}）")
-        if hits:
-            target = normalize_path(get_com_member(hits[0], "GetPathName"))
-        elif open_if_needed:
-            raise DocumentNotOpenError(f"文档未打开: {path}。只给文件名时无法打开，请给完整路径。")
-    found = _find(models, target)
+    found = find_open_document(models, path)
+    if found is not None:
+        target = normalize_path(get_com_member(found, "GetPathName"))
+    elif is_bare_file_name(path) and open_if_needed:
+        raise DocumentNotOpenError(f"文档未打开: {path}。只给文件名时无法打开，请给完整路径。")
     opened = False
     if found is None:
         if not open_if_needed:
-            names = [_file_name_or_title(m) for m in models]
-            raise DocumentNotOpenError(
-                f"文档未打开: {path}。已打开文档（{_short_listing(names)}）；完整路径用 solidworks_list_documents 查。")
+            raise not_open_error(models, path)
         if open_fn is None:
             raise ValueError("open_if_needed 需要提供 open_fn")
         open_fn(sw, path)
@@ -245,6 +237,33 @@ def _find(models: List[Any], target: str) -> Optional[Any]:
     return None
 
 
+def find_open_document(models: List[Any], target: Any) -> Optional[Any]:
+    """按完整路径或文件名在已打开文档里找唯一一个（activate / close 共用）。
+
+    - 只给文件名（无目录）：按文件名比较，不分大小写；多个匹配抛 AmbiguousDocumentError，只列匹配项。
+    - 给了路径：按规范化后的完整路径比较。
+    - 没找到返回 None；调用方用 ``not_open_error`` 生成统一的提示。
+    """
+    norm = normalize_path(target)
+    if not norm:
+        raise ValueError("path 不能为空")
+    if not is_bare_file_name(target):
+        return _find(models, norm)
+    hits = [m for m in models if _file_name(m) == norm]
+    if len(hits) > 1:
+        paths = [str(get_com_member(m, "GetPathName") or "") for m in hits]
+        raise AmbiguousDocumentError(
+            f"文件名 {target} 匹配到多个已打开文档，请给完整路径。匹配项（{_short_listing(paths)}）")
+    return hits[0] if hits else None
+
+
+def not_open_error(models: List[Any], target: Any) -> DocumentNotOpenError:
+    """目标未打开的统一错误：只列前 10 个已打开文档的文件名加总数。"""
+    names = [_file_name_or_title(m) for m in models]
+    return DocumentNotOpenError(
+        f"文档未打开: {target}。已打开文档（{_short_listing(names)}）；完整路径用 solidworks_list_documents 查。")
+
+
 # ---- 按路径/文件名关闭指定文档 ----------------------------------------------
 
 class CloseTargetError(RuntimeError):
@@ -257,27 +276,6 @@ def close_by_name(sw, name: str) -> Any:
     真机待验证：``CloseDoc`` 是否接受完整路径、返回值（可能为 None）。
     """
     return sw.CloseDoc(name)
-
-
-def _match_target(models: List[Any], target: str) -> List[Any]:
-    """匹配规则：含目录分隔符按完整路径（不分大小写、分隔符），否则按文件名或标题；
-    不带扩展名时按去掉扩展名的文件名匹配（零件与装配体同名时会因多匹配报错，需写扩展名）。"""
-    norm = normalize_path(target)
-    if not norm:
-        return []
-    if "/" in norm:
-        return [m for m in models if normalize_path(get_com_member(m, "GetPathName")) == norm]
-    has_ext = bool(posixpath.splitext(norm)[1])
-    hits = []
-    for model in models:
-        base = posixpath.basename(normalize_path(get_com_member(model, "GetPathName")))
-        title = str(get_com_member(model, "GetTitle") or "").casefold()
-        names = {base, title}
-        if not has_ext:
-            names |= {posixpath.splitext(base)[0], posixpath.splitext(title)[0]}
-        if norm in names:
-            hits.append(model)
-    return hits
 
 
 def _doc_key(model) -> str:
@@ -303,7 +301,8 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
                     on_closed: Optional[Callable[[Any], None]] = None) -> Dict[str, Any]:
     """只关指定文档（路径或文件名），不先激活，也不动其他文档。
 
-    - 先全部解析：任一目标未打开或匹配多个就抛 CloseTargetError，一个都不关。
+    - 先全部解析（与 activate_document 共用 find_open_document）：任一目标未打开或文件名匹配多个
+      就抛 CloseTargetError，一个都不关。
     - 关闭时传完整路径（无路径的新文档才用标题），关前核对目标仍开着，关后按路径回读：
       目标之外的文档少了就停止并报错（``error``，``unexpectedly_closed`` 列出多关的），不再关后面的。
     - ``save_changes`` 为真且文档有未保存修改时先保存，保存失败则不关；为假则丢弃修改。
@@ -319,13 +318,15 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
     resolved: List[Any] = []
     problems: List[str] = []
     for target in targets:
-        hits = _match_target(models, target)
-        if not hits:
-            problems.append(f"未打开: {target}")
-        elif len(hits) > 1:
-            problems.append(f"匹配到 {len(hits)} 个同名文档，请改用完整路径: {target}")
-        elif all(_doc_key(hits[0]) != _doc_key(r) for r in resolved):
-            resolved.append(hits[0])
+        try:
+            hit = find_open_document(models, target)
+        except AmbiguousDocumentError as exc:
+            problems.append(str(exc))
+            continue
+        if hit is None:
+            problems.append(str(not_open_error(models, target)))
+        elif all(_doc_key(hit) != _doc_key(r) for r in resolved):
+            resolved.append(hit)
     if problems:
         raise CloseTargetError("; ".join(problems))
 

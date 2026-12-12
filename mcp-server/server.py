@@ -908,7 +908,7 @@ class SolidWorksCloseDocumentsInput(BaseInput):
 
     paths: list[str] = Field(
         default_factory=list, max_length=50,
-        description="Documents to close: full path, or file name/title when unambiguous. Only these are closed, without activating them.",
+        description="Documents to close: full path, or bare file name (case-insensitive) when it matches exactly one open document. Only these are closed, without activating them.",
     )
     close_all: bool = Field(default=False, description="Close all documents when true; otherwise close active document.")
     save_changes: bool = Field(default=False, description="Save changed documents before closing (applies to paths, the active document and close_all); false discards changes.")

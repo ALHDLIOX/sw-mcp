@@ -69,11 +69,11 @@ def test_tool_closes_only_listed_documents(monkeypatch):
     assert result["active_path"] == r"C:\W\A.SLDASM" and cleared == [b]
 
 
-def test_tool_returns_short_error_for_unopened_target(monkeypatch):
+def test_tool_returns_error_for_unopened_target(monkeypatch):
     a = FakeDoc("A.SLDASM", r"C:\W\A.SLDASM", doc_type=2)
     sw = CloseSW([a], active=a)
     result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(paths=["x.SLDPRT"]))
-    assert result["status"] == "error" and "x.SLDPRT" in result["message"] and "A.SLDASM" not in result["message"]
+    assert result["status"] == "error" and "x.SLDPRT" in result["message"] and "完整路径" in result["message"]
     assert sw.closed == []
 
 

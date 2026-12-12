@@ -273,7 +273,7 @@ def test_close_by_path_restores_active_document():
 def test_close_by_file_name_and_multiple_targets():
     a, b, c = _trio()
     sw = CloseSW([a, b, c], active=a)
-    result = docs.close_documents(sw, ["WRENCH_UP.sldprt", "wrench_down"])
+    result = docs.close_documents(sw, ["WRENCH_UP.sldprt", "wrench_down.sldprt"])
     assert sorted(sw.closed) == ["wrench_down.SLDPRT", "wrench_up.SLDPRT"]
     assert [d["title"] for d in result["closed"]] == ["wrench_up.SLDPRT", "wrench_down.SLDPRT"]
     assert sw.documents == [a]
@@ -318,7 +318,17 @@ def test_close_unresolved_target_closes_nothing():
     sw = CloseSW([a, b], active=a)
     with pytest.raises(docs.CloseTargetError) as info:
         docs.close_documents(sw, ["wrench_up.SLDPRT", "missing.SLDPRT"])
-    assert "missing.SLDPRT" in str(info.value) and "A024" not in str(info.value)
+    assert "missing.SLDPRT" in str(info.value)
+    assert sw.closed == []
+
+
+def test_close_not_open_listing_truncated_like_activate():
+    many = [FakeDoc(f"p{i}.SLDPRT", rf"C:\Work\P{i}.SLDPRT") for i in range(59)]
+    sw = CloseSW(many, active=many[0])
+    with pytest.raises(docs.CloseTargetError) as info:
+        docs.close_documents(sw, ["Other.SLDPRT"])
+    text = str(info.value)
+    assert "共 59 个" in text and "P9.SLDPRT" in text and "P10.SLDPRT" not in text
     assert sw.closed == []
 
 
@@ -326,8 +336,9 @@ def test_close_ambiguous_file_name_requires_full_path():
     x1 = FakeDoc("p.SLDPRT", r"C:\one\p.SLDPRT")
     x2 = FakeDoc("p.SLDPRT", r"C:\two\p.SLDPRT")
     sw = CloseSW([x1, x2], active=x1)
-    with pytest.raises(docs.CloseTargetError, match="完整路径"):
+    with pytest.raises(docs.CloseTargetError, match="完整路径") as info:
         docs.close_documents(sw, ["p.SLDPRT"])
+    assert r"C:\one\p.SLDPRT" in str(info.value) and r"C:\two\p.SLDPRT" in str(info.value)
     assert sw.closed == []
 
 
@@ -376,10 +387,10 @@ def test_close_stops_when_wrong_document_was_closed():
     assert other in sw.documents
 
 
-def test_close_extensionless_name_matching_part_and_assembly_is_ambiguous():
+def test_close_extensionless_name_is_not_a_file_name_match():
     part, asm = _same_title_pair()
     sw = CloseSW([asm, part], active=asm)
-    with pytest.raises(docs.CloseTargetError, match="完整路径"):
+    with pytest.raises(docs.CloseTargetError, match="未打开"):
         docs.close_documents(sw, ["A024"])
     assert sw.close_names == []
 
