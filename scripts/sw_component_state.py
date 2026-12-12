@@ -46,7 +46,11 @@ def _opt_member(obj: Any, name: str, default: Any = None) -> Any:
 
 
 def _empty_dispatch() -> Any:
-    """空的 IDispatch 参数。直接传 None 时 Select4 报 Type mismatch（issue #40，318 真机确认）。"""
+    """空的 IDispatch 参数。直接传 None 时 Select4 报 Type mismatch（issue #40，318 真机确认）。
+
+    与 sw_connect.create_empty_dispatch_variant 相同，但不复用：sw_connect 导入时就要 pywin32，
+    本模块要能在非 Windows 上离线测试，所以只在真机路径里延迟导入。
+    """
     import pythoncom  # noqa: PLC0415  仅真机路径需要
     from win32com.client import VARIANT  # noqa: PLC0415
     return VARIANT(pythoncom.VT_DISPATCH, None)

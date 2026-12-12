@@ -200,3 +200,12 @@ def test_is_bare_file_name():
     assert not docs.is_bare_file_name(r"C:\Work\a.SLDPRT")
     assert not docs.is_bare_file_name("sub/a.SLDPRT")
     assert not docs.is_bare_file_name("C:a.SLDPRT")
+
+
+def test_activate_by_file_name_with_open_if_needed_already_open_skips_open_fn():
+    sw = FakeSW([A, B], active=A)
+    calls = []
+    result = docs.activate_document(sw, "b.sldasm", open_if_needed=True,
+                                    open_fn=lambda app, p: calls.append(p))
+    assert calls == [] and sw.activated == ["b.SLDASM"]
+    assert result["status"] == "ok" and result["opened"] is False

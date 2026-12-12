@@ -379,3 +379,37 @@ def test_set_fixed_with_readback_unreadable_falls_back_to_apply_result():
     out = cs.set_fixed_with_readback(None, comp, True, lambda a, c, f: False)
     assert out["status"] == "failed" and out["before"]["fixed"] is None and out["after"]["fixed"] is None
     assert cs.set_fixed_with_readback(None, comp, True, lambda a, c, f: True)["status"] == "ok"
+
+
+def test_server_set_component_fixed_payload_keys(monkeypatch):
+    """服务端 solidworks_set_component_fixed 的返回同时有 status/fixed/before/after/component/document（#42）。"""
+    import json
+    import server
+
+    comp = FakeComponent("A<1>")
+    comp.IsFixed = False
+    asm = FakeAsm([comp])
+
+    def fake_set_fixed(a, c, fixed=True):
+        c.IsFixed = fixed
+        return True
+
+    class NoArtifacts:
+        def publish(self, payload):
+            return None
+
+    monkeypatch.setattr(server, "_load_automation_modules", lambda: None)
+    monkeypatch.setattr(server, "_coinitialize", lambda: None)
+    monkeypatch.setattr(server, "_artifact_access", lambda: NoArtifacts())
+    monkeypatch.setattr(server, "_active_assembly_required", lambda: (object(), asm))
+    monkeypatch.setattr(server, "find_component_by_name", lambda a, kw: comp, raising=False)
+    monkeypatch.setattr(server, "_set_component_fixed", fake_set_fixed)
+    monkeypatch.setattr(server, "_component_summary", lambda c: {"name": c.Name2})
+    monkeypatch.setattr(server, "_model_summary", lambda m: {"type": m.GetType()})
+
+    out = json.loads(server.solidworks_set_component_fixed(
+        server.SolidWorksSetComponentFixedInput(component_keyword="A", fixed=True)))
+    assert {"status", "fixed", "before", "after", "component", "document"} <= set(out)
+    assert out["status"] == "ok" and out["fixed"] is True
+    assert out["before"] == {"fixed": False} and out["after"] == {"fixed": True}
+    assert out["component"] == {"name": "A<1>"} and out["document"] == {"type": 2}
