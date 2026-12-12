@@ -16,6 +16,9 @@ ROTATION_TOL = 1e-6
 # swComponentSuppressionState_e：真机待验证
 SW_COMPONENT_SUPPRESSED = 0
 SW_COMPONENT_FULLY_RESOLVED = 2
+# swComponentVisibilityState_e（318 真机确认：隐藏后 Visible 读回 0，显示后读回 1）
+SW_COMPONENT_HIDDEN = 0
+SW_COMPONENT_VISIBLE = 1
 
 
 def _member(obj: Any, name: str, *args: Any) -> Any:
@@ -42,29 +45,41 @@ def _opt_member(obj: Any, name: str, default: Any = None) -> Any:
         return default
 
 
+def _empty_dispatch() -> Any:
+    """空的 IDispatch 参数。直接传 None 时 Select4 报 Type mismatch（issue #40，318 真机确认）。"""
+    import pythoncom  # noqa: PLC0415  仅真机路径需要
+    from win32com.client import VARIANT  # noqa: PLC0415
+    return VARIANT(pythoncom.VT_DISPATCH, None)
+
+
 def _select_component(asm: Any, component: Any) -> None:
-    """选中组件（真机待验证：Select4 / Extension.SelectByID2）。"""
+    """选中组件：Select4，失败再试 Extension.SelectByID2；SelectData / Callout 都传空 Dispatch。"""
     asm.ClearSelection2(True)
-    if bool(component.Select4(False, None, False)):
+    if bool(component.Select4(False, _empty_dispatch(), False)):
         return
     name = _member(component, "Name2")
-    if not bool(asm.Extension.SelectByID2(name, "COMPONENT", 0, 0, 0, False, 0, None, 0)):
+    if not bool(asm.Extension.SelectByID2(name, "COMPONENT", 0, 0, 0, False, 0, _empty_dispatch(), 0)):
         raise RuntimeError(f"无法选中组件: {name}")
+
+
+def read_is_fixed(component: Any) -> bool:
+    """组件是否固定：IComponent2.IsFixed。"""
+    return bool(_member(component, "IsFixed"))
 
 
 @dataclass
 class ComponentOps:
     """会改动 SolidWorks 状态的 COM 调用；默认实现真机待验证，测试里整体替换。"""
 
-    # 返回当前是否固定。真机待验证：IComponent2.IsFixed（可能是方法或属性）
-    is_fixed: Callable[[Any], bool] = lambda comp: bool(_member(comp, "IsFixed"))
+    # 返回当前是否固定：IComponent2.IsFixed（方法或属性都兼容）
+    is_fixed: Callable[[Any], bool] = lambda comp: read_is_fixed(comp)
     # 固定 / 取消固定。真机待验证：选中组件后 IAssemblyDoc.FixComponent / UnfixComponent
     set_fixed: Callable[[Any, Any, bool], None] = None  # type: ignore[assignment]
     # 构造 MathTransform。真机待验证：sw.GetMathUtility().CreateTransform(double[16])，需 VARIANT 数组
     make_transform: Callable[[Any, Sequence[float]], Any] = None  # type: ignore[assignment]
     # 赋值变换。真机待验证：component.Transform2 = MathTransform（属性赋值）
     apply_transform: Callable[[Any, Any], None] = None  # type: ignore[assignment]
-    # 显隐。真机待验证：选中后 IAssemblyDoc.HideComponent2 / ShowComponent2
+    # 显隐：直接写 IComponent2.Visible，不走选择，目标装配体不必是激活文档（318 真机确认）
     set_hidden: Callable[[Any, Any, bool], None] = None  # type: ignore[assignment]
     # 压缩 / 解压。真机待验证：IComponent2.SetSuppression2(swComponentSuppressionState_e)
     set_suppressed: Callable[[Any, bool], None] = None  # type: ignore[assignment]
@@ -91,9 +106,7 @@ class ComponentOps:
             self.apply_transform = apply_transform
         if self.set_hidden is None:
             def set_hidden(asm: Any, comp: Any, hidden: bool) -> None:
-                _select_component(asm, comp)
-                _member(asm, "HideComponent2" if hidden else "ShowComponent2")
-                asm.ClearSelection2(True)
+                comp.Visible = SW_COMPONENT_HIDDEN if hidden else SW_COMPONENT_VISIBLE
             self.set_hidden = set_hidden
         if self.set_suppressed is None:
             def set_suppressed(comp: Any, suppressed: bool) -> None:
@@ -102,6 +115,28 @@ class ComponentOps:
             self.set_suppressed = set_suppressed
         if self.rebuild is None:
             self.rebuild = lambda asm: _member(asm, "EditRebuild3")
+
+
+def set_fixed_with_readback(asm: Any, component: Any, fixed: bool,
+                            apply: Callable[[Any, Any, bool], Any],
+                            is_fixed: Callable[[Any], bool] = read_is_fixed) -> Dict[str, Any]:
+    """固定 / 浮动组件并回读 IsFixed，返回改前改后（issue #42）。
+
+    ``apply(asm, component, fixed)`` 执行改动；回读得到的 fixed 与要求一致才算 ok，
+    读不到 IsFixed 时退回看 ``apply`` 的返回值。
+    """
+    def read() -> Optional[bool]:
+        try:
+            return bool(is_fixed(component))
+        except Exception:
+            return None
+
+    before = read()
+    applied = apply(asm, component, fixed)
+    after = read()
+    ok = after == fixed if after is not None else (applied is None or bool(applied))
+    return {"status": "ok" if ok else "failed", "fixed": fixed,
+            "before": {"fixed": before}, "after": {"fixed": after}}
 
 
 def resolve_assembly(sw: Any, active_doc: Any, assembly_path: Optional[str]) -> Any:
@@ -138,7 +173,7 @@ def read_component_state(component: Any, ops: ComponentOps) -> Dict[str, Any]:
         "path": _opt_member(component, "GetPathName"),
         "config": _opt_member(component, "ReferencedConfiguration"),  # 真机待验证
         "suppressed": bool(_member(component, "IsSuppressed")),
-        "hidden": None if visible is None else int(visible) == 0,  # swComponentHidden=0，真机待验证
+        "hidden": None if visible is None else int(visible) == SW_COMPONENT_HIDDEN,
         "fixed": None,
         "xyz_mm": None,
         "rot3x3": None,

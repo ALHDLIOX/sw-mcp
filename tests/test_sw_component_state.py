@@ -276,3 +276,106 @@ def test_unknown_hidden_before_is_not_rolled_back():
     with pytest.raises(RuntimeError):
         cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", hidden=True, xyz_mm=[10, 0, 0])
     assert seen == [True]  # 只有正向那一次，没有回滚调用
+
+
+# ---- issue #40：显隐不走选择；选择时不传 None ----------------------------------
+
+class StrictAsm(FakeAsm):
+    """记录选择调用；显隐不应触发任何选择。"""
+
+    def __init__(self, comps):
+        super().__init__(comps)
+        self.calls = []
+
+    def ClearSelection2(self, _all):
+        self.calls.append("ClearSelection2")
+
+
+def test_default_set_hidden_writes_visible_without_selection():
+    comp = FakeComponent("A<1>")
+    asm = StrictAsm([comp])
+    ops = cs.ComponentOps()
+    ops.set_hidden(asm, comp, True)
+    assert comp.Visible == cs.SW_COMPONENT_HIDDEN and asm.calls == []
+    ops.set_hidden(asm, comp, False)
+    assert comp.Visible == cs.SW_COMPONENT_VISIBLE and asm.calls == []
+
+
+def test_set_state_hidden_with_default_ops_round_trip():
+    comp = FakeComponent("A<1>", fixed=True)
+    comp.IsFixed = True
+    asm = StrictAsm([comp])
+    out = cs.set_component_state(None, asm, cs.ComponentOps(), "A<1>", hidden=True)
+    assert out["before"]["hidden"] is False and out["after"]["hidden"] is True
+    out = cs.set_component_state(None, asm, cs.ComponentOps(), "A<1>", hidden=False)
+    assert out["after"]["hidden"] is False and asm.calls == []
+
+
+class SelectableComponent(FakeComponent):
+    """真机上 Select4 的 SelectData 传 None 报 Type mismatch，这里照样拒绝 None。"""
+
+    def __init__(self, name, ok=True):
+        super().__init__(name)
+        self.ok = ok
+        self.data = []
+
+    def Select4(self, append, data, callout):
+        if data is None:
+            raise Exception("(-2147352571, 'Type mismatch.', None, 2)")
+        self.data.append(data)
+        return self.ok
+
+
+class SelectExt:
+    def __init__(self):
+        self.args = []
+
+    def SelectByID2(self, *args):
+        if args[7] is None:
+            raise Exception("(-2147352571, 'Type mismatch.', None, 8)")
+        self.args.append(args)
+        return True
+
+
+def test_select_component_passes_empty_dispatch(monkeypatch):
+    from tests.fakes import FakeVariant
+    monkeypatch.setattr(cs, "_empty_dispatch", lambda: FakeVariant("VT_DISPATCH", None))
+    comp = SelectableComponent("A<1>")
+    asm = StrictAsm([comp])
+    cs._select_component(asm, comp)
+    assert isinstance(comp.data[0], FakeVariant)
+    # Select4 返回 False 时退到 SelectByID2，Callout 同样不能是 None
+    comp2 = SelectableComponent("B<1>", ok=False)
+    asm.Extension = SelectExt()
+    cs._select_component(asm, comp2)
+    assert asm.Extension.args[0][0] == "B<1>" and isinstance(asm.Extension.args[0][7], FakeVariant)
+
+
+# ---- issue #42：固定 / 浮动返回回读的改前改后 ------------------------------------
+
+def test_set_fixed_with_readback_reports_before_after():
+    comp = FakeComponent("A<1>")
+    comp.IsFixed = False
+
+    def apply(asm, c, fixed):
+        c.IsFixed = fixed
+        return True
+
+    out = cs.set_fixed_with_readback(None, comp, True, apply)
+    assert out == {"status": "ok", "fixed": True, "before": {"fixed": False}, "after": {"fixed": True}}
+    out = cs.set_fixed_with_readback(None, comp, False, apply)
+    assert out["before"]["fixed"] is True and out["after"]["fixed"] is False and out["status"] == "ok"
+
+
+def test_set_fixed_with_readback_mismatch_is_failed():
+    comp = FakeComponent("A<1>")
+    comp.IsFixed = False
+    out = cs.set_fixed_with_readback(None, comp, True, lambda a, c, f: True)  # 调用“成功”但没生效
+    assert out["status"] == "failed" and out["after"]["fixed"] is False
+
+
+def test_set_fixed_with_readback_unreadable_falls_back_to_apply_result():
+    comp = FakeComponent("A<1>")  # 没有 IsFixed
+    out = cs.set_fixed_with_readback(None, comp, True, lambda a, c, f: False)
+    assert out["status"] == "failed" and out["before"]["fixed"] is None and out["after"]["fixed"] is None
+    assert cs.set_fixed_with_readback(None, comp, True, lambda a, c, f: True)["status"] == "ok"
