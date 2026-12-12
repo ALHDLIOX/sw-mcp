@@ -62,8 +62,11 @@ class Edge:
         return self.faces
 
     def GetCurveParams2(self):
+        """起点、终点（m）、参数区间、3 个打包值；起终点关于 mid 对称，弦中点就是 mid。"""
         sense = struct.unpack("<d", struct.pack("<ii", 0, 1))[0]
-        return (0,) * 6 + (0.0, 1.0, 0.0, 0.0, sense)
+        start = tuple((v - 0.5) / 1000 for v in self.mid)
+        end = tuple((v + 0.5) / 1000 for v in self.mid)
+        return start + end + (0.0, 1.0, 0.0, 0.0, sense)
 
     def GetCurve(self):
         return Curve(self.mid)
@@ -78,6 +81,12 @@ class Body:
 
     def GetFaces(self):
         return self.faces
+
+    def GetEdges(self):
+        out = []
+        for f in self.faces:
+            out += [e for e in f.edges if e not in out]
+        return out
 
 
 class Part:
@@ -114,6 +123,47 @@ def test_enumerate_dedup_and_filters():
     keys = [k for _e, k in out]
     assert len(keys) == len(set(keys)) == 2
     assert (1.0, 2.0, 3.0) in keys and (4.0, 5.0, 6.0) not in keys and (7.0, 8.0, 9.0) not in keys
+
+
+def test_enumerate_matches_all_edges_scan_and_keeps_colliding_mids():
+    """12-11 真机：42 条相贯棱只有 28 个不同的“中点”，按中点去重会把不同的棱并掉。
+    现在按 GetCurveParams2（端点、参数区间）认棱，和遍历全部棱的旧判据结果一致。"""
+    from scripts.fillet_edges import enumerate_by_all_edges
+    part, edges = build([
+        ((1.0, 2.0, 3.0), 19, X, 15.748, Y),
+        ((4.0, 5.0, 6.0), 19, X, 19, X),          # 同向：不算
+        ((7.0, 8.0, 9.0), 19, X, 25, Y),          # 另一侧非目标直径：不算
+    ])
+    f1, f2 = Face(19, X), Face(19, Z)
+    part.bodies[0].faces += [f1, f2]
+    e1, e2 = Edge((10.0, 0.0, 0.0), f1, f2), Edge((20.0, 0.0, 0.0), f1, f2)
+    e2.GetCurveParams2 = lambda: (0.01, 0, 0.001, 0.01, 0, -0.001, 0.0, 1.0, 0.0, 0.0, 0.0)
+    e1.GetCurveParams2 = lambda: (0.01, 0.001, 0, 0.01, -0.001, 0, 0.0, 1.0, 0.0, 0.0, 0.0)   # 弦中点相同
+    seam = Edge((30.0, 0.0, 0.0), f1, f1)                    # 同一个面上的缝线：不算
+    new = enumerate_intersection_edges(part, (15.748, 19, 39.878), get_member=gm)
+    old = enumerate_by_all_edges(part, (15.748, 19, 39.878), get_member=gm)
+    assert {id(e) for e, _k in new} == {id(edges[0]), id(e1), id(e2)}
+    assert {id(e) for e, _k in old} == {id(e) for e, _k in new}
+    assert seam not in [e for e, _k in new]
+
+
+def test_enumerate_identical_params_falls_back_to_adjacent_faces():
+    """少见：两条不同的棱 GetCurveParams2 完全相同、配不了对：逐条按相邻两面判断，两条都要，key 不撞。"""
+    f1, f2 = Face(19, X), Face(19, Y)
+    a, b = Edge((1.0, 0.0, 0.0), f1, f2), Edge((2.0, 0.0, 0.0), f1, f2)
+    b.GetCurveParams2 = a.GetCurveParams2
+    out = enumerate_intersection_edges(Part([Body([f1, f2])]), (19,), get_member=gm, with_mid=True)
+    assert {id(e) for e, _k, _m in out} == {id(a), id(b)}
+    assert len({k for _e, k, _m in out}) == 2
+
+
+def test_edge_ref_point_is_chord_mid_from_curve_params():
+    """参考点取 GetCurveParams2 的起终点连线中点，不调 GetCurve（真机上曲线参数对不上）。"""
+    from scripts.fillet_edges import _edge_mid_mm
+    f1, f2 = Face(19, X), Face(19, Y)
+    e = Edge((1.0, 2.0, 3.0), f1, f2)
+    e.GetCurve = None                                      # 调了就报错
+    assert _edge_mid_mm(e, gm) == pytest.approx((1.0, 2.0, 3.0))
 
 
 class Feat:
@@ -462,18 +512,47 @@ def test_persist_reference_resolves_after_rollback_without_enumeration():
     assert len(enum_calls) <= 1                     # 只有最后一轮后的刷新，试倒期间没有枚举
 
 
-def test_persist_reference_gone_triggers_enumeration():
+def test_persist_reference_gone_dropped_without_enumeration():
+    """引用解析不到 = 棱已被倒掉或合并：直接从组里去掉，试倒期间不枚举。"""
+    k1, k2 = (1.0, 0, 0), (2.0, 0, 0)
+    enum_calls, picked = [], []
+    fillet_edge_groups(Part([]), {k1: k1, k2: k2}, (2.0,), edges={k1: "e1", k2: "e2"},
+                       persist_fn=lambda p, e: "pid-" + e,
+                       resolve_fn=lambda p, pid: None if pid == "pid-e1" else "res-" + pid,
+                       alive_fn=lambda e, m: False,              # 有引用时不看 alive_fn
+                       enumerate_fn=lambda p: enum_calls.append(1) or [],
+                       select_fn=lambda p, ks, edges=None, **kw: picked.append(dict(edges)) or len(ks),
+                       fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
+    assert picked == [{k2: "res-pid-e2"}]
+    assert enum_calls == [1]                         # 只有本轮倒成功后的那次刷新
+
+
+def test_trimmed_neighbor_not_re_enumerated():
+    """邻棱倒成功后，解析回来的棱中点变了（被裁短）也照用，不重新枚举（12-09 版每次约 40 s）。"""
+    keys = {(float(i), 0, 0): (float(i), 0, 0) for i in range(4)}
+    enum_calls, groups = [], []
+    fails = iter([False, True, True])               # 整组失败 → 两半各自成功
+    res = fillet_edge_groups(Part([]), keys, (2.0,), edges={k: "e%d" % i for i, k in enumerate(keys)},
+                             persist_fn=lambda p, e: "pid-" + e, resolve_fn=lambda p, pid: "moved-" + pid,
+                             enumerate_fn=lambda p: enum_calls.append(1) or [],
+                             select_fn=lambda p, ks, edges=None, **kw: groups.append(list(ks)) or len(ks),
+                             fillet_fn=lambda p, r: Feat() if next(fails) else None,
+                             say=lambda *a: None, rounds=1)
+    assert [len(g) for g in groups] == [4, 2, 2]
+    assert enum_calls == [1] and res["enumerations"] == 1 and res["remaining"] == 0
+
+
+def test_keys_without_edges_enumerate_once_up_front():
     k1 = (1.0, 0, 0)
     enum_calls = []
 
     def enum(p):
         enum_calls.append(1)
-        return [("new", k1, k1)]
+        return [("new", k1, k1)] if len(enum_calls) == 1 else []
 
     picked = []
-    fillet_edge_groups(Part([]), {k1: k1}, (2.0,), edges={k1: "old"},
-                       persist_fn=lambda p, e: "pid", resolve_fn=lambda p, pid: None,   # 棱已不存在
-                       alive_fn=lambda e, m: True, enumerate_fn=enum,
-                       select_fn=lambda p, ks, edges=None, **kw: picked.append(dict(edges)) or len(ks),
-                       fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
-    assert picked[0] == {k1: "new"} and len(enum_calls) >= 1
+    res = fillet_edge_groups(Part([]), [k1], (2.0,), persist_fn=lambda p, e: None,
+                             alive_fn=lambda e, m: True, enumerate_fn=enum,
+                             select_fn=lambda p, ks, edges=None, **kw: picked.append(dict(edges)) or len(ks),
+                             fillet_fn=lambda p, r: Feat(), say=lambda *a: None, rounds=1)
+    assert picked == [{k1: "new"}] and res["enumerations"] == 2 and res["remaining"] == 0
