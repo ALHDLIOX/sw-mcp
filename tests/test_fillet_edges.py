@@ -592,3 +592,67 @@ def test_two_radii_enumerate_once_at_end_then_second_pass_for_new_edge():
     assert res["failed"][2.0] == [ks[2]] and res["remaining"] == 0
     assert res["enumerations"] == 2                # 第一遍末尾核对一次（发现新棱），第二遍末尾再核对一次
     assert [new_k] in log and log.index([new_k]) > log.index([ks[2]])
+
+
+def test_cyl_id_same_bore_split_faces_and_pair_unordered():
+    """同一个孔被缝线切成两块面：CylinderParams 的原点可能取在轴上不同位置、轴向可能反号，标识应相同。"""
+    from scripts.fillet_edges import _cyl_id, _pair_id
+    a1 = (0.01, 0.02, 0.0) + X + (0.0095,)
+    a2 = (0.05, 0.02, 0.0) + (-1, 0, 0) + (0.0095,)      # 同一孔，原点沿轴移动、轴向反号
+    b = (0.0, 0.0, 0.0) + Y + (0.0095,)
+    c = (0.0, 0.0, 0.03) + Y + (0.0095,)                  # 平行但不同轴的另一个孔
+    assert _cyl_id(a1) == _cyl_id(a2)
+    assert _cyl_id(b) != _cyl_id(c)
+    assert _pair_id(a1, b) == _pair_id(b, a2)
+    assert _pair_id(a1, b) != _pair_id(a1, c)
+
+
+def test_enumerate_with_pair_groups_pieces_of_one_intersection_curve():
+    """同一条相贯曲线被缝线切成两段（分属孔 A 的两块面）：两段的圆柱对相同；别的孔对不同。"""
+    fa1, fa2, fb = Face(19, X), Face(19, X), Face(19, Y)
+    fa2.surface.CylinderParams = (0.04, 0, 0) + (-1, 0, 0) + (19 / 2000,)
+    fc = Face(39.878, Z)
+    Edge((1.0, 0, 0), fa1, fb)
+    Edge((2.0, 0, 0), fa2, fb)
+    Edge((3.0, 0, 0), fa1, fc)
+    part = Part([Body([fa1, fa2, fb, fc])])
+    out = enumerate_intersection_edges(part, (19, 39.878), get_member=gm, with_pair=True)
+    pair = {k: g for _e, k, _m, g in out}
+    assert len(out) == 3
+    assert pair[(1.0, 0, 0)] == pair[(2.0, 0, 0)] != pair[(3.0, 0, 0)]
+
+
+def test_split_half_keeps_same_pair_together():
+    from scripts.fillet_edges import _split_half
+    pairs = {"a1": "A", "b1": "B", "a2": "A", "b2": "B", "c1": "C"}
+    left, right = _split_half(["a1", "b1", "a2", "b2", "c1"], pairs)
+    assert sorted(left + right) == sorted(pairs)
+    for g in "ABC":
+        ks = [k for k in pairs if pairs[k] == g]
+        assert all(k in left for k in ks) or all(k in right for k in ks)
+    assert _split_half(["a1", "a2"], pairs) == (["a1"], ["a2"])    # 只有一对时从中间切
+    assert _split_half(["x", "y", "z"], {}) == (["x"], ["y", "z"])   # 没有圆柱对：按原顺序对半拆
+
+
+def test_bisection_does_not_split_one_curve_into_separate_groups():
+    """12-11 B3 真机：同一条相贯曲线的两段被对半拆到两组，单段 R2 倒不成、退到 R1.5（体积差 4.1 mm³）。
+    现在拆组时同一对圆柱上的几段放在一组，整条一起按 R2 倒。"""
+    keys = ["a1", "b1", "a2", "b2"]
+    pairs = {"a1": "A", "a2": "A", "b1": "B", "b2": "B"}
+    log, gone = [], set()
+
+    def fillet_fn(p, r):
+        g = set(log[-1])
+        ok = (g in ({"a1", "a2"}, {"b1", "b2"})) or r < 2.0    # 整组 4 条或单段都失败
+        if ok:
+            gone.update(g)
+            return Feat()
+        return None
+
+    res = fillet_edge_groups(Part([]), keys, (2.0, 1.5), edges={k: k for k in keys}, pairs=pairs,
+                             persist_fn=lambda p, e: e, resolve_fn=lambda p, pid: None if pid in gone else pid,
+                             enumerate_fn=lambda p: [], select_fn=lambda p, ks, edges=None, **kw: log.append(list(ks)) or len(ks),
+                             fillet_fn=fillet_fn, say=lambda *a: None, rounds=2)
+    assert res["features"] == 2 and res["remaining"] == 0
+    assert res["failed"][2.0] == [] and not res["failed"].get(1.5)
+    assert sorted(map(sorted, log[1:])) == [["a1", "a2"], ["b1", "b2"]]

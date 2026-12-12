@@ -70,15 +70,38 @@ def _target_faces(part, diameters, tol, gm):
     return out
 
 
+def _cyl_id(p):
+    """圆柱的几何标识（与面无关）：轴线方向（统一符号）、轴线上离原点最近的点（mm）、半径（mm）。
+    同一个孔被缝线切成几块面时，几块面的标识相同。"""
+    d = [float(v) for v in p[3:6]]
+    n = sum(v * v for v in d) ** 0.5 or 1.0
+    d = [v / n for v in d]
+    for v in d:
+        if abs(v) > 1e-9:
+            if v < 0:
+                d = [-x for x in d]
+            break
+    o = [float(v) for v in p[0:3]]
+    t = sum(o[i] * d[i] for i in range(3))
+    foot = [(o[i] - t * d[i]) * 1000 for i in range(3)]
+    return (tuple(round(v, 4) for v in d), tuple(round(v, 2) for v in foot), round(float(p[6]) * 1000, 3))
+
+
+def _pair_id(a, b):
+    """相贯棱所在的那对圆柱（无序）。同一条相贯曲线被切成的几段属于同一对。"""
+    return tuple(sorted((_cyl_id(a), _cyl_id(b))))
+
+
 def _edge_id(q):
     """同一条棱从两个面取到时 GetCurveParams2 完全相同（端点、参数区间），用它认出是同一条棱。"""
     return tuple(round(float(v), 9) for v in q[:8])
 
 
 def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, get_member=None,
-                                 with_mid=False):
+                                 with_mid=False, with_pair=False):
     """从目标直径的圆柱面出发枚举相贯棱，返回 [(edge, key)]，每条棱一项。
-    with_mid=True 时返回 [(edge, key, 参考点 mm)]，参考点见 _chord_mid_mm。key 是参考点取整 0.1 mm；
+    with_mid=True 时返回 [(edge, key, 参考点 mm)]，参考点见 _chord_mid_mm。
+    with_pair=True 时返回 [(edge, key, 参考点 mm, 圆柱对)]，圆柱对见 _pair_id（成组倒角时不拆开同一对上的棱）。key 是参考点取整 0.1 mm；
     两条棱撞到同一个 key 时后一条的 key 末尾加序号（四元组），保证一条棱一个 key。
 
     相贯棱：两侧的面都是目标圆柱面（两个不同的面），且轴向 |cos| ≤ parallel_cos（同向的是台阶或同一孔）。
@@ -97,13 +120,19 @@ def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, 
             occ.setdefault(_edge_id(q), []).append((i, edge, q))
     out, seen = [], set()
 
+    def emit(edge, q, a, b):
+        mid = _chord_mid_mm(q)
+        key = _unique_key(mid, seen)
+        if with_pair:
+            out.append((edge, key, mid, _pair_id(a, b) if a is not None and b is not None else None))
+        else:
+            out.append((edge, key, mid) if with_mid else (edge, key))
+
     def add(i, j, edge, q):
         a, b = faces[i][1], faces[j][1]
         if abs(sum(a[3 + n] * b[3 + n] for n in range(3))) > parallel_cos:
             return
-        mid = _chord_mid_mm(q)
-        key = _unique_key(mid, seen)
-        out.append((edge, key, mid) if with_mid else (edge, key))
+        emit(edge, q, a, b)
 
     for lst in occ.values():
         if len(lst) == 2:
@@ -116,23 +145,62 @@ def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, 
         # 少见：几条不同的棱参数完全相同，配不了对。逐条按旧判据（相邻两面）判断，IsSame 去掉同一条棱的重复
         kept = []
         for _i, edge, q in lst:
-            if any(_same(edge, k) for k in kept) or not _is_intersection(edge, diameters, tol, parallel_cos, gm):
+            if any(_same(edge, k) for k in kept):
+                continue
+            ab = _intersection_cyls(edge, diameters, tol, parallel_cos, gm)
+            if ab is None:
                 continue
             kept.append(edge)
-            mid = _chord_mid_mm(q)
-            key = _unique_key(mid, seen)
-            out.append((edge, key, mid) if with_mid else (edge, key))
+            emit(edge, q, *ab)
     return out
 
 
-def _is_intersection(edge, diameters, tol, parallel_cos, gm):
-    """旧判据：棱的相邻两面都是目标圆柱面，且轴不平行。"""
+def _intersection_cyls(edge, diameters, tol, parallel_cos, gm):
+    """旧判据：棱的相邻两面都是目标圆柱面，且轴不平行。是则返回两面的 CylinderParams，否则 None。"""
     faces = gm(edge, "GetTwoAdjacentFaces2")
     if faces is None or faces[0] is None or faces[1] is None:
-        return False
+        return None
     a = _cylinder_params(faces[0], diameters, tol, gm)
     b = _cylinder_params(faces[1], diameters, tol, gm) if a is not None else None
-    return b is not None and abs(sum(a[3 + n] * b[3 + n] for n in range(3))) <= parallel_cos
+    if b is None or abs(sum(a[3 + n] * b[3 + n] for n in range(3))) > parallel_cos:
+        return None
+    return a, b
+
+
+def _is_intersection(edge, diameters, tol, parallel_cos, gm):
+    """旧判据，见 _intersection_cyls。"""
+    return _intersection_cyls(edge, diameters, tol, parallel_cos, gm) is not None
+
+
+def _chain_order(keys, pairs):
+    """按圆柱对把 key 排成连续的几段（各段按首次出现的先后，段内保持原顺序）。没有圆柱对的 key 各自成段。"""
+    order, buckets = [], {}
+    for k in keys:
+        g = pairs.get(k)
+        g = ("_key", k) if g is None else g
+        if g not in buckets:
+            buckets[g] = []
+            order.append(g)
+        buckets[g].append(k)
+    return [buckets[g] for g in order]
+
+
+def _split_half(group, pairs):
+    """对半拆组，但不把同一对圆柱上的棱拆到两边：在最靠近中间的段边界处切。
+    只有一段（全在同一对圆柱上）时才从中间切开。
+    12-11 真机：P099 同一条相贯曲线被切成几段，拆散后单段 R2 倒不成功、退到 R1.5；放在一组里 R2 能倒成。"""
+    chains = _chain_order(group, pairs)
+    if len(chains) == 1:
+        h = len(group) // 2
+        return group[:h], group[h:]
+    flat = [k for c in chains for k in c]
+    best, pos, acc = None, None, 0
+    for c in chains[:-1]:
+        acc += len(c)
+        d = abs(acc - len(flat) / 2)
+        if best is None or d < best:
+            best, pos = d, acc
+    return flat[:pos], flat[pos:]
 
 
 def _same(x, y):
@@ -280,11 +348,12 @@ def _edge_alive(edge, mid, get_member=None, tol_mm=0.01):
 
 def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, fillet_fn=None,
                        select_fn=None, say=print, rounds=4, name_fmt="圆角_相贯棱_R{r:g}_{n:02d}", nbodies=None,
-                       edges=None, alive_fn=None, persist_fn=None, resolve_fn=None, passes=2):
+                       edges=None, alive_fn=None, persist_fn=None, resolve_fn=None, passes=2, pairs=None):
     """对每个半径：成组倒角，失败对半拆分到单条。
 
     keys: 初始相贯棱 key 集合，或 {key: 参考点 mm}（枚举时 with_mid=True 得到）。
     edges: {key: IEdge}，与 keys 同一次枚举得到的对象；给全了就不再枚举，缺了就开头先枚举一次。
+    pairs: {key: 圆柱对}（枚举时 with_pair=True 得到）。拆组时同一对圆柱上的棱不拆开，见 _split_half；缺了就按原顺序对半拆。
     nbodies: 期望实体数，缺省为每次试倒前的实体数（多实体零件也能用）。
     diameters / enumerate_fn: 需要重新枚举时用，二选一。
     选棱：枚举时给每条棱记持久引用（persist_fn），每次试倒前用 resolve_fn 把引用解析成当前有效的 IEdge
@@ -300,7 +369,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     EnableFeatureTree 关闭期间执行，退出时恢复为原值；恢复失败会抛出。回滚失败（FilletRollbackError）直接停止。
     """
     if enumerate_fn is None:
-        enumerate_fn = lambda p: enumerate_intersection_edges(p, diameters, with_mid=True)
+        enumerate_fn = lambda p: enumerate_intersection_edges(p, diameters, with_mid=True, with_pair=True)
     fillet_fn = fillet_fn or (lambda p, r: fillet_selected(p, r, nbodies=nbodies))
     select_fn = select_fn or select_edges
     mids = dict(keys) if isinstance(keys, dict) else {}   # key -> 参考点
@@ -311,6 +380,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     done = set()                                          # 本次倒成功的 key（枚举刷新后清空）
     cache = {}                                            # key -> IEdge，最近一次枚举或解析的结果
     pids = {}                                             # key -> 持久引用
+    pairs = dict(pairs or {})                             # key -> 圆柱对
 
     def remember(key, edge):
         cache[key] = edge
@@ -328,6 +398,8 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         items = enumerate_fn(part)
         mids.clear()
         mids.update((it[1], it[2]) for it in items if len(it) > 2)
+        pairs.clear()
+        pairs.update((it[1], it[3]) for it in items if len(it) > 3 and it[3] is not None)
         cache.clear()
         pids.clear()
         done.clear()
@@ -386,9 +458,9 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         if len(group) == 1:
             failed.append(group[0])
             return
-        h = len(group) // 2
-        attempt(group[:h], r, failed)
-        attempt(group[h:], r, failed)
+        left, right = _split_half(group, pairs)
+        attempt(left, r, failed)
+        attempt(right, r, failed)
 
     def survivors(ks):
         """倒完一轮后还在的棱：持久引用还能解析的。没持久引用的棱失效时退回枚举。"""
@@ -420,7 +492,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
             for r in radii:
                 failed = failed_all.setdefault(r, [])
                 for _ in range(rounds):
-                    todo = [k for k in cur if k not in failed]
+                    todo = [k for c in _chain_order(cur, pairs) for k in c if k not in failed]
                     if not todo:
                         break
                     before = state["count"]
