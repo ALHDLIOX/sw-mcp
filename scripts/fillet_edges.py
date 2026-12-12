@@ -1,7 +1,7 @@
 """相贯棱倒圆角提速：从圆柱面出发枚举棱，用持久引用重新取回棱，成组倒角失败则二分。
 
 12-09、12-11 在 318 上用 P099 毛坯（42 条相贯棱）验证过：_volume、持久引用解析、成组倒角和回滚、
-GetCurveParams2 起终点、IsSame。棱的参考点用起终点连线中点，不用曲线参数求值（真机上参数空间对不上）。
+GetCurveParams2 起终点、按持久引用认同一条棱（IEdge 没有 IsSame）。棱的参考点用起终点连线中点，不用曲线参数求值（真机上参数空间对不上）。
 坐标点选（SelectByID2）在真机上选不对棱，已弃用。标“真机待验证”的调用仍未在真机跑过。
 win32com 相关依赖延迟导入，无 SolidWorks 的环境也能 import 本模块。
 """
@@ -136,16 +136,16 @@ def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, 
             (i, edge, q), (j, _e, _q) = lst
             if i == j:                                    # 同一个面出现两次是缝线
                 continue
-            if _same(edge, _e):
+            if _same(part, edge, _e):
                 add(i, j, edge, q)
                 continue
             # 参数碰巧相同的两条不同的棱：走下面的退回路径逐条判断
         if len(lst) < 2:
             continue                                      # 另一侧不是目标圆柱面
-        # 少见：几条不同的棱参数完全相同，配不了对。逐条按旧判据（相邻两面）判断，IsSame 去掉同一条棱的重复
+        # 少见：几条不同的棱参数完全相同，配不了对。逐条按旧判据（相邻两面）判断，比持久引用去掉同一条棱的重复
         kept = []
         for _i, edge, q in lst:
-            if any(_same(edge, k) for k in kept):
+            if any(_same(part, edge, k) for k in kept):
                 continue
             ab = _intersection_cyls(edge, diameters, tol, parallel_cos, gm)
             if ab is None:
@@ -203,13 +203,15 @@ def _split_half(group, pairs):
     return flat[:pos], flat[pos:]
 
 
-def _same(x, y):
-    """COM 包装对象每次取到的不是同一个 Python 对象，用 IsSame 比（12-11 真机：IFace2/IEdge 有 IsSame）。"""
+def _same(part, x, y):
+    """是不是同一条棱。COM 包装对象每次取到的不是同一个 Python 对象，比持久引用。
+    12-12 真机（318，P099 毛坯）：IEdge 没有 IsSame（getattr 得 None，调用报错）；同一条棱从两个面取到，
+    GetPersistReference3 的字节完全相同；ISldWorks.IsSame 也能判断，但这里拿不到 ISldWorks。"""
     if x is y:
         return True
-    f = getattr(x, "IsSame", None)
     try:
-        return bool(f(y)) if callable(f) else False
+        ext = part.Extension
+        return bytes(ext.GetPersistReference3(x)) == bytes(ext.GetPersistReference3(y))
     except Exception:
         return False
 

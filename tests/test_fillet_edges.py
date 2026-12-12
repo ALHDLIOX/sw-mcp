@@ -722,3 +722,29 @@ def test_cyl_id_sign_ignores_noise_on_near_zero_component():
     a = (0, 0, 0) + (2e-9, 0.0, 1.0) + (0.0095,)
     b = (0, 0, 0) + (2e-9, 0.0, -1.0) + (0.0095,)       # 同一轴反号，近 0 分量的噪声没跟着反号
     assert _cyl_id(a) == _cyl_id(b)
+
+
+def test_same_edge_from_two_faces_as_distinct_wrappers_paired_once():
+    """12-12 真机 B5：同一条棱从两个面取到的是两个不同的 COM 包装对象，IEdge 没有 IsSame，
+    按 IsSame 比永远不相同，42 条被算成 84 条。现在比持久引用。"""
+    class Wrap:                                         # 同一条棱的另一个包装对象，没有 IsSame
+        def __init__(self, e):
+            self.e = e
+
+        def GetCurveParams2(self):
+            return self.e.GetCurveParams2()
+
+        def GetTwoAdjacentFaces2(self):
+            return self.e.GetTwoAdjacentFaces2()
+
+    class WFace(Face):
+        def GetEdges(self):
+            return [Wrap(e) for e in self.edges]
+
+    fa, fb, fc = WFace(19, X), WFace(19, Y), WFace(39.878, Z)
+    Edge((1.0, 0, 0), fa, fb)
+    Edge((2.0, 0, 0), fb, fc)
+    part = Part([Body([fa, fb, fc])])
+    part.Extension = type("Ext", (), {"GetPersistReference3": lambda self, w: b"pid-%d" % id(w.e)})()
+    keys = sorted(k for _e, k in enumerate_intersection_edges(part, (19, 39.878), get_member=gm))
+    assert keys == [(1.0, 0, 0), (2.0, 0, 0)]
