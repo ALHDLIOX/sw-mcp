@@ -639,7 +639,8 @@ class SolidWorksSketchOnPlaneInput(BaseInput):
         default=None,
         description="Sketch on the planar face containing this model-space point (mm) instead of plane_name. "
                     "Do not combine with plane_name; center/size values are then in that sketch's own X/Y, "
-                    "and the result returns the sketch frame and this point in sketch coordinates.",
+                    "and the result returns the sketch frame and this point in sketch coordinates. "
+                    "On a face, unless direction is given, a boss grows outward and a cut goes into the material.",
     )
     shape: Literal["circle", "rectangle", "corner_rectangle", "slot", "polygon"] = Field(
         default="circle", description="Profile shape to draw."
@@ -1247,7 +1248,8 @@ class SolidWorksHoleFeatureInput(BaseInput):
     face_point_mm: Optional[tuple[float, float, float]] = Field(
         default=None,
         description="Sketch on the planar face containing this model-space point (mm) instead of plane_name; "
-                    "center/slot values are then in that sketch's own X/Y. Not supported for countersink.",
+                    "center/slot values are then in that sketch's own X/Y. Not supported for countersink. "
+                    "On a face, unless reverse_direction is given, the cut goes into the material.",
     )
     reverse_direction: bool = Field(default=False, description="Reverse the one-sided cut direction so the hole extends to the opposite side of the sketch plane; omit to keep the existing direction.")
     feature_name: str = Field(default="MCP_孔槽", min_length=1, max_length=120, description="Feature tree name.")
@@ -1410,6 +1412,13 @@ def _sketch_plane_arg(params):
     if "plane_name" in params.model_fields_set:
         raise ValueError("plane_name 与 face_point_mm 二选一")
     return sw_ref_plane.FaceSketchTarget([v / 1000.0 for v in params.face_point_mm])
+
+
+def _face_cut_into_material(params, field: str, value):
+    """face_point_mm 起草图时草图法向是面的外法向：没显式给 field 就取向外长凸台、向里切除的值。"""
+    if params.face_point_mm is None or field in params.model_fields_set:
+        return getattr(params, field)
+    return value
 
 
 def _active_model_required():
@@ -2607,14 +2616,16 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 except Exception as error:
                     sketch_quality = {"status": "error", "error": str(error)}
 
+        # 318 实测：direction=True 时凸台逆草图法向、切除顺草图法向；面上草图法向朝外，默认取 False
+        direction = _face_cut_into_material(params, "direction", False)
         if params.midplane and params.cut:
             feature = extrude_cut_midplane(model, sketch_ref, mm(params.depth_mm))
         elif params.midplane:
             feature = extrude_midplane(model, sketch_ref, mm(params.depth_mm))
         elif params.cut:
-            feature = extrude_cut(model, sketch_ref, mm(params.depth_mm), direction=params.direction, flip=params.flip)
+            feature = extrude_cut(model, sketch_ref, mm(params.depth_mm), direction=direction, flip=params.flip)
         else:
-            feature = extrude_boss(model, sketch_ref, mm(params.depth_mm), direction=params.direction)
+            feature = extrude_boss(model, sketch_ref, mm(params.depth_mm), direction=direction)
 
         if feature is None:
             return {
@@ -3962,7 +3973,7 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
         common = {
             "plane_name": plane,
             "name": params.feature_name,
-            "reverse_direction": params.reverse_direction,
+            "reverse_direction": _face_cut_into_material(params, "reverse_direction", True),
         }
         if params.feature_kind == HoleFeatureKind.BLIND:
             if params.depth_mm is None:
@@ -4018,7 +4029,9 @@ def solidworks_create_ref_plane(params: SolidWorksRefPlaneInput) -> str:
     """Create a reference plane offset from a plane or planar face, then read back its origin, normal and offset.
 
     The new plane name can be passed as plane_name to solidworks_sketch_and_extrude and
-    solidworks_create_hole_feature.
+    solidworks_create_hole_feature. Sketches on it follow the standard-plane direction rules: when
+    the material lies on the opposite side of the returned normal, cut with direction=false or
+    reverse_direction=true.
     """
 
     def op():

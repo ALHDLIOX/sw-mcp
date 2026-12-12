@@ -47,32 +47,40 @@ class FakeFeature:
         self.geometry = geometry
 
 
+TOP = ("plane", rp.PlaneGeometry((0.0, 0.0, 0.02), Z_UP))
+SIDE = ("plane", rp.PlaneGeometry((0.05, 0.0, 0.0), (1.0, 0.0, 0.0)))
+CYL = ("cylinder", None)
+
+
 class FakeOps(rp.PlaneOps):
-    """假 COM：基准面在 z=0，一个平面在 z=0.020，一个侧面（x=0.05），一个圆柱面。"""
+    """假 COM：基准面在 z=0；顶面 z=0.020、侧面 x=0.05、一个圆柱面，按点给出“点到各面的距离”。"""
 
     def __init__(self, base_origin=(0.0, 0.0, 0.0), base_normal=Z_UP, *, planes=None, insert_returns=True,
-                 drift_m=0.0, flip_sign=False, tilt=False, rename_ok=True):
+                 drift_m=0.0, flip_sign=False, tilt=False, rename_ok=True, select_ok=True):
         self.base = rp.PlaneGeometry(base_origin, base_normal)
-        self.faces = {
-            (0.01, 0.01, 0.02): ("plane", rp.PlaneGeometry((0.0, 0.0, 0.02), Z_UP)),
-            (0.05, 0.0, 0.01): ("plane", rp.PlaneGeometry((0.05, 0.0, 0.0), (1.0, 0.0, 0.0))),
-            (0.0, 0.01, 0.01): ("cylinder", None),
+        self.near = {
+            (0.01, 0.01, 0.02): [(0.0, TOP)],
+            (0.05, 0.0, 0.01): [(0.0, SIDE)],
+            (0.0, 0.01, 0.01): [(0.0, CYL), (0.0015, TOP)],
+            (0.01, 0.01, 0.021): [(0.001, TOP)],
+            (0.05, 0.01, 0.02): [(0.0, TOP), (0.0, SIDE)],                    # 顶面与侧面的交棱
+            (0.02, 0.01, 0.02): [(0.0, CYL), (0.0, TOP)],                     # 孔口：圆柱面与顶面
+            (0.03, 0.01, 0.02): [(0.0, TOP), (0.0, ("plane", TOP[1]))],       # 两块共面的面
         }
         self.planes = planes or {"Front Plane": self.base}
         self.insert_returns = insert_returns
         self.drift_m, self.flip_sign, self.tilt, self.rename_ok = drift_m, flip_sign, tilt, rename_ok
+        self.select_ok = select_ok
+        self.selected = []
         self.inserted = []
         self.created = None
 
-    def select_face_at(self, model, point_m):
-        # 就近吸附：整数点在字典里没有就找不到；点坐标在容差外则吸附到最近的面
-        key = tuple(round(v, 6) for v in point_m)
-        if key in self.faces:
-            return self.faces[key]
-        for known, face in self.faces.items():
-            if all(abs(a - b) < 0.0011 for a, b in zip(known, key)):
-                return face
-        return None
+    def faces_near(self, model, point_m, margin_m=rp.NEAR_MARGIN_M):
+        return list(self.near.get(tuple(round(v, 6) for v in point_m), []))
+
+    def select_face(self, model, face):
+        self.selected.append(face)
+        return self.select_ok
 
     def face_geometry(self, face):
         return face[1]
@@ -83,7 +91,8 @@ class FakeOps(rp.PlaneOps):
     def plane_geometry(self, model, name):
         return self.planes[name]
 
-    def insert_offset_plane(self, model, signed_distance_m):
+    def insert_offset_plane(self, model, distance_m, flip=False):
+        signed_distance_m = -distance_m if flip else distance_m
         self.inserted.append(signed_distance_m)
         if not self.insert_returns:
             return None
@@ -206,8 +215,72 @@ def test_face_point_snapped_off_the_face_errors():
 
 
 def test_face_point_on_face_returns_outward_geometry():
-    face, geometry = rp.resolve_planar_face(FakeModel(), (50.0, 0.0, 10.0), FakeOps())
+    ops = FakeOps()
+    face, geometry = rp.resolve_planar_face(FakeModel(), (50.0, 0.0, 10.0), ops)
     assert geometry.normal_m == (1.0, 0.0, 0.0)
+    assert ops.selected == [SIDE]
+
+
+def test_face_point_on_hole_rim_picks_the_plane():
+    ops = FakeOps()
+    face, geometry = rp.resolve_planar_face(FakeModel(), (20.0, 10.0, 20.0), ops)
+    assert face is TOP and ops.selected == [TOP]
+
+
+def test_face_point_on_coplanar_faces_is_fine():
+    face, geometry = rp.resolve_planar_face(FakeModel(), (30.0, 10.0, 20.0), FakeOps())
+    assert face is TOP
+
+
+def test_face_point_on_edge_between_planes_errors():
+    ops = FakeOps()
+    with pytest.raises(rp.RefPlaneError, match="交界"):
+        rp.resolve_planar_face(FakeModel(), (50.0, 10.0, 20.0), ops)
+    assert ops.selected == []
+
+
+def test_face_point_select_failure_errors():
+    with pytest.raises(rp.RefPlaneError, match="选不中"):
+        rp.resolve_planar_face(FakeModel(), (10.0, 10.0, 20.0), FakeOps(select_ok=False))
+
+
+class _Face:
+    def __init__(self, closest):
+        self.closest = closest
+
+    def GetClosestPointOn(self, x, y, z):
+        return list(self.closest) + [0.0, 0.0]
+
+
+class _Body:
+    def __init__(self, box, faces):
+        self.box, self.faces = box, faces
+
+    def GetBodyBox(self):
+        return self.box
+
+    def GetFaces(self):
+        return self.faces
+
+
+def test_default_faces_near_sorts_by_distance_and_skips_far_bodies():
+    near_face, far_face, other = _Face((0.0, 0.0, 0.02)), _Face((0.0, 0.0, 0.0)), _Face((0.5, 0.5, 0.5))
+    bodies = [_Body([-0.05, -0.05, 0.0, 0.05, 0.05, 0.02], [far_face, near_face]),
+              _Body([0.4, 0.4, 0.4, 0.6, 0.6, 0.6], [other])]
+    model = types.SimpleNamespace(GetBodies2=lambda kind, visible: bodies)
+    found = rp.PlaneOps().faces_near(model, (0.0, 0.0, 0.021))
+    assert [face for _d, face in found] == [near_face, far_face]
+    assert found[0][0] == pytest.approx(0.001)
+    assert rp.PlaneOps().faces_near(model, (0.0, 0.0, 0.03)) == []
+
+
+def test_default_insert_offset_plane_flips_with_256():
+    calls = []
+    model = types.SimpleNamespace(FeatureManager=types.SimpleNamespace(InsertRefPlane=lambda *a: calls.append(a) or "P"))
+    rp.PlaneOps().insert_offset_plane(model, 0.015)
+    rp.PlaneOps().insert_offset_plane(model, 0.015, True)
+    assert calls[0][:2] == (8, 0.015)
+    assert calls[1][:2] == (8 | 256, 0.015)
 
 
 def test_default_face_geometry_applies_face_sense():
@@ -272,7 +345,7 @@ def test_start_sketch_on_face_fails_when_no_sketch_started(monkeypatch, sw_part_
 
 def test_start_sketch_on_face_propagates_not_found(monkeypatch, sw_part_mod):
     model = types.SimpleNamespace(ClearSelection2=lambda _all: None, SketchManager=types.SimpleNamespace(ActiveSketch=None))
-    monkeypatch.setattr(rp.PlaneOps, "select_face_at", lambda self, model, point: None)
+    monkeypatch.setattr(rp.PlaneOps, "faces_near", lambda self, model, point, margin_m=rp.NEAR_MARGIN_M: [])
     with pytest.raises(rp.RefPlaneError, match="找不到面"):
         sw_part_mod.start_sketch(model, rp.FaceSketchTarget((0.5, 0.5, 0.5)))
 
@@ -391,7 +464,12 @@ def test_sketch_and_extrude_on_face_passes_target_and_returns_frame(server_mod, 
     monkeypatch.setattr(server_mod, "sketch", fake_sketch, raising=False)
     monkeypatch.setattr(server_mod, "mm", lambda v: v / 1000.0, raising=False)
     monkeypatch.setattr(server_mod, "sketch_circle", lambda *a: seen.setdefault("circle", a), raising=False)
-    monkeypatch.setattr(server_mod, "extrude_cut", lambda *a, **k: types.SimpleNamespace(Name="切除-拉伸1"), raising=False)
+    monkeypatch.setattr(server_mod, "extrude_cut",
+                        lambda *a, **k: seen.setdefault("cut_kw", []).append(k) or types.SimpleNamespace(Name="切除-拉伸1"),
+                        raising=False)
+    monkeypatch.setattr(server_mod, "extrude_boss",
+                        lambda *a, **k: seen.setdefault("boss_kw", []).append(k) or types.SimpleNamespace(Name="凸台-拉伸1"),
+                        raising=False)
     monkeypatch.setattr(server_mod, "get_com_member", gm, raising=False)
     monkeypatch.setattr(server_mod, "list_feature_dimensions", lambda model, name: [], raising=False)
     monkeypatch.setattr(rp, "read_sketch_frame", lambda sk, point: {"point_in_sketch_mm": [1.0, 2.0], "sketch": sk})
@@ -406,3 +484,26 @@ def test_sketch_and_extrude_on_face_passes_target_and_returns_frame(server_mod, 
     plain = server_mod.solidworks_sketch_and_extrude(
         server_mod.SolidWorksSketchOnPlaneInput(shape="circle", radius_mm=5.0, depth_mm=3.0, cut=True))
     assert "sketch_plane" not in plain and seen["plane"] == "Front Plane"
+    # 面上草图：没给 direction 时切除、凸台都取 False（向里切、向外长）；显式给了照用；基准面不变
+    assert [k["direction"] for k in seen["cut_kw"]] == [False, True]
+    server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        shape="circle", radius_mm=5.0, depth_mm=3.0, face_point_mm=(10.0, 10.0, 20.0)))
+    server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        shape="circle", radius_mm=5.0, depth_mm=3.0, face_point_mm=(10.0, 10.0, 20.0), direction=True))
+    server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        shape="circle", radius_mm=5.0, depth_mm=3.0, plane_name="Top Plane"))
+    assert [k["direction"] for k in seen["boss_kw"]] == [False, True, True]
+
+
+def test_hole_on_face_cuts_into_material_by_default(server_mod, monkeypatch):
+    seen = []
+    monkeypatch.setattr(server_mod, "mm", lambda v: v / 1000.0, raising=False)
+    monkeypatch.setattr(server_mod, "get_com_member", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(server_mod, "create_through_hole",
+                        lambda model, center, diameter, **kw: seen.append(kw) or {"kind": "through"}, raising=False)
+    kinds = server_mod.HoleFeatureKind
+    for extra in ({"face_point_mm": (1.0, 2.0, 3.0)}, {"face_point_mm": (1.0, 2.0, 3.0), "reverse_direction": False},
+                  {"plane_name": "基准面1"}):
+        server_mod.solidworks_create_hole_feature(
+            server_mod.SolidWorksHoleFeatureInput(feature_kind=kinds.THROUGH, diameter_mm=5.0, **extra))
+    assert [kw["reverse_direction"] for kw in seen] == [True, False, False]
