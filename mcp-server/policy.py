@@ -112,7 +112,7 @@ _DESTRUCTIVE: frozenset[str] = frozenset({
 })
 
 _NOTES: dict[str, str] = {
-    "solidworks_health_check": "start_solidworks=true 时会启动或连接 SolidWorks（进程在而 COM 不可达时会自动重启），需审批。",
+    "solidworks_health_check": "start_solidworks=true 时会启动或连接 SolidWorks（进程确认卡死时会自动重启），需审批。",
     "solidworks_lookup_api": "默认查询官方文档并按需配置依赖；直读失败且无缓存时使用匿名 Parallel，仅发送公开 API 标识及版本；offline=true 或 auto_install=false 可禁止安装。",
     "cadstudio_check_dfm": "会将检查报告写入输出路径。",
     "cadstudio_check_drc": "会将设计规则检查报告写入输出路径。",
@@ -123,8 +123,8 @@ _NOTES: dict[str, str] = {
     "solidworks_review_active": "会落盘预览图与审视报告。",
     "solidworks_generate_drawing_from_recipe": "按配方打开源零件，在新目录写出工程图、PDF 与预览。",
     "solidworks_recover": "会解除阻塞对话框并重置会话状态。",
-    "solidworks_connect": "可能启动新的 SolidWorks 进程；进程在而 COM 不可达时会自动强杀并重启（SW_MCP_AUTO_RESTART=0 关闭），未存盘修改会丢失。",
-    "solidworks_restart": "强制结束 SLDWORKS.exe 并重新启动，未存盘修改会丢失；需 confirm=true，有未存盘文档时需 force=true。",
+    "solidworks_connect": "可能启动新的 SolidWorks 进程；仅在同会话进程确有卡死证据时会自动强杀并重启（SW_MCP_AUTO_RESTART=0 关闭），未存盘修改会丢失。",
+    "solidworks_restart": "强制结束 SLDWORKS.exe 并重新启动，未存盘修改会丢失；需 confirm=true；有未存盘文档或读不到文档时需 force=true。",
     "solidworks_close_documents": "可关闭全部文档，未保存修改会丢失。",
     "solidworks_pack_and_go": "向目标目录批量复制，可能覆盖已有文件。",
     "solidworks_batch_export_files": "批量落盘，可能覆盖已有输出。",

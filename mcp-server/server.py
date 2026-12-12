@@ -313,7 +313,7 @@ class SolidWorksRestartInput(BaseInput):
     """Input for killing and restarting SolidWorks."""
 
     confirm: bool = Field(default=False, description="Must be true: restart force-kills SLDWORKS.exe and loses unsaved changes.")
-    force: bool = Field(default=False, description="Restart even when open documents have unsaved changes (or their state is unreadable).")
+    force: bool = Field(default=False, description="Restart even when open documents have unsaved changes, or when the open documents cannot be read (COM unreachable) so unsaved changes cannot be ruled out.")
     start_timeout_seconds: Optional[float] = Field(
         default=None, gt=0.0, le=600.0,
         description="Seconds to wait for the new instance to register with COM; default SW_MCP_RESTART_TIMEOUT or 120.",
@@ -2017,7 +2017,11 @@ def _connect_with_auto_restart(**kwargs):
     """
     from scripts.sw_restart import connect_with_auto_restart
 
-    result, info = connect_with_auto_restart(lambda: connect_solidworks(**kwargs), platform=_restart_platform())
+    def connect():
+        _lock_state["operation"] = "solidworks_connect（可能正在自动重启 SolidWorks，最长约 150 秒）"
+        return connect_solidworks(**kwargs)
+
+    result, info = connect_with_auto_restart(connect, platform=_restart_platform())
     if info:
         _forget_restarted_instance()
     return result, info
@@ -2097,11 +2101,12 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
     },
 )
 def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()) -> str:
-    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses unsaved documents without force=true."""
+    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses without force=true when documents are unsaved or unreadable."""
 
     def op():
         from scripts.sw_restart import restart_solidworks
 
+        _lock_state["operation"] = "solidworks_restart（重启中，最长约 150 秒）"
         result = restart_solidworks(confirm=params.confirm, force=params.force, reason="solidworks_restart 调用",
                                     timeout_seconds=params.start_timeout_seconds, platform=_restart_platform())
         if result.get("restarted"):

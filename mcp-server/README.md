@@ -65,14 +65,22 @@ python mcp-server\server.py
 
 ### 重启 SolidWorks
 
-`solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值（COM 不可达时写“读不到”），再强杀 `SLDWORKS.exe`、用 `cmd /c start "" "<SLDWORKS.exe>"` 普通启动（路径取自安装发现，全程加引号；不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或环境变量 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档且没传 `force=true` 时拒绝并列出文档。
+`solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值，再强杀 `SLDWORKS.exe`、重新启动（不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档、读不出是否未存盘的文档、或有进程但读不到文档列表（COM 不可达，无法确认有没有未存盘修改）时，没传 `force=true` 一律拒绝。
 
-`solidworks_connect` 和 `solidworks_health_check(start_solidworks=true)` 遇到进程在而 COM 不可达（`SW_INSTANCE_NOT_READY`）时会自动走同一流程，结果里写明“已自动重启”和原因。此时读不到未存盘列表，照常重启。限制：
+`solidworks_connect` 和 `solidworks_health_check(start_solidworks=true)` 遇到 `SW_INSTANCE_NOT_READY` 时，**只有拿到卡死证据才自动重启**，结果里写明“已自动重启”和原因。条件全部满足才杀：
 
-- 进程启动不足 120 秒按“仍在加载”处理，不自动重启。
-- 同一服务进程 10 分钟内自动重启最多 1 次，超过报 `SW_RESTART_RATE_LIMITED`。
-- 环境变量 `SW_MCP_AUTO_RESTART=0` 关闭自动重启。
-- 进程不存在时 `connect` 照旧直接启动，不算重启。
+- 只处理和 MCP 服务同一 Windows 会话的 `SLDWORKS.exe`；
+- 探测 15 秒（不沿用调用方的 `wait_seconds`）内 `GetActiveObject` 始终取不到，取到则报错不杀；
+- 主窗口持续无响应（`IsHungAppWindow`），或进程已超过 120 秒加载保护期仍没有主窗口。
+
+不满足时照旧报 `SW_INSTANCE_NOT_READY`，信息里写明没重启的原因（权限级别/会话不同导致 ROT 看不见、仍在加载、窗口可响应等），不占频率额度。另外：同一服务进程 10 分钟内自动重启最多 1 次，超过报 `SW_RESTART_RATE_LIMITED`；`SW_MCP_AUTO_RESTART=0` 关闭；进程不存在时 `connect` 照旧直接启动，不算重启。杀进程时读不到未存盘列表，照常重启并在日志里写明。
+
+重启日志除返回值外，追加写入 `SW_MCP_RESTART_LOG`（默认 `%TEMP%\sw-mcp-restart.log`）。
+
+新实例不能是 MCP 服务的子进程，否则重启或停止 `sw-mcp-http` 计划任务时会被任务的 Job 一并杀掉。两种启动方式：
+
+- 默认：`CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS` 运行 `cmd /c start "" "<SLDWORKS.exe>"`（路径全程加引号）。Job 不允许 breakaway 时报 `SW_RESTART_BREAKAWAY_DENIED`，不会静默留在 Job 里。
+- 设置 `SW_MCP_RESTART_TASK=<任务名>`：改用 `schtasks /Run /TN <任务名>` 启动一个预先建好的任务。建任务示例（管理员，用户和路径按实际改）：`schtasks /Create /TN sw-mcp-launch-sw /TR "\"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\SLDWORKS.exe\"" /SC ONCE /ST 00:00 /IT /RU <登录用户> /F`。
 
 ### 任务授权和可选逐次审批
 
@@ -310,8 +318,8 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `cadstudio_create_ocp_loft` | 从白名单封闭截面生成真实直纹 Loft STEP/BREP/STL，并重开验证 B-Rep | 否 |
 | `cadstudio_create_ocp_surface` | 从严格 JSON 生成平滑 Loft、直线/圆弧 Sweep、闭壳 Knit 或开放面 Thicken，并返回连续性采样证据 | 否 |
 | `solidworks_health_check` | 检查 Python 依赖、SolidWorks 检测、Motion 类型库和可选实时连接；连接时附带顶层/全部文档数、文档预算和进程私有内存 | 否 |
-| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要；进程在而 COM 不可达（`SW_INSTANCE_NOT_READY`）时自动重启，见下方“重启 SolidWorks” | 是，可能自动强杀进程 |
-| `solidworks_restart` | 强杀 SLDWORKS.exe 后普通方式重新启动并等 COM 注册，返回新 PID、内存和耗时；需 `confirm=true`，有未存盘文档时需 `force=true` | 是，未存盘修改会丢失 |
+| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要；`SW_INSTANCE_NOT_READY` 且有卡死证据时自动重启，见下方“重启 SolidWorks” | 是，可能自动强杀进程 |
+| `solidworks_restart` | 强杀 SLDWORKS.exe 后普通方式重新启动并等 COM 注册，返回新 PID、内存和耗时；需 `confirm=true`，有未存盘或读不到文档时需 `force=true` | 是，未存盘修改会丢失 |
 | `solidworks_new_document` | 新建零件/装配体/工程图 | 是 |
 | `solidworks_create_basic_part` | 创建基础盒体/圆柱零件，可保存并设置文档颜色 | 是 |
 | `solidworks_open_document` | 打开已有 SolidWorks 文档 | 是 |
