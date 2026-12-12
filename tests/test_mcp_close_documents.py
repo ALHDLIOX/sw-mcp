@@ -38,6 +38,7 @@ def _call(monkeypatch, sw, params, save=lambda m: True):
         "connect_solidworks": lambda wait_seconds=1: (sw, sw.ActiveDoc),
         "get_com_member": sw_connect_get_com_member,
         "read_document_dirty": docs.read_save_flag,
+        "read_top_level_paths": lambda _sw: set(),
         "save_document": save,
         "close_open_documents": docs.close_documents,
         "CloseTargetError": docs.CloseTargetError,

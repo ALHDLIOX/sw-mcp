@@ -104,6 +104,7 @@ def _load_automation_modules() -> None:
         "activate_open_document": documents_module.activate_document,
         "close_open_documents": documents_module.close_documents,
         "read_document_dirty": documents_module.read_save_flag,
+        "read_top_level_paths": documents_module.read_top_level_paths,
         "CloseTargetError": documents_module.CloseTargetError,
         "save_document": connect.save_document,
         "extrude_boss": part.extrude_boss,
@@ -3322,6 +3323,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
                 result = close_open_documents(
                     sw, params.paths, save_changes=params.save_changes,
                     save=save_document, on_closed=clear_sketch_selection_cache,
+                    top_level=read_top_level_paths,
                 )
             except CloseTargetError as exc:
                 return {"status": "error", "error_type": "CloseTargetError", "message": str(exc)}

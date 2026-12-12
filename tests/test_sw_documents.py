@@ -219,8 +219,9 @@ class CloseSW(FakeSW):
     blind_title=True 时无视路径、只按标题关，模拟 CloseDoc 不认路径。
     """
 
-    def __init__(self, documents, active=None, keep_open=(), blind_title=False, fail_on=None):
+    def __init__(self, documents, active=None, keep_open=(), blind_title=False, fail_on=None, unload_with=None):
         super().__init__(documents, active)
+        self.unload_with = unload_with or {}  # 关某文档时随之卸载的文档（装配体的组件）
         self.closed = []
         self.close_names = []
         self.keep_open = set(keep_open)
@@ -243,6 +244,8 @@ class CloseSW(FakeSW):
         if gone.GetTitle() in self.keep_open:
             return
         self.documents.remove(gone)
+        for extra in self.unload_with.get(gone.GetTitle(), ()):
+            self.documents.remove(extra)
         if self.documents and self.active is not None:
             self.active = self.documents[0]
         elif not self.documents:
@@ -402,3 +405,49 @@ def test_close_exception_midway_keeps_progress_and_restores_active():
     assert result["status"] == "partial" and "COM 异常" in result["error"]
     assert [d["title"] for d in result["closed"]] == ["wrench_up.SLDPRT"]
     assert result["active_path"] == r"C:\W\A024.SLDASM" and result["active_restored"] is True
+
+
+def _asm_with_components():
+    asm = FakeDoc("Top.SLDASM", r"C:\W\Top.SLDASM", doc_type=2)
+    c1 = FakeDoc("c1.SLDPRT", r"C:\W\c1.SLDPRT", dirty=True)
+    c2 = FakeDoc("c2.SLDPRT", r"C:\W\c2.SLDPRT")
+    solo = FakeDoc("solo.SLDPRT", r"C:\W\solo.SLDPRT")
+    top = lambda _sw: {docs.normalize_path(asm.GetPathName()), docs.normalize_path(solo.GetPathName())}
+    return asm, c1, c2, solo, top
+
+
+def test_closing_assembly_lists_unloaded_components_and_continues():
+    asm, c1, c2, solo, top = _asm_with_components()
+    sw = CloseSW([asm, c1, c2, solo], active=solo, unload_with={"Top.SLDASM": [c1, c2]})
+    result = docs.close_documents(sw, [r"C:\W\Top.SLDASM", "solo.SLDPRT"], top_level=top)
+    assert result["status"] == "ok" and "error" not in result and "unexpectedly_closed" not in result
+    assert [c["title"] for c in result["closed"]] == ["Top.SLDASM", "solo.SLDPRT"]  # 后续目标没被停掉
+    assert result["closed"][0]["unloaded_components"] == [
+        {"title": "c1.SLDPRT", "path": r"C:\W\c1.SLDPRT", "discarded_changes": True},
+        {"title": "c2.SLDPRT", "path": r"C:\W\c2.SLDPRT", "discarded_changes": False},
+    ]
+    assert "unloaded_components" not in result["closed"][1]
+
+
+def test_closing_assembly_without_top_level_info_still_flags_unexpected():
+    asm, c1, c2, solo, _top = _asm_with_components()
+    sw = CloseSW([asm, c1, solo], active=solo, unload_with={"Top.SLDASM": [c1]})
+    result = docs.close_documents(sw, [r"C:\W\Top.SLDASM", "solo.SLDPRT"])
+    assert result["status"] == "partial" and "多关了" in result["error"]
+    assert sw.close_names == [r"C:\W\Top.SLDASM"]
+
+
+def test_closing_assembly_that_unloads_a_top_level_document_is_still_a_mismatch():
+    asm, c1, c2, solo, top = _asm_with_components()
+    sw = CloseSW([asm, c1, solo], active=solo, unload_with={"Top.SLDASM": [solo]})
+    result = docs.close_documents(sw, [r"C:\W\Top.SLDASM"], top_level=top)
+    assert result["status"] == "partial"
+    assert result["unexpectedly_closed"] == [{"title": "solo.SLDPRT", "path": r"C:\W\solo.SLDPRT"}]
+
+
+def test_close_multiple_missing_targets_list_open_documents_once():
+    sw = CloseSW([A, B], active=A)
+    with pytest.raises(docs.CloseTargetError) as info:
+        docs.close_documents(sw, ["x.SLDPRT", "y.SLDPRT"])
+    text = str(info.value)
+    assert "x.SLDPRT, y.SLDPRT" in text and text.count("共 2 个") == 1

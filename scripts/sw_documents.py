@@ -292,13 +292,33 @@ def _snapshot(models: List[Any]) -> Dict[str, Dict[str, str]]:
                           "path": str(get_com_member(m, "GetPathName") or "")} for m in models}
 
 
+def _component_candidates(sw, model, info, key, open_models, top_level) -> Dict[str, Dict[str, Any]]:
+    """装配体目标关闭时可能随之卸载的组件文档：key -> {title, path, discarded_changes}。
+
+    只对装配体（GetType == 2）且提供了 ``top_level`` 时计算；非顶层（只是某个已打开装配体的组件）
+    且有路径的文档才算候选。discarded_changes 取保存之后的未保存标志。
+    """
+    if top_level is None or info["type"] != 2:
+        return {}
+    top_paths = top_level(sw)
+    result = {}
+    for k, m in open_models.items():
+        path = str(get_com_member(m, "GetPathName") or "")
+        if k == key or not path or normalize_path(path) in top_paths:
+            continue
+        result[k] = {"title": str(get_com_member(m, "GetTitle") or ""), "path": path,
+                     "discarded_changes": read_save_flag(m)}
+    return result
+
+
 def close_documents(sw, targets: List[str], *, save_changes: bool = False,
                     save: Optional[Callable[[Any], bool]] = None,
                     close: Callable = close_by_name,
                     documents: Callable = read_open_documents,
                     active: Callable = read_active_document,
                     activate: Callable = activate_by_name,
-                    on_closed: Optional[Callable[[Any], None]] = None) -> Dict[str, Any]:
+                    on_closed: Optional[Callable[[Any], None]] = None,
+                    top_level: Optional[Callable[[Any], set]] = None) -> Dict[str, Any]:
     """只关指定文档（路径或文件名），不先激活，也不动其他文档。
 
     - 先全部解析（与 activate_document 共用 find_open_document）：任一目标未打开或文件名匹配多个
@@ -307,6 +327,8 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
       目标之外的文档少了就停止并报错（``error``，``unexpectedly_closed`` 列出多关的），不再关后面的。
     - ``save_changes`` 为真且文档有未保存修改时先保存，保存失败则不关；为假则丢弃修改。
     - 关前记下活动文档；关完后若它还开着但前台变了，切回去并回读；它自己被关掉则不切。
+    - 目标是装配体时，随它卸载的组件文档（``top_level`` 判定不是顶层的）不算多关，
+      列在该条 closed 的 ``unloaded_components`` 里；不传 ``top_level`` 则一律按多关处理。
     - 目标关后仍开着的（例如还被已打开装配体引用）记入 ``still_open``，不带 discarded_changes。
     - 中途抛异常时不丢进度：返回已关掉的 ``closed`` 加 ``error``，状态 ``partial``。
     """
@@ -317,6 +339,7 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
     models = documents(sw)
     resolved: List[Any] = []
     problems: List[str] = []
+    not_open: List[str] = []
     for target in targets:
         try:
             hit = find_open_document(models, target)
@@ -324,9 +347,11 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
             problems.append(str(exc))
             continue
         if hit is None:
-            problems.append(str(not_open_error(models, target)))
+            not_open.append(str(target))
         elif all(_doc_key(hit) != _doc_key(r) for r in resolved):
             resolved.append(hit)
+    if not_open:  # 已打开文档清单只列一次
+        problems.insert(0, str(not_open_error(models, ", ".join(not_open))))
     if problems:
         raise CloseTargetError("; ".join(problems))
 
@@ -345,7 +370,8 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
             info = _describe(model)
             entry = {"title": info["title"], "path": info["path"]}
             key = _doc_key(model)
-            snap = _snapshot(documents(sw))
+            open_models = {_doc_key(m): m for m in documents(sw)}
+            snap = _snapshot(list(open_models.values()))
             if key not in snap:
                 raise CloseMismatchError(f"关闭前目标已不在已打开文档中: {info['path'] or info['title']}")
             saved = False
@@ -354,21 +380,27 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
                     failed.append({**entry, "reason": "保存失败，未关闭"})
                     continue
                 saved = True
+            unloadable = _component_candidates(sw, model, info, key, open_models, top_level)
             close(sw, info["path"] or info["title"])
             if on_closed is not None:
                 on_closed(model)
             after = _snapshot(documents(sw))
-            unexpected = [v for k, v in snap.items() if k != key and k not in after]
+            vanished = [(k, v) for k, v in snap.items() if k != key and k not in after]
+            unloaded = [unloadable[k] for k, _v in vanished if k in unloadable]
+            unexpected = [v for k, v in vanished if k not in unloadable]
+            closed_entry = {**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved}
+            if unloaded:
+                closed_entry["unloaded_components"] = unloaded
             if unexpected:
                 if key not in after:
-                    closed.append({**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved})
+                    closed.append(closed_entry)
                 raise CloseMismatchError("关闭后发现多关了别的文档，已停止: "
                                          + ", ".join(u["path"] or u["title"] for u in unexpected))
             if key in after:
                 still_open.append({**entry, "saved": saved,
                                    "reason": "关闭后仍在已打开文档中（可能被其他已打开文档引用）"})
             else:
-                closed.append({**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved})
+                closed.append(closed_entry)
     except Exception as exc:  # 含 COM 异常：保住已关闭的进度，不让调用方以为一个都没关
         error = f"{type(exc).__name__}: {exc}"
 
