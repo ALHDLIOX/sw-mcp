@@ -102,6 +102,8 @@ def _load_automation_modules() -> None:
         "open_document": connect.open_document,
         "list_open_documents": documents_module.list_documents,
         "activate_open_document": documents_module.activate_document,
+        "close_open_documents": documents_module.close_documents,
+        "CloseTargetError": documents_module.CloseTargetError,
         "save_document": connect.save_document,
         "extrude_boss": part.extrude_boss,
         "extrude_cut": part.extrude_cut,
@@ -903,9 +905,19 @@ class SolidWorksSaveDocumentInput(BaseInput):
 class SolidWorksCloseDocumentsInput(BaseInput):
     """Input for closing SolidWorks documents."""
 
+    paths: list[str] = Field(
+        default_factory=list, max_length=50,
+        description="Documents to close: full path, or file name/title when unambiguous. Only these are closed, without activating them.",
+    )
     close_all: bool = Field(default=False, description="Close all documents when true; otherwise close active document.")
-    save_changes: bool = Field(default=False, description="Whether SolidWorks should save changed documents when closing all.")
+    save_changes: bool = Field(default=False, description="Save changed documents before closing (applies to paths, the active document and close_all); false discards changes.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def _paths_exclude_close_all(self):
+        if self.paths and self.close_all:
+            raise ValueError("paths 与 close_all 不能同时使用")
+        return self
 
 
 class SolidWorksAddComponentInput(BaseInput):
@@ -3295,9 +3307,25 @@ def solidworks_save_document(params: SolidWorksSaveDocumentInput = SolidWorksSav
     },
 )
 def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWorksCloseDocumentsInput()) -> str:
-    """Close the active document or all documents in the current SolidWorks session."""
+    """Close specific documents (`paths`), or, with no target, only the ACTIVE document (possibly opened by another session) or all documents (`close_all`).
+
+    With `paths` (full path or file name), only the listed documents are closed, without activating them;
+    the previously active document is restored and the result reports what was closed and the active document afterwards.
+    `save_changes` saves changed documents before closing; otherwise unsaved changes are discarded.
+    """
 
     def op():
+        if params.paths:
+            sw, _ = connect_solidworks(wait_seconds=1)
+            try:
+                result = close_open_documents(
+                    sw, params.paths, save_changes=params.save_changes,
+                    save=save_document, on_closed=clear_sketch_selection_cache,
+                )
+            except CloseTargetError as exc:
+                return {"status": "error", "error_type": "CloseTargetError", "message": str(exc)}
+            result["save_changes"] = params.save_changes
+            return result
         sw, model = _active_model_required()
         if params.close_all:
             sw.CloseAllDocuments(bool(params.save_changes))
@@ -3306,9 +3334,14 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             clear_sketch_selection_cache()
             return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
         title = get_com_member(model, "GetTitle")
+        saved = False
+        if params.save_changes and bool(get_com_member(model, "GetSaveFlag", False)):
+            if not save_document(model):
+                return {"status": "error", "error_type": "SaveFailed", "message": f"保存失败，未关闭: {title}"}
+            saved = True
         sw.CloseDoc(title)
         clear_sketch_selection_cache(model)
-        return {"status": "ok", "closed": title}
+        return {"status": "ok", "closed": title, "saved": saved, "save_changes": params.save_changes}
 
     return _run_locked(op, params.response_format)
 

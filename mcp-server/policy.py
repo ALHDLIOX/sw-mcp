@@ -123,7 +123,7 @@ _NOTES: dict[str, str] = {
     "solidworks_generate_drawing_from_recipe": "按配方打开源零件，在新目录写出工程图、PDF 与预览。",
     "solidworks_recover": "会解除阻塞对话框并重置会话状态。",
     "solidworks_connect": "可能启动新的 SolidWorks 进程。",
-    "solidworks_close_documents": "可关闭全部文档，未保存修改会丢失。",
+    "solidworks_close_documents": "可按路径关闭指定文档；不给目标时只关活动文档（可能是别的会话开的），close_all 关全部；未保存修改默认丢弃。",
     "solidworks_pack_and_go": "向目标目录批量复制，可能覆盖已有文件。",
     "solidworks_batch_export_files": "批量落盘，可能覆盖已有输出。",
     "solidworks_run_fea": "会启动本地求解器进程并写结果文件。",

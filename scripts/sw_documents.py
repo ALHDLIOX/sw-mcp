@@ -243,3 +243,119 @@ def _find(models: List[Any], target: str) -> Optional[Any]:
         if normalize_path(get_com_member(model, "GetPathName")) == target:
             return model
     return None
+
+
+# ---- 按路径/文件名关闭指定文档 ----------------------------------------------
+
+class CloseTargetError(RuntimeError):
+    """关闭目标无法唯一确定（未打开或匹配到多个），此时一个文档都不关。"""
+
+
+def close_by_title(sw, title: str) -> Any:
+    """按标题关闭文档，不保存。真机待验证：``CloseDoc`` 的返回值（可能为 None）。"""
+    return sw.CloseDoc(title)
+
+
+def _match_target(models: List[Any], target: str) -> List[Any]:
+    """匹配规则：含目录分隔符按完整路径（不分大小写、分隔符），否则按文件名或标题；
+    不带扩展名时按去掉扩展名的文件名匹配（零件与装配体同名时会因多匹配报错，需写扩展名）。"""
+    norm = normalize_path(target)
+    if not norm:
+        return []
+    if "/" in norm:
+        return [m for m in models if normalize_path(get_com_member(m, "GetPathName")) == norm]
+    has_ext = bool(posixpath.splitext(norm)[1])
+    hits = []
+    for model in models:
+        base = posixpath.basename(normalize_path(get_com_member(model, "GetPathName")))
+        title = str(get_com_member(model, "GetTitle") or "").casefold()
+        names = {base, title}
+        if not has_ext:
+            names |= {posixpath.splitext(base)[0], posixpath.splitext(title)[0]}
+        if norm in names:
+            hits.append(model)
+    return hits
+
+
+def _doc_key(model) -> str:
+    path = normalize_path(get_com_member(model, "GetPathName"))
+    return path or "title:" + str(get_com_member(model, "GetTitle") or "")
+
+
+def close_documents(sw, targets: List[str], *, save_changes: bool = False,
+                    save: Optional[Callable[[Any], bool]] = None,
+                    close: Callable = close_by_title,
+                    documents: Callable = read_open_documents,
+                    active: Callable = read_active_document,
+                    activate: Callable = activate_by_name,
+                    on_closed: Optional[Callable[[Any], None]] = None) -> Dict[str, Any]:
+    """只关指定文档（路径或文件名），不先激活，也不动其他文档。
+
+    - 先全部解析：任一目标未打开或匹配多个（同名不同目录）就抛 CloseTargetError，一个都不关。
+    - ``save_changes`` 为真且文档有未保存修改时先保存，保存失败则不关；为假则丢弃修改。
+    - 关前记下活动文档；关完后若它还开着但前台变了，切回去并回读；它自己被关掉则不切。
+    - 关后回读已打开文档，仍在的记入 ``still_open``（例如还被已打开装配体引用的零件关不掉）。
+    """
+    if not targets:
+        raise ValueError("targets 不能为空")
+    if save_changes and save is None:
+        raise ValueError("save_changes 需要提供 save")
+    models = documents(sw)
+    resolved: List[Any] = []
+    problems: List[str] = []
+    for target in targets:
+        hits = _match_target(models, target)
+        if not hits:
+            problems.append(f"未打开: {target}")
+        elif len(hits) > 1:
+            problems.append(f"匹配到 {len(hits)} 个同名文档，请改用完整路径: {target}")
+        elif all(_doc_key(hits[0]) != _doc_key(r) for r in resolved):
+            resolved.append(hits[0])
+    if problems:
+        raise CloseTargetError("; ".join(problems))
+
+    before = active(sw)
+    before_key = _doc_key(before) if before is not None else None
+    before_path = str(get_com_member(before, "GetPathName") or "") if before is not None else ""
+    before_title = str(get_com_member(before, "GetTitle") or "") if before is not None else ""
+
+    closed: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for model in resolved:
+        info = _describe(model)
+        entry = {"title": info["title"], "path": info["path"]}
+        saved = False
+        if info["dirty"] and save_changes:
+            if not save(model):
+                failed.append({**entry, "reason": "保存失败，未关闭"})
+                continue
+            saved = True
+        close(sw, info["title"])
+        if on_closed is not None:
+            on_closed(model)
+        closed.append({**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved})
+
+    remaining = {_doc_key(m) for m in documents(sw)}
+    still_open = [c for c in closed if (normalize_path(c["path"]) or "title:" + c["title"]) in remaining]
+    closed = [c for c in closed if c not in still_open]
+
+    restored = False
+    now = active(sw)
+    if before is not None and before_key in remaining and (now is None or _doc_key(now) != before_key):
+        activate(sw, before_title or before_path)
+        now = active(sw)
+        if now is None or _doc_key(now) != before_key:
+            activate(sw, before_path)
+            now = active(sw)
+        restored = now is not None and _doc_key(now) == before_key
+    result = {
+        "status": "ok" if not failed and not still_open else "partial",
+        "closed": closed,
+        "active_path": str(get_com_member(now, "GetPathName") or "") if now is not None else None,
+        "active_restored": restored,
+    }
+    if failed:
+        result["failed"] = failed
+    if still_open:
+        result["still_open"] = [{**c, "reason": "关闭后仍在已打开文档中（可能被其他已打开文档引用）"} for c in still_open]
+    return result

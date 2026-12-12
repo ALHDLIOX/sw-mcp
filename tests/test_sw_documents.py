@@ -209,3 +209,121 @@ def test_activate_by_file_name_with_open_if_needed_already_open_skips_open_fn():
                                     open_fn=lambda app, p: calls.append(p))
     assert calls == [] and sw.activated == ["b.SLDASM"]
     assert result["status"] == "ok" and result["opened"] is False
+
+# ---- close_documents --------------------------------------------------------
+
+class CloseSW(FakeSW):
+    """CloseDoc 会真的从列表里移除；关掉活动文档后前台落到列表里下一个（模拟 SolidWorks 乱切）。"""
+
+    def __init__(self, documents, active=None, keep_open=()):
+        super().__init__(documents, active)
+        self.closed = []
+        self.keep_open = set(keep_open)
+
+    def CloseDoc(self, title):
+        self.closed.append(title)
+        if title in self.keep_open:
+            return
+        gone = next(d for d in self.documents if d.GetTitle() == title)
+        self.documents.remove(gone)
+        if self.active is gone or (self.documents and self.active is not None):
+            # 关后台文档也让前台漂到第一个文档
+            self.active = self.documents[0] if self.documents else None
+
+
+def _trio():
+    a = FakeDoc("A024.SLDASM", r"C:\W\A024.SLDASM", doc_type=2)
+    b = FakeDoc("wrench_up.SLDPRT", r"C:\W\wrench_up.SLDPRT", dirty=True)
+    c = FakeDoc("wrench_down.SLDPRT", r"C:\W\sub\wrench_down.SLDPRT", dirty=True)
+    return a, b, c
+
+
+def test_close_by_path_restores_active_document():
+    a, b, c = _trio()
+    sw = CloseSW([b, a, c], active=a)
+    result = docs.close_documents(sw, [r"c:/w/SUB/wrench_down.sldprt"])
+    assert sw.closed == ["wrench_down.SLDPRT"]
+    assert [d.GetTitle() for d in sw.documents] == ["wrench_up.SLDPRT", "A024.SLDASM"]
+    assert result["status"] == "ok"
+    assert result["closed"] == [{"title": "wrench_down.SLDPRT", "path": r"C:\W\sub\wrench_down.SLDPRT",
+                                 "saved": False, "discarded_changes": True}]
+    # 关闭后前台被 SolidWorks 切到 wrench_up，应切回 A024
+    assert sw.activated == ["A024.SLDASM"]
+    assert result["active_path"] == r"C:\W\A024.SLDASM" and result["active_restored"] is True
+
+
+def test_close_by_file_name_and_multiple_targets():
+    a, b, c = _trio()
+    sw = CloseSW([a, b, c], active=a)
+    result = docs.close_documents(sw, ["WRENCH_UP.sldprt", "wrench_down"])
+    assert sorted(sw.closed) == ["wrench_down.SLDPRT", "wrench_up.SLDPRT"]
+    assert [d["title"] for d in result["closed"]] == ["wrench_up.SLDPRT", "wrench_down.SLDPRT"]
+    assert sw.documents == [a]
+
+
+def test_close_active_document_does_not_reactivate():
+    a, b, c = _trio()
+    sw = CloseSW([a, b], active=b)
+    result = docs.close_documents(sw, ["wrench_up.SLDPRT"])
+    assert sw.activated == [] and result["active_restored"] is False
+    assert result["active_path"] == r"C:\W\A024.SLDASM"
+
+
+def test_close_save_changes_saves_dirty_only():
+    a, b, c = _trio()
+    sw = CloseSW([a, b], active=a)
+    saved = []
+    result = docs.close_documents(sw, ["wrench_up.SLDPRT", "A024.SLDASM"], save_changes=True,
+                                  save=lambda m: saved.append(m.GetTitle()) or True)
+    assert saved == ["wrench_up.SLDPRT"]
+    assert result["closed"][0]["saved"] is True and result["closed"][0]["discarded_changes"] is False
+    assert result["closed"][1]["saved"] is False and result["closed"][1]["discarded_changes"] is False
+
+
+def test_close_save_failure_keeps_document_open():
+    a, b, c = _trio()
+    sw = CloseSW([a, b], active=a)
+    result = docs.close_documents(sw, ["wrench_up.SLDPRT"], save_changes=True, save=lambda m: False)
+    assert sw.closed == [] and sw.documents == [a, b]
+    assert result["status"] == "partial" and result["failed"][0]["reason"] == "保存失败，未关闭"
+
+
+def test_close_without_save_discards_and_reports():
+    a, b, c = _trio()
+    sw = CloseSW([a, b], active=a)
+    result = docs.close_documents(sw, ["wrench_up.SLDPRT"])
+    assert result["closed"][0]["discarded_changes"] is True and result["closed"][0]["saved"] is False
+
+
+def test_close_unresolved_target_closes_nothing():
+    a, b, c = _trio()
+    sw = CloseSW([a, b], active=a)
+    with pytest.raises(docs.CloseTargetError) as info:
+        docs.close_documents(sw, ["wrench_up.SLDPRT", "missing.SLDPRT"])
+    assert "missing.SLDPRT" in str(info.value) and "A024" not in str(info.value)
+    assert sw.closed == []
+
+
+def test_close_ambiguous_file_name_requires_full_path():
+    x1 = FakeDoc("p.SLDPRT", r"C:\one\p.SLDPRT")
+    x2 = FakeDoc("p.SLDPRT", r"C:\two\p.SLDPRT")
+    sw = CloseSW([x1, x2], active=x1)
+    with pytest.raises(docs.CloseTargetError, match="完整路径"):
+        docs.close_documents(sw, ["p.SLDPRT"])
+    assert sw.closed == []
+
+
+def test_close_still_open_is_reported_not_claimed():
+    a, b, c = _trio()
+    sw = CloseSW([a, b], active=a, keep_open={"wrench_up.SLDPRT"})
+    result = docs.close_documents(sw, ["wrench_up.SLDPRT"])
+    assert result["status"] == "partial" and result["closed"] == []
+    assert result["still_open"][0]["title"] == "wrench_up.SLDPRT"
+
+
+def test_close_calls_on_closed_hook_and_dedupes_targets():
+    a, b, c = _trio()
+    sw = CloseSW([a, b], active=a)
+    hooked = []
+    docs.close_documents(sw, ["wrench_up.SLDPRT", r"C:\W\wrench_up.SLDPRT"], on_closed=hooked.append)
+    assert hooked == [b] and sw.closed == ["wrench_up.SLDPRT"]
