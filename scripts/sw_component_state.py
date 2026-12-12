@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -89,6 +90,8 @@ class ComponentOps:
     set_suppressed: Callable[[Any, bool], None] = None  # type: ignore[assignment]
     # 重建。真机待验证：IModelDoc2.EditRebuild3
     rebuild: Callable[[Any], None] = None  # type: ignore[assignment]
+    # 删除组件（add_component 变换失败时清理）。真机待验证：选中后 Extension.DeleteSelection2(swDelete_Absorbed|swDelete_Children)
+    delete_component: Callable[[Any, Any], None] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.set_fixed is None:
@@ -119,6 +122,14 @@ class ComponentOps:
             self.set_suppressed = set_suppressed
         if self.rebuild is None:
             self.rebuild = lambda asm: _member(asm, "EditRebuild3")
+        if self.delete_component is None:
+            def delete_component(asm: Any, comp: Any) -> None:
+                _select_component(asm, comp)
+                ok = asm.Extension.DeleteSelection2(3)  # swDelete_Absorbed(1) | swDelete_Children(2)
+                asm.ClearSelection2(True)
+                if ok is False:
+                    raise RuntimeError("DeleteSelection2 返回 False")
+            self.delete_component = delete_component
 
 
 def set_fixed_with_readback(asm: Any, component: Any, fixed: bool,
@@ -371,37 +382,73 @@ def _apply_transform(sw: Any, asm: Any, ops: ComponentOps, target: Any, before: 
         raise FixedRestoreError(f"变换已生效，但未能恢复 Fixed，组件当前浮动: {fix_failure}") from fix_failure
 
 
+ROTATION_ORTHO_TOL = 1e-6
+
+
+def validate_rotation(rot3x3: Sequence[Any]) -> List[float]:
+    """校验旋转矩阵：9 个有限数、R·Rᵀ≈I（1e-6）、行列式为 +1；返回按行展开的 9 个数。
+
+    需要精确值：0.7071 这类取整值的正交误差会超过容差，被拒绝。
+    """
+    rot = normalize_rot3x3(rot3x3)
+    if not all(math.isfinite(v) for v in rot):
+        raise ValueError("rot3x3 含非有限值。")
+    r = [rot[0:3], rot[3:6], rot[6:9]]
+    for i in range(3):
+        for j in range(3):
+            dot = sum(r[i][k] * r[j][k] for k in range(3))
+            if abs(dot - (1.0 if i == j else 0.0)) > ROTATION_ORTHO_TOL:
+                raise ValueError("rot3x3 不是正交矩阵（R·Rᵀ≠I，容差 1e-6）；请给精确值（如 cos/sin 的完整精度）。")
+    det = (r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+           - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+           + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]))
+    if det < 0.0 or abs(det - 1.0) > ROTATION_ORTHO_TOL:
+        raise ValueError(f"rot3x3 行列式为 {det:.6g}，需要 +1（不能是镜像）。")
+    return rot
+
+
+def _delete_inserted(asm: Any, ops: ComponentOps, component: Any, name: str) -> str:
+    """变换失败后删掉刚插入的组件，回读确认；返回给错误信息用的说明。"""
+    try:
+        ops.delete_component(asm, component)
+        if any(str(_member(c, "Name2")) == name for c in _all_components(asm, recursive=True)):
+            raise RuntimeError("删除后组件仍在装配体里")
+    except Exception as exc:
+        return f"删除该组件也失败（{exc}），请勿重新调用 add_component，改用 set_component_state 调整它或手动删除"
+    return "已删除该组件，可直接重试"
+
+
 def place_inserted_component(sw: Any, asm: Any, ops: ComponentOps, component: Any,
                              xyz_mm: Sequence[float], rot3x3: Sequence[Any],
                              fix_after: bool = False) -> Dict[str, Any]:
     """给刚插入的组件显式设定位变换（add_component 的旋转，issue #33），返回回读后的状态。
 
     AddComponent5 的坐标是包围盒中心而不是零件原点，所以插入后要显式设变换：
-    若已固定先 Unfix → 设 Transform2 → 重建并回读核对（平移 1e-3 mm、旋转 1e-6）→ 按 fix_after 决定是否 Fix。
+    若已固定先 Unfix → 设 Transform2 → 重建并回读核对（平移 1e-3 mm、旋转 1e-6）→ 按需 Fix。
     ``xyz_mm`` 是零件原点在装配体坐标里的位置；``rot3x3`` 约定与 list_components 一致（行向量）。
-    变换失败时组件仍留在装配体里（已尽量恢复插入时的位置），错误信息里带组件名。
+    固定规则：fix_after=True 则固定；False 只表示“不额外固定”，插入后本来就固定的保持固定。
+    任何一步失败都会删掉刚插入的组件（避免重试时重复插入），错误信息里说明删除结果。
     """
     if len(xyz_mm) != 3:
         raise ValueError("xyz_mm 需要 3 个数。")
-    rot = normalize_rot3x3(rot3x3)
+    rot = validate_rotation(rot3x3)
     name = _member(component, "Name2")
-    if bool(_member(component, "IsSuppressed")):
-        raise RuntimeError(f"组件 {name} 处于压缩状态，不能设变换。")
     try:
-        was_fixed = bool(ops.is_fixed(component))
-    except Exception:
-        was_fixed = False
-    try:
+        if bool(_member(component, "IsSuppressed")):
+            raise RuntimeError("组件处于压缩状态，不能设变换。")
+        try:
+            was_fixed = bool(ops.is_fixed(component))
+        except Exception:
+            was_fixed = False
         # was_fixed 时 _apply_transform 会先 Unfix，设完变换后恢复 Fixed
         _apply_transform(sw, asm, ops, component, {"fixed": was_fixed},
                          [float(v) for v in xyz_mm], rot)
-    except FixedRestoreError:
-        raise
-    except RuntimeError as exc:
-        raise RuntimeError(f"组件 {name} 已插入但{exc}") from exc
-    if fix_after != was_fixed:
-        ops.set_fixed(asm, component, fix_after)
-    state = read_component_state(component, ops)
-    if state["fixed"] is not None and state["fixed"] != fix_after:
-        raise RuntimeError(f"组件 {name} 的 Fixed 回读不符: 期望 {fix_after} 实际 {state['fixed']}")
+        want_fixed = fix_after or was_fixed
+        if want_fixed and not was_fixed:
+            ops.set_fixed(asm, component, True)
+        state = read_component_state(component, ops)
+        if state["fixed"] is not None and state["fixed"] != want_fixed:
+            raise RuntimeError(f"Fixed 回读不符: 期望 {want_fixed} 实际 {state['fixed']}")
+    except Exception as exc:
+        raise RuntimeError(f"组件 {name} 已插入但{exc}；{_delete_inserted(asm, ops, component, name)}") from exc
     return state

@@ -913,18 +913,24 @@ class SolidWorksAddComponentInput(BaseInput):
     """Input for adding a component to the active assembly."""
 
     path: str = Field(..., min_length=1, description="Absolute path to .SLDPRT or .SLDASM component.")
-    x_mm: float = Field(default=0.0, description="Insertion X coordinate in mm.")
-    y_mm: float = Field(default=0.0, description="Insertion Y coordinate in mm.")
-    z_mm: float = Field(default=0.0, description="Insertion Z coordinate in mm.")
+    x_mm: float = Field(default=0.0, description=(
+        "Insertion X in mm. Without rot3x3 this is where AddComponent5 puts the part's bounding-box center; "
+        "with rot3x3 it is the part ORIGIN in assembly coords (for origin placement without rotation, pass identity rot3x3)."))
+    y_mm: float = Field(default=0.0, description="Insertion Y in mm (same meaning as x_mm).")
+    z_mm: float = Field(default=0.0, description="Insertion Z in mm (same meaning as x_mm).")
     config_name: str = Field(default="", description="Optional component configuration name.")
-    fix_component: bool = Field(default=False, description="Fix the inserted component in the assembly.")
+    fix_component: bool = Field(default=False, description=(
+        "Fix the inserted component. False means 'do not fix additionally': a component SolidWorks already "
+        "fixed on insertion (e.g. the first one) stays fixed."))
     rot3x3: Optional[list[float]] = Field(
         default=None, min_length=9, max_length=9,
         description=(
             "Optional rotation, same convention as list_components rot3x3 (SolidWorks ArrayData[0:9], "
-            "row i = component axis i in assembly coords). When given, x/y/z_mm is the part ORIGIN in assembly "
-            "coords (not the bbox center): the transform is set explicitly after insertion and read back "
-            "(1e-3 mm, 1e-6). Omitted = old behavior (AddComponent5 position, no explicit transform)."))
+            "row i = component axis i in assembly coords). Must be orthonormal with determinant +1 "
+            "(1e-6) - give exact values, rounded ones like 0.7071 are rejected BEFORE insertion. When given, "
+            "x/y/z_mm is the part ORIGIN in assembly coords (not the bbox center): the transform is set "
+            "explicitly after insertion and read back (1e-3 mm, 1e-6); on failure the inserted component is "
+            "deleted. Omitted = old behavior (AddComponent5 position, no explicit transform)."))
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
     @field_validator("path")
@@ -932,6 +938,13 @@ class SolidWorksAddComponentInput(BaseInput):
     def component_path_must_exist(cls, value: str) -> str:
         if not Path(os.path.expandvars(value)).expanduser().exists():
             raise ValueError(f"File does not exist: {value}")
+        return value
+
+    @field_validator("rot3x3")
+    @classmethod
+    def rotation_must_be_proper(cls, value):
+        if value is not None:
+            sw_component_state.validate_rotation(value)  # 插入前拒绝，避免留下半成品组件
         return value
 
 
