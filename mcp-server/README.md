@@ -34,7 +34,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，77 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，78 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -47,7 +47,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 77 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 78 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -62,6 +62,17 @@ python mcp-server\server.py
 | `SW_AUTO_INSTALL_DEPENDENCIES` | `on` | 设置 `off` 禁止基础 COM 预检和桌面执行器自动安装依赖 |
 
 `solidworks_lookup_api` 支持 `interface` + `member` 或自然语言 `task`，按目标版本查证本机类型库、API Help 和官方文档；直读失败且无缓存时使用匿名 Parallel，仅发送公开版本、接口、成员及官方链接。默认按需自动配置依赖，MCP 注解因此标记为可能修改环境；`auto_install=false` 禁用安装，`offline=true` 禁用联网和安装。服务端会按参数区分副作用，用户配置的服务端审批模式仍然生效。结果区分版本证据、来源和获取时间，不能代替真机验证。多个目标无法确定时不会猜测或启动 SolidWorks。`solidworks_connect` 支持可选 `version` 年份并检查实际连接版本。
+
+### 重启 SolidWorks
+
+`solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值（COM 不可达时写“读不到”），再强杀 `SLDWORKS.exe`、用 `cmd /c start "" "<SLDWORKS.exe>"` 普通启动（路径取自安装发现，全程加引号；不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或环境变量 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档且没传 `force=true` 时拒绝并列出文档。
+
+`solidworks_connect` 和 `solidworks_health_check(start_solidworks=true)` 遇到进程在而 COM 不可达（`SW_INSTANCE_NOT_READY`）时会自动走同一流程，结果里写明“已自动重启”和原因。此时读不到未存盘列表，照常重启。限制：
+
+- 进程启动不足 120 秒按“仍在加载”处理，不自动重启。
+- 同一服务进程 10 分钟内自动重启最多 1 次，超过报 `SW_RESTART_RATE_LIMITED`。
+- 环境变量 `SW_MCP_AUTO_RESTART=0` 关闭自动重启。
+- 进程不存在时 `connect` 照旧直接启动，不算重启。
 
 ### 任务授权和可选逐次审批
 
@@ -128,7 +139,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-77 个工具全部可见。
+78 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -180,7 +191,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 77 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 78 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -299,7 +310,8 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `cadstudio_create_ocp_loft` | 从白名单封闭截面生成真实直纹 Loft STEP/BREP/STL，并重开验证 B-Rep | 否 |
 | `cadstudio_create_ocp_surface` | 从严格 JSON 生成平滑 Loft、直线/圆弧 Sweep、闭壳 Knit 或开放面 Thicken，并返回连续性采样证据 | 否 |
 | `solidworks_health_check` | 检查 Python 依赖、SolidWorks 检测、Motion 类型库和可选实时连接；连接时附带顶层/全部文档数、文档预算和进程私有内存 | 否 |
-| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要 | 否 |
+| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要；进程在而 COM 不可达（`SW_INSTANCE_NOT_READY`）时自动重启，见下方“重启 SolidWorks” | 是，可能自动强杀进程 |
+| `solidworks_restart` | 强杀 SLDWORKS.exe 后普通方式重新启动并等 COM 注册，返回新 PID、内存和耗时；需 `confirm=true`，有未存盘文档时需 `force=true` | 是，未存盘修改会丢失 |
 | `solidworks_new_document` | 新建零件/装配体/工程图 | 是 |
 | `solidworks_create_basic_part` | 创建基础盒体/圆柱零件，可保存并设置文档颜色 | 是 |
 | `solidworks_open_document` | 打开已有 SolidWorks 文档 | 是 |
