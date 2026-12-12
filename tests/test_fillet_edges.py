@@ -656,3 +656,69 @@ def test_bisection_does_not_split_one_curve_into_separate_groups():
     assert res["features"] == 2 and res["remaining"] == 0
     assert res["failed"][2.0] == [] and not res["failed"].get(1.5)
     assert sorted(map(sorted, log[1:])) == [["a1", "a2"], ["b1", "b2"]]
+
+
+def test_two_occurrences_of_different_edges_not_paired():
+    """两条不同的棱各只有一侧是目标圆柱面，GetCurveParams2 却碰巧完全相同：不能配成一对当相贯棱。"""
+    fa, fb = Face(19, X), Face(19, Y)
+    Edge((1.0, 0, 0), fa, Face(19, Z, plane=True))
+    Edge((1.0, 0, 0), fb, Face(19, Z, plane=True))      # 参数与上一条完全相同
+    Edge((5.0, 0, 0), fa, fb)                           # 真正的相贯棱
+    part = Part([Body([fa, fb])])
+    keys = [k for _e, k in enumerate_intersection_edges(part, (19,), get_member=gm)]
+    assert keys == [(5.0, 0, 0)]
+
+
+def test_resolve_exception_re_enumerates_and_logs():
+    """持久引用解析抛异常（SW 忙、COM 断连）不能当成棱已不存在：重新枚举取对象，照常试倒，日志写明原因。"""
+    k1, k2 = (1.0, 0, 0), (2.0, 0, 0)
+    enum_calls, picked, said = [], [], []
+    gone = set()
+
+    def resolve(p, pid):
+        if pid == "old-k1":
+            raise OSError("disconnected")
+        if pid in gone:
+            return None
+        return pid
+
+    def enum(p):
+        enum_calls.append(1)
+        return [("new-k1", k1, k1)] if len(enum_calls) == 1 else []
+
+    def select_fn(p, ks, edges=None, **kw):
+        picked.append(dict(edges))
+        gone.update(edges[k] for k in ks)
+        return len(ks)
+
+    res = fillet_edge_groups(Part([]), [k1, k2], (2.0,), edges={k1: "old-k1", k2: "old-k2"},
+                             persist_fn=lambda p, e: e, resolve_fn=resolve, enumerate_fn=enum,
+                             select_fn=select_fn, fillet_fn=lambda p, r: Feat(),
+                             say=lambda *a: said.append(" ".join(map(str, a))), rounds=1)
+    assert picked[0] == {k1: "new-k1"}                  # 枚举后用新对象试倒，没有被静默跳过
+    assert res["remaining"] == 0 and res["enumerations"] == 2
+    assert any("解析异常 OSError" in s for s in said)
+
+
+def test_select_by_coordinates_accepts_numbered_key():
+    """撞 key 时 key 是带序号的 4 元组；坐标分支只取前 3 个分量。"""
+    calls = []
+
+    class Ext:
+        def SelectByID2(self, *a):
+            calls.append(a[2:5])
+            return True
+
+    part = Part([])
+    part.ClearSelection2 = lambda b: None
+    part.Extension = Ext()
+    part.SelectionManager = type("SM", (), {"GetSelectedObjectCount2": lambda self, m: 0})()
+    select_edges(part, [(1.0, 2.0, 3.0, 1)], nodisp=lambda: None, get_member=gm)
+    assert calls == [(0.001, 0.002, 0.003)]
+
+
+def test_cyl_id_sign_ignores_noise_on_near_zero_component():
+    from scripts.fillet_edges import _cyl_id
+    a = (0, 0, 0) + (2e-9, 0.0, 1.0) + (0.0095,)
+    b = (0, 0, 0) + (2e-9, 0.0, -1.0) + (0.0095,)       # 同一轴反号，近 0 分量的噪声没跟着反号
+    assert _cyl_id(a) == _cyl_id(b)

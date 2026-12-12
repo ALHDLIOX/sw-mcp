@@ -76,11 +76,8 @@ def _cyl_id(p):
     d = [float(v) for v in p[3:6]]
     n = sum(v * v for v in d) ** 0.5 or 1.0
     d = [v / n for v in d]
-    for v in d:
-        if abs(v) > 1e-9:
-            if v < 0:
-                d = [-x for x in d]
-            break
+    if d[max(range(3), key=lambda i: abs(d[i]))] < 0:      # 按绝对值最大的分量定符号，近 0 分量的噪声不影响
+        d = [-x for x in d]
     o = [float(v) for v in p[0:3]]
     t = sum(o[i] * d[i] for i in range(3))
     foot = [(o[i] - t * d[i]) * 1000 for i in range(3)]
@@ -137,9 +134,12 @@ def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, 
     for lst in occ.values():
         if len(lst) == 2:
             (i, edge, q), (j, _e, _q) = lst
-            if i != j:                                    # 同一个面出现两次是缝线
+            if i == j:                                    # 同一个面出现两次是缝线
+                continue
+            if _same(edge, _e):
                 add(i, j, edge, q)
-            continue
+                continue
+            # 参数碰巧相同的两条不同的棱：走下面的退回路径逐条判断
         if len(lst) < 2:
             continue                                      # 另一侧不是目标圆柱面
         # 少见：几条不同的棱参数完全相同，配不了对。逐条按旧判据（相邻两面）判断，IsSame 去掉同一条棱的重复
@@ -232,6 +232,7 @@ def select_edges(part, keys, edges=None, nodisp=None, mids=None, get_member=None
     """选中棱并返回选中数量；按坐标选时还核对选到的棱就是目标（参考点距离 ≤ id_tol_mm），核对不上返回 -1。
 
     edges 为 {key: IEdge} 时按对象选；否则按 mids（{key: 参考点 mm}，缺省退回 key）坐标选。
+    撞 key 时 key 是带序号的 4 元组（见 _unique_key），坐标只取前 3 个分量。
     注意：真机（12-09 318，P099 的 28 条相贯棱）上坐标选只选中 8 条且选到的是别处的棱，
     参考点是起终点连线中点，不一定在棱上，按它坐标选更不可靠。
     fillet_edge_groups 已不再用坐标选，这里的坐标分支只保留给显式调用。
@@ -245,12 +246,12 @@ def select_edges(part, keys, edges=None, nodisp=None, mids=None, get_member=None
         if edges is not None:
             edges[key].Select4(True, nodisp())
         else:
-            x, y, z = (v / 1000 for v in (mids or {}).get(key, key))
+            x, y, z = (v / 1000 for v in (mids or {}).get(key, key)[:3])
             part.Extension.SelectByID2("", "EDGE", x, y, z, True, 0, nodisp(), 0)
     sm = part.SelectionManager
     n = sm.GetSelectedObjectCount2(-1)
     if edges is None and n == len(keys):
-        targets = [(mids or {}).get(k, k) for k in keys]
+        targets = [(mids or {}).get(k, k)[:3] for k in keys]
         hit = set()
         for i in range(1, n + 1):
             obj = sm.GetSelectedObject6(i, -1)
@@ -332,7 +333,9 @@ def _default_resolve(part, pid):
     import pythoncom
     import win32com.client
     err = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-    return part.Extension.GetObjectByPersistReference3(pid, err)
+    obj = part.Extension.GetObjectByPersistReference3(pid, err)
+    _default_resolve.last_err = err.value               # 解析不到时 fillet_edge_groups 记进日志
+    return obj
 
 
 def _edge_alive(edge, mid, get_member=None, tol_mm=0.01):
@@ -359,7 +362,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     选棱：枚举时给每条棱记持久引用（persist_fn），每次试倒前用 resolve_fn 把引用解析成当前有效的 IEdge
     （失败回滚后旧 IEdge 会失效，引用仍有效），然后 Select4。解析到的棱不再核对中点：邻棱倒成功后它会被裁短、
     中点会变，但仍是要倒的那条（12-09 版因此每倒成功一次就重新枚举一遍，约 40 s）。
-    引用解析不到说明棱已被倒掉或合并，直接从组里去掉，不枚举；每轮结束后也只按引用判断哪些还在。
+    引用解析不到说明棱已被倒掉或合并，直接从组里去掉，不枚举（日志记条数和 err）；解析抛异常（SW 忙、断连）按需要枚举处理；每轮结束后也只按引用判断哪些还在。
     所有半径过一遍后，只要有倒成功的就统一枚举一次核对（倒角会裁出新棱）；核对出还有剩，
     再按全部半径过一遍（最多 passes 遍）。全部倒成功时函数内只枚举这一次。
     只有取不到持久引用的棱才用缓存的 IEdge 加 alive_fn(edge, 中点) 核对，核对不上才在试倒前重新枚举。
@@ -381,6 +384,13 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     cache = {}                                            # key -> IEdge，最近一次枚举或解析的结果
     pids = {}                                             # key -> 持久引用
     pairs = dict(pairs or {})                             # key -> 圆柱对
+    drops = []                                            # 本次判断中从组里丢掉的棱的原因
+
+    def report(where):
+        if drops:
+            say("  %s 丢 %d 条：%s" % (where, len(drops), "，".join(
+                "%s ×%d" % (r, drops.count(r)) for r in sorted(set(drops)))))
+            drops.clear()
 
     def remember(key, edge):
         cache[key] = edge
@@ -414,10 +424,13 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         if key in pids:
             try:
                 edge = resolve_fn(part, pids[key])
-            except Exception:
-                edge = None
+            except Exception as e:                       # SW 忙、COM 断连：不能当成棱已不存在
+                drops.append("解析异常 %s" % type(e).__name__)
+                return None, True
             if edge is not None:
                 cache[key] = edge
+            else:
+                drops.append("引用解析不到 err=%s" % getattr(resolve_fn, "last_err", "?"))
             return edge, False
         edge = cache[key]
         if alive_fn(edge, mids.get(key)):
@@ -442,6 +455,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         if stale:                                       # 只有没持久引用的棱失效时才会走到这里
             refresh()
             objs = {k: cache[k] for k in group if k in cache}
+        report("试倒前")
         group = [k for k in group if k in objs]         # 已不存在的（被倒掉或合并）直接丢
         if not group:
             return
@@ -472,6 +486,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
             need_enum = need_enum or need
             if e is not None:
                 out.append(k)
+        report("本轮后")
         return list(refresh()) if need_enum else out
 
     failed_all = {}
