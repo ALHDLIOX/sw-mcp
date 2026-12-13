@@ -76,6 +76,11 @@ def discard_sketch_after_error(model: Any, sketch_ref: Any, error: BaseException
         except ImportError:
             from sw_edit import delete_feature
         deleted = bool(delete_feature(model, name, allow_sketch=True).get("success"))
+    except LookupError:
+        # 318 / SW2024 实测：草图里什么都没画就退出时，SolidWorks 不保留这个草图（特征数不变），
+        # 按名字找不到就说明没留下，不要叫人去手动删一个不存在的草图
+        add_error_note(error, f"没有留下空草图（{name} 未进特征树）")
+        return
     except Exception:
         deleted = False
     add_error_note(error, f"已删除留下的空草图 {name}" if deleted else f"留下的空草图 {name} 没删掉，请手动删除")

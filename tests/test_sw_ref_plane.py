@@ -845,11 +845,21 @@ def test_sketch_and_extrude_placement_failure_deletes_empty_sketch(server_mod, m
 
 def test_discard_sketch_reports_when_delete_fails(monkeypatch):
     stub = types.ModuleType("scripts.sw_edit")
-    stub.delete_feature = lambda model, name, allow_sketch=True: (_ for _ in ()).throw(LookupError(name))
+    stub.delete_feature = lambda model, name, allow_sketch=True: (_ for _ in ()).throw(RuntimeError("选不中"))
     monkeypatch.setitem(sys.modules, "scripts.sw_edit", stub)
     error = ValueError("坏了")
     rp.discard_sketch_after_error(FakeModel(), types.SimpleNamespace(name="草图5"), error)
     assert str(error) == "坏了；留下的空草图 草图5 没删掉，请手动删除"
+
+
+def test_discard_sketch_missing_from_tree_is_not_a_leftover(monkeypatch):
+    # 318 实测：空草图退出后 SolidWorks 不保留，delete_feature 报找不到特征；不应叫人手动删
+    stub = types.ModuleType("scripts.sw_edit")
+    stub.delete_feature = lambda model, name, allow_sketch=True: (_ for _ in ()).throw(LookupError(f"找不到特征: {name}"))
+    monkeypatch.setitem(sys.modules, "scripts.sw_edit", stub)
+    error = ValueError("坏了")
+    rp.discard_sketch_after_error(FakeModel(), types.SimpleNamespace(name="草图5"), error)
+    assert str(error) == "坏了；没有留下空草图（草图5 未进特征树）"
 
 
 def test_sketch_slot_passes_full_width_to_create_sketch_slot() -> None:
