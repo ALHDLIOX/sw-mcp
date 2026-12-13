@@ -33,7 +33,8 @@ def sw_connect_get_com_member(obj, attr_name, *args, default=_UNSET):
 
 def _call(monkeypatch, sw, params, save=lambda m: True, top_level=lambda _sw: set()):
     cleared = []
-    monkeypatch.setattr(server, "_run_locked", lambda op, fmt, *a, **k: op())
+    # 和真实 _run_locked 一样过一遍 normalize_tool_payload，结果字段被当成失败标记时测试能看到
+    monkeypatch.setattr(server, "_run_locked", lambda op, fmt, *a, **k: server.normalize_tool_payload(op()))
     for name, value in {
         "connect_solidworks": lambda wait_seconds=1: (sw, sw.ActiveDoc),
         "get_com_member": sw_connect_get_com_member,
@@ -84,7 +85,17 @@ def test_active_close_honours_save_changes(monkeypatch):
     saved = []
     result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=True),
                       save=lambda m: saved.append(m) or True)
-    assert saved == [b] and sw.closed == ["b.SLDPRT"] and result["saved"] is True
+    assert saved == [b] and sw.closed == ["b.SLDPRT"] and result["saved_before_close"] is True
+
+
+def test_active_close_without_saving_reports_ok(monkeypatch):
+    # 318 真机：没东西要存时顶层 saved:false 被 normalize_tool_payload 改成 status:error
+    for save_changes in (False, True):
+        b = FakeDoc("b.SLDPRT", r"C:\W\b.SLDPRT")
+        sw = CloseSW([b], active=b)
+        result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=save_changes),
+                          save=lambda m: pytest.fail("不该保存"))
+        assert result["status"] == "ok" and result["saved_before_close"] is False and sw.closed == ["b.SLDPRT"]
 
 
 def test_save_before_close_saves_references_only_for_assemblies(monkeypatch):
@@ -116,7 +127,7 @@ def test_active_close_saves_clean_assembly_when_its_component_changed(monkeypatc
     result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=True),
                       save=lambda m: saved.append(m.GetTitle()) or True,
                       top_level=lambda _sw: {docs.normalize_path(asm.GetPathName())})
-    assert saved == ["A.SLDASM"] and result["status"] == "ok" and result["saved"] is True
+    assert saved == ["A.SLDASM"] and result["status"] == "ok" and result["saved_before_close"] is True
     assert sw.closed[0] == "A.SLDASM"
 
 
@@ -126,7 +137,8 @@ def test_active_close_ignores_dirty_component_of_another_assembly(monkeypatch):
     saved = []
     result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=True),
                       save=lambda m: saved.append(m.GetTitle()) or True, top_level=top)
-    assert saved == [] and result["saved"] is False and sw.closed[0] == "A.SLDASM"
+    assert saved == [] and result["status"] == "ok" and result["saved_before_close"] is False
+    assert sw.closed[0] == "A.SLDASM"
 
 
 def test_save_before_close_passes_silent_and_save_referenced_to_save3(monkeypatch, sw_connect):

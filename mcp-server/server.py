@@ -3351,7 +3351,8 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             saved = True
         sw.CloseDoc(title)
         clear_sketch_selection_cache(model)
-        return {"status": "ok", "closed": title, "saved": saved, "save_changes": params.save_changes}
+        # 不叫顶层 saved：normalize_tool_payload 把顶层 saved:false 当成“必要步骤失败”，没东西要存也会报 error
+        return {"status": "ok", "closed": title, "saved_before_close": saved, "save_changes": params.save_changes}
 
     return _run_locked(op, params.response_format)
 
