@@ -1655,7 +1655,12 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
                 "The feature was built but its read-back axis misses the requested model-space point. Inspect it, "
                 "delete it with solidworks_delete_feature, then retry with corrected coordinates; do not automatically retry."
             )
-        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_RESTART_RATE_LIMITED"}:
+        if str(code) == "SW_INSTANCE_NOT_RESPONDING":
+            payload["suggestion"] = (
+                "SolidWorks 已注册但探活超时，可能在忙或已卡死。稍后重试；检查是否有弹框（solidworks_recover）；"
+                "确认已卡死且没有未存盘文档后调用 solidworks_restart。不要连续重试，探活线程仍卡着时调用会立即失败。"
+            )
+        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_INSTANCE_NOT_RESPONDING", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_RESTART_RATE_LIMITED"}:
             payload["status"] = "blocked"
     return _result(payload, response_format)
 
@@ -2135,7 +2140,8 @@ def cadstudio_create_ocp_surface(params: CadStudioOcpSurfaceInput) -> str:
 
 
 def _connect_with_auto_restart(**kwargs):
-    """connect_solidworks；进程在而 COM 不可达（SW_INSTANCE_NOT_READY）时自动重启后再连一次。
+    """connect_solidworks；进程在而 COM 不可达（SW_INSTANCE_NOT_READY）或已注册但无响应
+    （SW_INSTANCE_NOT_RESPONDING，探活超时）时，有卡死证据才自动重启后再连一次。
 
     返回 ((sw, model), 自动重启信息或 None)。SW_MCP_AUTO_RESTART=0 可关闭。
     """
