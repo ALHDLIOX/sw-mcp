@@ -103,7 +103,7 @@ def _load_automation_modules() -> None:
         "list_open_documents": documents_module.list_documents,
         "activate_open_document": documents_module.activate_document,
         "close_open_documents": documents_module.close_documents,
-        "read_document_dirty": documents_module.read_save_flag,
+        "document_needs_save": documents_module.needs_save_before_close,
         "read_top_level_paths": documents_module.read_top_level_paths,
         "CloseTargetError": documents_module.CloseTargetError,
         "save_document": connect.save_document,
@@ -3344,7 +3344,8 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
         title = get_com_member(model, "GetTitle")
         saved = False
-        if params.save_changes and read_document_dirty(model):
+        # 和按路径关闭同一套判定：装配体没改、只有它的组件改了也要先存，否则 CloseDoc 会丢掉组件修改
+        if params.save_changes and document_needs_save(sw, model, top_level=read_top_level_paths):
             if not _save_before_close(model):
                 return {"status": "error", "error_type": "SaveFailed", "message": f"保存失败，未关闭: {title}"}
             saved = True

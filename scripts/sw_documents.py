@@ -104,6 +104,27 @@ def read_read_only(model) -> bool:
     return bool(get_com_member(model, "IsOpenedReadOnly", False))
 
 
+def read_component_paths(model) -> Optional[set]:
+    """装配体各层组件的文件路径（``normalize_path`` 规范化）；读不到返回 None。
+
+    ``GetComponents(False)`` 返回所有层级的组件。只用来判断“哪些已打开文档属于这个装配体”，
+    读不到时调用方退回旧判定（所有非顶层文档都算候选）。
+    """
+    try:
+        components = model.GetComponents(False)
+    except Exception:
+        return None
+    paths = set()
+    for component in components or ():
+        try:
+            path = normalize_path(get_com_member(component, "GetPathName"))
+        except Exception:
+            return None
+        if path:
+            paths.add(path)
+    return paths
+
+
 def read_top_level_paths(sw) -> set:
     """不是任何已打开装配体的组件的文档路径集合。
 
@@ -292,23 +313,45 @@ def _snapshot(models: List[Any]) -> Dict[str, Dict[str, str]]:
                           "path": str(get_com_member(m, "GetPathName") or "")} for m in models}
 
 
-def _component_candidates(sw, model, info, key, open_models, top_level) -> Dict[str, Dict[str, Any]]:
+def _component_candidates(sw, model, info, key, open_models, top_level,
+                          components: Optional[Callable[[Any], Optional[set]]] = read_component_paths
+                          ) -> Dict[str, Dict[str, Any]]:
     """装配体目标关闭时可能随之卸载的组件文档：key -> {title, path, discarded_changes}。
 
-    只对装配体（GetType == 2）且提供了 ``top_level`` 时计算；非顶层（只是某个已打开装配体的组件）
-    且有路径的文档才算候选。discarded_changes 取保存之后的未保存标志。
+    只对装配体（GetType == 2）且提供了 ``top_level`` 时计算；非顶层、有路径、并且是这个装配体
+    自己的组件（``components`` 读出的路径集合）的文档才算候选，别的装配体的组件不算。
+    ``components`` 读不到（None）时退回旧判定：所有非顶层文档都算。discarded_changes 取保存之后的未保存标志。
     """
     if top_level is None or info["type"] != 2:
         return {}
     top_paths = top_level(sw)
+    owned = components(model) if components is not None else None
     result = {}
     for k, m in open_models.items():
         path = str(get_com_member(m, "GetPathName") or "")
         if k == key or not path or normalize_path(path) in top_paths:
             continue
+        if owned is not None and normalize_path(path) not in owned:
+            continue
         result[k] = {"title": str(get_com_member(m, "GetTitle") or ""), "path": path,
                      "discarded_changes": read_save_flag(m)}
     return result
+
+
+def needs_save_before_close(sw, model, *, top_level: Optional[Callable[[Any], set]] = None,
+                            components: Optional[Callable[[Any], Optional[set]]] = read_component_paths,
+                            documents: Callable = read_open_documents) -> bool:
+    """关闭前要不要保存：文档自己有未保存修改，或（装配体时）属于它、会随它卸载的组件有未保存修改。
+
+    与按路径关闭（close_documents）同一套判定；不带 paths 关活动文档时用，避免装配体没改、
+    只改了组件时组件修改随 CloseDoc 被丢掉。
+    """
+    info = _describe(model)
+    if info["dirty"]:
+        return True
+    open_models = {_doc_key(m): m for m in documents(sw)}
+    candidates = _component_candidates(sw, model, info, _doc_key(model), open_models, top_level, components)
+    return any(c["discarded_changes"] for c in candidates.values())
 
 
 def close_documents(sw, targets: List[str], *, save_changes: bool = False,
@@ -318,7 +361,8 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
                     active: Callable = read_active_document,
                     activate: Callable = activate_by_name,
                     on_closed: Optional[Callable[[Any], None]] = None,
-                    top_level: Optional[Callable[[Any], set]] = None) -> Dict[str, Any]:
+                    top_level: Optional[Callable[[Any], set]] = None,
+                    components: Optional[Callable[[Any], Optional[set]]] = read_component_paths) -> Dict[str, Any]:
     """只关指定文档（路径或文件名），不先激活，也不动其他文档。
 
     - 先全部解析（与 activate_document 共用 find_open_document）：任一目标未打开或文件名匹配多个
@@ -329,7 +373,7 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
       装配体目标只要它或候选组件有未保存修改就调 ``save``；``save`` 回调应对装配体连同引用文档
       一起保存（真机 12-12：只 Save3(1) 时组件修改会随装配体关闭被丢弃）。
     - 关前记下活动文档；关完后若它还开着但前台变了，切回去并回读；它自己被关掉则不切。
-    - 目标是装配体时，随它卸载的组件文档（``top_level`` 判定不是顶层的）不算多关，
+    - 目标是装配体时，随它卸载的组件文档（``top_level`` 判定不是顶层、且 ``components`` 读出属于它的）不算多关，
       列在该条 closed 的 ``unloaded_components`` 里；不传 ``top_level`` 则一律按多关处理。
     - 目标关后仍开着的（例如还被已打开装配体引用）记入 ``still_open``，不带 discarded_changes。
     - 中途抛异常时不丢进度：返回已关掉的 ``closed`` 加 ``error``，状态 ``partial``。
@@ -377,14 +421,14 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
             if key not in snap:
                 raise CloseMismatchError(f"关闭前目标已不在已打开文档中: {info['path'] or info['title']}")
             saved = False
-            unloadable = _component_candidates(sw, model, info, key, open_models, top_level)
+            unloadable = _component_candidates(sw, model, info, key, open_models, top_level, components)
             # 装配体本身没改、只有组件改了也要保存（save 回调对装配体连同引用文档一起存）
             if save_changes and (info["dirty"] or any(c["discarded_changes"] for c in unloadable.values())):
                 if not save(model):
                     failed.append({**entry, "reason": "保存失败，未关闭"})
                     continue
                 saved = True
-                unloadable = _component_candidates(sw, model, info, key, open_models, top_level)
+                unloadable = _component_candidates(sw, model, info, key, open_models, top_level, components)
             close(sw, info["path"] or info["title"])
             if on_closed is not None:
                 on_closed(model)

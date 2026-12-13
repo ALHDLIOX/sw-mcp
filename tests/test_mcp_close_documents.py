@@ -12,7 +12,7 @@ if str(ROOT / "mcp-server") not in sys.path:
 
 import server  # noqa: E402
 from scripts import sw_documents as docs  # noqa: E402
-from tests.test_sw_documents import CloseSW, FakeDoc  # noqa: E402
+from tests.test_sw_documents import CloseSW, FakeDoc, _two_assemblies, _with_components  # noqa: E402
 
 
 _UNSET = object()
@@ -31,14 +31,14 @@ def sw_connect_get_com_member(obj, attr_name, *args, default=_UNSET):
     return member() if callable(member) else member
 
 
-def _call(monkeypatch, sw, params, save=lambda m: True):
+def _call(monkeypatch, sw, params, save=lambda m: True, top_level=lambda _sw: set()):
     cleared = []
     monkeypatch.setattr(server, "_run_locked", lambda op, fmt, *a, **k: op())
     for name, value in {
         "connect_solidworks": lambda wait_seconds=1: (sw, sw.ActiveDoc),
         "get_com_member": sw_connect_get_com_member,
-        "read_document_dirty": docs.read_save_flag,
-        "read_top_level_paths": lambda _sw: set(),
+        "document_needs_save": docs.needs_save_before_close,
+        "read_top_level_paths": top_level,
         "save_document": lambda m, file_path=None, save_referenced=False: save(m),
         "close_open_documents": docs.close_documents,
         "CloseTargetError": docs.CloseTargetError,
@@ -104,3 +104,46 @@ def test_active_close_save_failure_keeps_document(monkeypatch):
     sw = CloseSW([b], active=b)
     result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=True), save=lambda m: False)
     assert result["status"] == "error" and sw.closed == []
+
+
+def test_active_close_saves_clean_assembly_when_its_component_changed(monkeypatch):
+    # 审查 PR #49：不带 paths 关活动装配体时也要看组件；否则 CloseDoc 丢掉组件修改还报 ok、saved:false
+    asm = FakeDoc("A.SLDASM", r"C:\W\A.SLDASM", doc_type=2)
+    comp = FakeDoc("c.SLDPRT", r"C:\W\c.SLDPRT", dirty=True)
+    _with_components(asm, comp)
+    sw = CloseSW([asm, comp], active=asm, unload_with={"A.SLDASM": [comp]})
+    saved = []
+    result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=True),
+                      save=lambda m: saved.append(m.GetTitle()) or True,
+                      top_level=lambda _sw: {docs.normalize_path(asm.GetPathName())})
+    assert saved == ["A.SLDASM"] and result["status"] == "ok" and result["saved"] is True
+    assert sw.closed[0] == "A.SLDASM"
+
+
+def test_active_close_ignores_dirty_component_of_another_assembly(monkeypatch):
+    a, b, ac, bc, top = _two_assemblies()
+    sw = CloseSW([a, b, ac, bc], active=a, unload_with={"A.SLDASM": [ac]})
+    saved = []
+    result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=True),
+                      save=lambda m: saved.append(m.GetTitle()) or True, top_level=top)
+    assert saved == [] and result["saved"] is False and sw.closed[0] == "A.SLDASM"
+
+
+def test_save_before_close_passes_silent_and_save_referenced_to_save3(monkeypatch, sw_connect):
+    """不用桩：_save_before_close 走真实的 sw_connect.save_document，断言 Save3 收到的选项值。"""
+    import types as _types
+
+    monkeypatch.setattr(sw_connect, "pythoncom", _types.SimpleNamespace(VT_BYREF=0x4000, VT_I4=3), raising=False)
+    monkeypatch.setattr(sw_connect, "VARIANT", lambda *_a: _types.SimpleNamespace(value=0), raising=False)
+    monkeypatch.setattr(server, "save_document", sw_connect.save_document, raising=False)
+    monkeypatch.setattr(server, "get_com_member", sw_connect_get_com_member, raising=False)
+    options = []
+
+    class Doc(FakeDoc):
+        def Save3(self, opts, _errors, _warnings):
+            options.append(opts)
+            return True
+
+    assert server._save_before_close(Doc("A.SLDASM", r"C:\W\A.SLDASM", doc_type=2))
+    assert server._save_before_close(Doc("b.SLDPRT", r"C:\W\b.SLDPRT"))
+    assert options == [1 | 4, 1]  # swSaveAsOptions_Silent | SaveReferenced；零件只 Silent

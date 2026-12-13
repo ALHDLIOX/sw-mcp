@@ -1,6 +1,8 @@
 """已打开文档列表与激活的离线测试（假 COM 对象，不连 SolidWorks）。"""
 from __future__ import annotations
 
+import types
+
 import pytest
 
 from scripts import sw_documents as docs
@@ -485,3 +487,73 @@ def test_close_multiple_missing_targets_list_open_documents_once():
         docs.close_documents(sw, ["x.SLDPRT", "y.SLDPRT"])
     text = str(info.value)
     assert "x.SLDPRT, y.SLDPRT" in text and text.count("共 2 个") == 1
+
+
+def _with_components(asm, *parts):
+    """给假装配体挂上 GetComponents(False)：返回这些零件路径的组件。"""
+    comps = [types.SimpleNamespace(GetPathName=(lambda p=p: p.GetPathName())) for p in parts]
+    asm.GetComponents = lambda toplevel_only: list(comps)
+    return asm
+
+
+def _two_assemblies():
+    """A 带组件 ac（没改），B 带组件 bc（改了）；A、B 都是顶层。"""
+    a = FakeDoc("A.SLDASM", r"C:\W\A.SLDASM", doc_type=2)
+    b = FakeDoc("B.SLDASM", r"C:\W\B.SLDASM", doc_type=2)
+    ac = FakeDoc("ac.SLDPRT", r"C:\W\ac.SLDPRT")
+    bc = FakeDoc("bc.SLDPRT", r"C:\W\bc.SLDPRT", dirty=True)
+    _with_components(a, ac)
+    _with_components(b, bc)
+    top = lambda _sw: {docs.normalize_path(a.GetPathName()), docs.normalize_path(b.GetPathName())}
+    return a, b, ac, bc, top
+
+
+def test_dirty_component_of_another_assembly_does_not_save_target():
+    # 审查 PR #49：关 A 时，B 的组件改了不能让没改过的 A 被 Save3 重写
+    a, b, ac, bc, top = _two_assemblies()
+    sw = CloseSW([a, b, ac, bc], active=b, unload_with={"A.SLDASM": [ac]})
+    saved = []
+    result = docs.close_documents(sw, [r"C:\W\A.SLDASM"], save_changes=True,
+                                  save=lambda m: saved.append(m.GetTitle()) or True, top_level=top)
+    assert saved == [] and result["status"] == "ok"
+    entry = result["closed"][0]
+    assert entry["saved"] is False
+    assert entry["unloaded_components"] == [{"title": "ac.SLDPRT", "path": r"C:\W\ac.SLDPRT", "discarded_changes": False}]
+
+
+def test_other_assembly_component_vanishing_is_not_counted_as_unloaded():
+    # 只有本装配体的组件随它卸载算正常；别的装配体的组件少了照样按多关处理
+    a, b, ac, bc, top = _two_assemblies()
+    sw = CloseSW([a, b, ac, bc], active=b, unload_with={"A.SLDASM": [ac, bc]})
+    result = docs.close_documents(sw, [r"C:\W\A.SLDASM"], top_level=top)
+    assert result["status"] == "partial"
+    assert result["unexpectedly_closed"] == [{"title": "bc.SLDPRT", "path": r"C:\W\bc.SLDPRT"}]
+
+
+def test_own_dirty_component_still_saves_target_with_component_ownership():
+    a, b, ac, bc, top = _two_assemblies()
+    ac.GetSaveFlag = lambda: True
+    sw = CloseSW([a, b, ac, bc], active=b, unload_with={"A.SLDASM": [ac]})
+    saved = []
+    result = docs.close_documents(sw, [r"C:\W\A.SLDASM"], save_changes=True,
+                                  save=lambda m: saved.append(m.GetTitle()) or True, top_level=top)
+    assert saved == ["A.SLDASM"] and result["closed"][0]["saved"] is True
+
+
+def test_needs_save_before_close_uses_same_rules():
+    a, b, ac, bc, top = _two_assemblies()
+    sw = CloseSW([a, b, ac, bc], active=a)
+    assert docs.needs_save_before_close(sw, a, top_level=top) is False   # 只有 B 的组件改了
+    assert docs.needs_save_before_close(sw, b, top_level=top) is True    # B 自己的组件改了
+    ac.GetSaveFlag = lambda: True
+    assert docs.needs_save_before_close(sw, a, top_level=top) is True
+    a.GetSaveFlag = lambda: True
+    assert docs.needs_save_before_close(sw, a, top_level=top, components=None) is True
+
+
+def test_read_component_paths_unreadable_returns_none():
+    asm = FakeDoc("A.SLDASM", r"C:\W\A.SLDASM", doc_type=2)
+    assert docs.read_component_paths(asm) is None  # 没有 GetComponents：退回旧判定
+    part = FakeDoc("p.SLDPRT", r"C:\W\Sub\p.SLDPRT")
+    _with_components(asm, part)
+    assert docs.read_component_paths(asm) == {docs.normalize_path(r"C:\W\Sub\p.SLDPRT")}
