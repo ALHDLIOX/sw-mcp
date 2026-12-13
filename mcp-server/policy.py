@@ -112,6 +112,7 @@ _DESTRUCTIVE: frozenset[str] = frozenset({
     "solidworks_batch_export_files",
     "solidworks_delete_feature",
     "solidworks_restart",
+    "solidworks_replace_imported_body",
 })
 
 _NOTES: dict[str, str] = {
@@ -135,6 +136,7 @@ _NOTES: dict[str, str] = {
     "solidworks_run_fea_convergence": "会连续启动多次求解器。",
     "solidworks_delete_feature": "会删除特征树中的一个特征并重建文档。",
     "solidworks_import_step_into_active": "会改活动文档（零件加导入特征，不保存；装配体先把 STEP 存成 output_dir 下的新零件再插入），导入期间临时改系统导入选项并恢复。",
+    "solidworks_replace_imported_body": "先备份零件，再原地替换其中唯一的导入实体并覆盖保存零件文件；引用旧实体面/边的配合会断，需重新配合；可选重建父装配体并对比配合（不保存）。",
 }
 
 _EFFECTS: dict[str, Effect] = {
@@ -159,6 +161,7 @@ _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",
     "solidworks_set_component_state", "solidworks_create_ref_plane",
     "solidworks_import_step_into_active",
+    "solidworks_replace_imported_body",
 })
 
 
@@ -171,7 +174,7 @@ _UNSUPPORTED_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_close_documents", "solidworks_build_round_sweeps", "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",
     "solidworks_document_units", "solidworks_add_component", "solidworks_review_active",
-    "solidworks_pack_and_go", "solidworks_import_step_into_active",
+    "solidworks_pack_and_go", "solidworks_import_step_into_active", "solidworks_replace_imported_body",
 })
 
 
