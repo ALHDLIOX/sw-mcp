@@ -309,6 +309,18 @@ class SolidWorksConnectInput(BaseInput):
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
+class SolidWorksRestartInput(BaseInput):
+    """Input for killing and restarting SolidWorks."""
+
+    confirm: bool = Field(default=False, description="Must be true: restart force-kills SLDWORKS.exe and loses unsaved changes.")
+    force: bool = Field(default=False, description="Restart even when open documents have unsaved changes, or when the open documents cannot be read (COM unreachable) so unsaved changes cannot be ruled out.")
+    start_timeout_seconds: Optional[float] = Field(
+        default=None, gt=0.0, le=600.0,
+        description="Seconds to wait for the new instance to register with COM; default SW_MCP_RESTART_TIMEOUT or 120.",
+    )
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
 class SolidWorksApiLookupInput(BaseInput):
     """Input for version-specific API evidence lookup and optional setup."""
 
@@ -1514,10 +1526,12 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
                 "reverse_direction=true after confirming the geometry. Record the SolidWorks revision and a copy "
                 "of the reproduction part; do not automatically retry."
             )
+        if isinstance(getattr(exc, "details", None), dict) and exc.details:
+            payload["details"] = exc.details
         if hasattr(exc, "warnings") and hasattr(exc, "error_code"):
             payload["file_load_errors"] = exc.error_code
             payload["file_load_warnings"] = exc.warnings
-        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL"}:
+        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_RESTART_RATE_LIMITED"}:
             payload["status"] = "blocked"
     return _result(payload, response_format)
 
@@ -1996,6 +2010,41 @@ def cadstudio_create_ocp_surface(params: CadStudioOcpSurfaceInput) -> str:
     return _run_locked(op, params.response_format, load_automation=False)
 
 
+def _connect_with_auto_restart(**kwargs):
+    """connect_solidworks；进程在而 COM 不可达（SW_INSTANCE_NOT_READY）时自动重启后再连一次。
+
+    返回 ((sw, model), 自动重启信息或 None)。SW_MCP_AUTO_RESTART=0 可关闭。
+    """
+    from scripts.sw_restart import connect_with_auto_restart
+
+    def connect():
+        _lock_state["operation"] = "solidworks_connect（可能正在自动重启 SolidWorks，最长约 3 分钟）"
+        return connect_solidworks(**kwargs)
+
+    result, info = connect_with_auto_restart(connect, platform=_restart_platform())
+    if info:
+        _forget_restarted_instance()
+    return result, info
+
+
+def _restart_platform():
+    """重启用的系统调用集合；内存读取复用本文件的 _process_private_mb。"""
+    from scripts.sw_restart import Platform
+
+    return Platform(memory_mb=_process_private_mb)
+
+
+def _forget_restarted_instance() -> None:
+    """重启后旧实例的 COM 代理和草图缓存都已失效，立即清掉。"""
+    connect = sys.modules.get("scripts.sw_connect")  # 没加载过就没有缓存，不为清缓存去导入 COM 依赖
+    try:
+        if connect is not None:
+            connect._connection_state.application = None
+            clear_sketch_selection_cache()
+    except Exception:
+        pass
+
+
 @mcp.tool(
     name="solidworks_connect",
     title="Connect to SolidWorks",
@@ -2013,7 +2062,7 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
         kwargs = {"wait_seconds": params.wait_seconds, "visible": params.visible}
         if params.version is not None:
             kwargs["version"] = params.version
-        sw, model = connect_solidworks(**kwargs)
+        (sw, model), auto_restart = _connect_with_auto_restart(**kwargs)
         try:
             process_id = int(get_com_member(sw, "GetProcessID"))
             if process_id <= 0:
@@ -2025,15 +2074,46 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
             year = int(revision.split(".", 1)[0]) + 1992
         except (ValueError, IndexError):
             year = None
-        return {
+        payload = {
             "status": "ok",
             "revision": revision,
             "year": year,
             "process_id": process_id,
             "active_document": _model_summary(model) if model else None,
         }
+        if auto_restart:
+            payload["auto_restarted"] = True
+            payload["message"] = auto_restart["message"]
+            payload["auto_restart"] = auto_restart
+        return payload
 
     return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_restart",
+    title="Restart SolidWorks",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()) -> str:
+    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses without force=true when documents are unsaved or unreadable."""
+
+    def op():
+        from scripts.sw_restart import restart_solidworks
+
+        _lock_state["operation"] = f"solidworks_restart（重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+        result = restart_solidworks(confirm=params.confirm, force=params.force, reason="solidworks_restart 调用",
+                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform())
+        if result.get("restarted"):
+            _forget_restarted_instance()
+        return result
+
+    return _run_locked(op, params.response_format, load_automation=False)
 
 
 @mcp.tool(
@@ -2132,7 +2212,9 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
             checks["motion_type_library_ready"] = False
         if params.start_solidworks and not missing:
             _load_automation_modules()
-            sw, model = connect_solidworks(wait_seconds=1)
+            (sw, model), auto_restart = _connect_with_auto_restart(wait_seconds=1)
+            if auto_restart:
+                checks["auto_restart"] = auto_restart
             checks["solidworks_revision"] = get_com_member(sw, "RevisionNumber")
             checks["active_document"] = _model_summary(model) if model else None
             try:
@@ -2152,6 +2234,8 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
             issues.append("SolidWorks COM registration or installation was not detected.")
         if params.check_motion_type_library and not checks.get("motion_type_library_ready"):
             issues.append("Motion Study type library was not found; rotary motor tools may fail.")
+        if checks.get("auto_restart"):
+            issues.append(checks["auto_restart"]["message"])
         return {
             "status": "ok" if not issues else "warning",
             "checks": checks,
