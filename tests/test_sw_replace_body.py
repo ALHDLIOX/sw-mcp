@@ -203,6 +203,7 @@ class FakeAssembly:
         self.path, self.component_paths = str(path), component_paths
         self.rebuilt = 0
         self.rebuild_ok = True
+        self.rebuild_ok_before_replace = None  # 不为 None 时，零件替换前的重建返回它
         self.features = [FakeFeature("MateGroup1", "MateGroup")]
         self.features[0].children = list(mates or [])
         self.sub_assemblies = sub_assemblies or []  # [(路径, FakeAssembly 或 None)]
@@ -229,6 +230,8 @@ class FakeAssembly:
 
     def ForceRebuild3(self, top_only):
         self.rebuilt += 1
+        if self.rebuild_ok_before_replace is not None and not self.part_replaced():
+            return self.rebuild_ok_before_replace
         for doc in ([self] + [d for _, d in self.sub_assemblies if d is not None]) if self.part_replaced() else []:
             for group in doc.features:
                 for mate in group.children:
@@ -689,9 +692,12 @@ def test_close_step_reports_when_target_part_got_closed(tmp_path):
 def test_parent_failure_switches_back_to_part_before_reload(tmp_path):
     rig = Rig(tmp_path)
     rig.asm.rebuild_ok = False
+    rig.asm.rebuild_ok_before_replace = True  # 替换前能重建、替换后不能，又没有断开的配合能解释
     result = rig.run(parent_path=str(rig.asm.path))
     assert result["status"] == "error" and result["stage"] == "parent"
     assert result["reverted"] is True and rig.part.saved == 0
+    assert result["mates"]["status"] == "ok"
+    assert "未保存修改" in result["recovery"]
     activations = [entry[1] for entry in rig.log if entry[0] == "activate"]
     assert activations[-1] == "P117.SLDPRT" and "A024.SLDASM" in activations
     assert rig.part.calls[-1][0] == "ReloadOrReplace"
@@ -882,6 +888,28 @@ def test_rebuild_failure_with_broken_mates_is_reported_not_fatal(tmp_path):
     assert result["status"] == "ok" and result["parent"]["rebuild_ok"] is False
     assert any("重建返回失败" in w for w in result["warnings"])
     assert result["parent"]["mates"]["newly_broken_count"] == 1
+
+
+def test_rebuild_failure_with_already_broken_mates_still_saves(tmp_path):
+    # 318 实测：第一次替换后配合都是 51、装配体重建本来就失败；再替换一次应照常保存，不算新断
+    rig = rig_with_mates(tmp_path)
+    for mate in rig.asm.features[0].children:
+        mate.error_code = 51
+    rig.asm.rebuild_ok = False
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok" and rig.part.saved == 1
+    mates = result["parent"]["mates"]
+    assert mates["newly_broken_count"] == 0 and mates["already_abnormal_count"] == 2
+    assert result["mates_newly_broken"] == 0
+    assert any("替换前就有问题 2 个" in w for w in result["warnings"])
+
+
+def test_rebuild_failure_when_baseline_rebuild_also_failed_is_a_warning(tmp_path):
+    rig = Rig(tmp_path)
+    rig.asm.rebuild_ok = False  # 替换前后都失败，又没有配合：不是替换造成的
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok" and rig.part.saved == 1
+    assert any("替换前重建就已失败" in w for w in result["warnings"])
 
 
 def test_compare_mates_changed_code_and_missing():

@@ -584,13 +584,16 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         mates_before: Optional[Dict[str, Any]] = None
         mates_note: Optional[str] = None
         baseline_warning: Optional[str] = None
+        baseline_rebuild_ok = True
         if parent is not None:
             state["stage"] = "mates"
             try:
                 # 先重建一次父装配体（不保存），免得装配体本来就待重建的改动被算成“新断”
                 if not ops.rebuild(parent):
+                    baseline_rebuild_ok = False
                     baseline_warning = "替换前重建父装配体返回失败，配合基线里可能已含错误，新断配合的判断仅供参考"
             except Exception as exc:
+                baseline_rebuild_ok = False
                 baseline_warning = f"替换前重建父装配体出错: {exc}；配合基线可能不是最新"
             try:
                 mates_before = ops.read_mates(parent)
@@ -670,10 +673,14 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
                         {"mates": mates_report})
             if baseline_warning:
                 warnings.append(baseline_warning)
+            already = int(mates_report.get("already_abnormal_count") or 0)
             if not rebuilt:
-                if not broken:
-                    raise ReplaceBodyError("parent", "父装配体重建失败")
-                warnings.append("父装配体重建返回失败，原因多半是下面断开的配合")
+                # 318 实测：配合本来就断着（51）时装配体重建本来就返回 False，再替换一次不能因此算失败
+                if not (broken or already or not baseline_rebuild_ok):
+                    raise ReplaceBodyError("parent", "父装配体重建失败，且没有断开的配合能解释",
+                                           {"mates": mates_report})
+                warnings.append(f"父装配体重建返回失败，原因多半是断开的配合（新断 {broken} 个、替换前就有问题 "
+                                f"{already} 个）" + ("；替换前重建就已失败" if not baseline_rebuild_ok else ""))
             if broken:
                 warnings.append(f"{broken} 个配合断开（引用了旧实体的面/边），保存后需要重新配合，清单见 parent.mates")
             elif mates_report["status"] != "ok":
@@ -761,6 +768,7 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
                 result["step_document_closed"] = False
         return result
     reverted: Optional[bool] = None
+    parent_rebuilt_after_revert = False
     if state["modified"] and model is not None and before is not None:
         try:
             ops.activate(sw, part_file)  # 先切回零件（parent 阶段活动的是装配体）
@@ -770,6 +778,7 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
         if parent is not None and stage in {"parent", "mates", "save"}:
             try:
                 ops.rebuild(parent)  # 零件恢复后让装配体跟着重建
+                parent_rebuilt_after_revert = True
             except Exception:
                 pass
     step_note = None
@@ -782,6 +791,10 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
         advice = "零件已从磁盘重新载入，内存里的改动已丢弃（未保存），特征树和实体数已回读核对。"
     else:
         advice = "零件在内存里已被改动且没恢复：请关闭它且不保存，再从备份恢复。"
+    if reverted and parent_rebuilt_after_revert:
+        # 318 实测：装配体 ForceRebuild3 会把零件和装配体都标成“有未保存修改”，内容其实与磁盘一致
+        advice += ("父装配体随后重建过，零件会显示有未保存修改（内容与磁盘一致）；再次替换前先保存该零件"
+                   "或关闭不保存，否则会因“有未保存的修改”被拒绝。")
     if state["backup"]:
         advice += f" 备份: {state['backup']}"
     result = {
