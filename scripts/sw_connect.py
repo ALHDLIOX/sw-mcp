@@ -307,15 +307,43 @@ def ensure_instance_responsive(prog_id):
     )
 
 
-def _executable_for_year(year):
-    """指定年份的 SLDWORKS.exe 路径；没装这一年的返回 None。"""
+def _exe_file_year(path):
+    """读 SLDWORKS.exe 文件版本主号换算年份（32→2024）；读不到返回 None。真机待验证：318 上的文件版本号。"""
+    try:
+        import win32api
+
+        major = win32api.GetFileVersionInfo(str(path), "\\")["FileVersionMS"] >> 16
+    except Exception:
+        return None
+    if 2000 <= major <= 2035:
+        return major
+    return major + 1992 if 18 <= major <= 43 else None
+
+
+def _executable_for_year(year, read_year=_exe_file_year):
+    """
+    指定年份的 SLDWORKS.exe 路径；没有返回 None。
+
+    先按安装发现里的年份匹配；发现不出年份的（默认安装路径里没有年份，来源是 common-path / 注册表）
+    再读 exe 的文件版本主号换算。
+    """
     try:
         from .cad_installation import discover_installations
     except ImportError:
         from cad_installation import discover_installations
+    year = int(year)
+    unknown = []
     for item in discover_installations("solidworks"):
-        if str(item.get("version")) == str(int(year)) and item.get("executable"):
-            return str(item["executable"])
+        path = item.get("executable")
+        if not path:
+            continue
+        if str(item.get("version")) == str(year):
+            return str(path)
+        if not item.get("version"):
+            unknown.append(str(path))
+    for path in unknown:
+        if read_year(path) == year:
+            return path
     return None
 
 
@@ -326,28 +354,50 @@ def _launch_platform(version):
                                get_active_object=lambda name: win32com_client.GetActiveObject(name))
 
 
-DISPATCH_FALLBACK_WARNING = (
-    "未找到 SLDWORKS.exe，已改用 COM 激活（Dispatch）拉起 SolidWorks：该实例带 -Embedding 启动，不在 ROT 里，"
-    "其它进程、服务重启后的首次连接和 solidworks_restart 读文档清单都连不上它（issue #61）；"
-    "只有当前服务进程缓存的连接可用。请修好 SolidWorks 安装发现后，用 solidworks_restart(confirm=true) 重新拉起。"
-)
+# 服务端用它把“正在启动 SolidWorks，最长约 N 秒”写进锁状态，别的诊断工具据此不建议杀进程。
+launch_notifier = None
 
 
-def _start_solidworks(prog_id, version, warnings):
+def _notify_launch(message):
+    if launch_notifier is not None:
+        try:
+            launch_notifier(message)
+        except Exception:
+            pass
+
+
+# 这些失败发生在任何进程启动之前，退回 Dispatch 不会重复拉起。
+_NOTHING_STARTED_CODES = {"SW_LAUNCH_EXE_NOT_FOUND", "SW_RESTART_EXE_INVALID", "SW_RESTART_BREAKAWAY_DENIED"}
+
+
+def _dispatch_fallback_warning(cause):
+    return (
+        f"{cause}，还没有启动任何进程，已改用 COM 激活（Dispatch）拉起 SolidWorks：该实例带 -Embedding 启动，不在 ROT 里，"
+        "其它进程、服务重启后的首次连接和 solidworks_restart 读文档清单都连不上它（issue #61）；"
+        "只有当前服务进程缓存的连接可用。请解决上述原因后，用 solidworks_restart(confirm=true) 重新拉起。"
+    )
+
+
+def _start_solidworks(prog_id, version, warnings, platform):
     """
     没有可连接的实例时拉起 SolidWorks，返回 (sw, 启动方式)。
 
     默认按可执行文件启动并等它注册进 ROT 后 GetActiveObject 附着（与 sw_restart 一致），
-    这样的实例其它进程也连得上。只有找不到 SLDWORKS.exe（此时什么都没启动，不会重复拉起）才退回
-    Dispatch 兜底，并把“不在 ROT 里”的后果写进 warnings；启动动作失败或等不到 ROT 一律报错，
+    这样的实例其它进程也连得上。启动前就失败的三种情况（找不到对应年份的 SLDWORKS.exe、路径含引号、
+    服务所在 Job 不允许 breakaway）还没有任何进程，退回 Dispatch 兜底不会重复拉起，服务仍可用，
+    并把原因和“不在 ROT 里”的后果写进 warnings；进程已经起来（等 ROT 超时）或启动任务失败则一律报错，
     不再用 Dispatch 兜底（进程可能仍在加载，再 Dispatch 会重复拉起）。
     """
     try:
-        return sw_restart.launch_solidworks(prog_id, platform=_launch_platform(version)), "executable"
+        return sw_restart.launch_solidworks(prog_id, platform=platform), "executable"
     except sw_restart.RestartError as exc:
-        if exc.code != "SW_LAUNCH_EXE_NOT_FOUND":
+        if exc.code not in _NOTHING_STARTED_CODES:
             raise SolidWorksConnectionError(exc.code, "launch", exc.message) from exc
-    warnings.append(DISPATCH_FALLBACK_WARNING)
+        if exc.code == "SW_LAUNCH_EXE_NOT_FOUND":
+            cause = "未找到 SLDWORKS.exe" if version is None else f"未找到 SolidWorks {int(version)} 的 SLDWORKS.exe"
+        else:
+            cause = exc.message.rstrip("。")
+    warnings.append(_dispatch_fallback_warning(cause))
     return win32com_client.Dispatch(prog_id), "dispatch"
 
 
@@ -419,11 +469,16 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                         else:
                             raise SolidWorksConnectionError("SW_INSTANCE_NOT_READY", "attach", "已有实例尚不可连接，已阻止重复启动")
                 if sw is None:
-                    sw, launch_method = _start_solidworks(prog_id, version, warnings)
+                    platform = _launch_platform(version)
+                    start_timeout = sw_restart.start_timeout_seconds()
+                    _notify_launch(f"正在启动 SolidWorks，最长约 {int(start_timeout + float(wait_seconds))} 秒（加载中，请勿结束进程）")
+                    launch_began = platform.clock()
+                    sw, launch_method = _start_solidworks(prog_id, version, warnings, platform)
                     started = True
                     if launch_method == "executable":
-                        # 刚按可执行文件启动：ROT 里能取到不等于已加载完，就绪等待沿用启动超时。
-                        ready_seconds = max(float(wait_seconds), sw_restart.start_timeout_seconds())
+                        # 刚按可执行文件启动：ROT 里能取到不等于已加载完；就绪等待只用同一个启动期限剩下的时间，不重新计时。
+                        remaining = start_timeout - (platform.clock() - launch_began)
+                        ready_seconds = max(float(wait_seconds), remaining)
                     try:
                         pid = int(get_com_member(sw, "GetProcessID"))
                         launched_here = before is not None and pid > 0 and pid not in before
@@ -437,8 +492,10 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                         pass
                 print(f"已连接 SolidWorks（ProgID: {prog_id}）")
                 _wait_until_ready(sw, ready_seconds)
-            except SolidWorksConnectionError:
-                close_owned_solidworks(sw, launched_here)
+            except SolidWorksConnectionError as error:
+                # 刚按可执行文件启动、只是还没加载完的实例不退出：稍后重试连接即可（与 SW_LAUNCH_TIMEOUT 一致）。
+                if not (launch_method == "executable" and error.code == "SW_START_TIMEOUT"):
+                    close_owned_solidworks(sw, launched_here)
                 raise
             except Exception as launch_error:
                 close_owned_solidworks(sw, launched_here)

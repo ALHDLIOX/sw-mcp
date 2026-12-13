@@ -67,6 +67,14 @@ pythoncom = None
 _automation_loaded = False
 
 
+LAUNCHING_PREFIX = "正在启动 SolidWorks"
+
+
+def _note_solidworks_launch(message: str) -> None:
+    """connect_solidworks 冷启动前写锁状态，让 solidworks_recover 看得出这不是卡死、别杀进程。"""
+    _lock_state["operation"] = message
+
+
 def _load_automation_modules() -> None:
     """Lazy-load COM modules so the health tool can start without pywin32/comtypes."""
     global pythoncom, _automation_loaded
@@ -76,6 +84,7 @@ def _load_automation_modules() -> None:
     import_com_dependencies(allow_install=False)
 
     connect = importlib.import_module("scripts.sw_connect")
+    connect.launch_notifier = _note_solidworks_launch
     part = importlib.import_module("scripts.sw_part")
     appearance = importlib.import_module("scripts.sw_appearance")
     export = importlib.import_module("scripts.sw_export")
@@ -1729,6 +1738,8 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
             ),
             "holder": dict(_lock_state),
             "suggestion": (
+                "SolidWorks 正在冷启动加载，请等待它启动完成后重试，不要结束进程。"
+                if str(_lock_state.get("operation") or "").startswith(LAUNCHING_PREFIX) else
                 "检查 SolidWorks 主窗口是否有等待确认的对话框（模板选择/许可证/文件覆盖），"
                 "手动关闭后调用 solidworks_recover 复检；必要时重启 SolidWorks。"
             ),
@@ -2450,6 +2461,7 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                     else None
                 ),
                 "thread": _lock_state["thread"],
+                "operation": _lock_state["operation"],
             },
             "server_alive": True,
         }
@@ -2506,6 +2518,8 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
 
         if com_status == "responsive":
             next_step = "会话正常，可以继续调用建模工具。"
+        elif com_status == "locked" and str(_lock_state.get("operation") or "").startswith(LAUNCHING_PREFIX):
+            next_step = f"{_lock_state['operation']}。请等它启动完成后重试，不要结束进程。"
         elif com_status == "locked":
             next_step = (
                 "会话仍被占用。请切到 SolidWorks 窗口手动关闭对话框；若窗口无响应，"
