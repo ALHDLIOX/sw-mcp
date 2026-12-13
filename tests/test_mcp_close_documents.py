@@ -39,7 +39,7 @@ def _call(monkeypatch, sw, params, save=lambda m: True):
         "get_com_member": sw_connect_get_com_member,
         "read_document_dirty": docs.read_save_flag,
         "read_top_level_paths": lambda _sw: set(),
-        "save_document": save,
+        "save_document": lambda m, file_path=None, save_referenced=False: save(m),
         "close_open_documents": docs.close_documents,
         "CloseTargetError": docs.CloseTargetError,
         "clear_sketch_selection_cache": lambda model=None: cleared.append(model),
@@ -85,6 +85,18 @@ def test_active_close_honours_save_changes(monkeypatch):
     result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(save_changes=True),
                       save=lambda m: saved.append(m) or True)
     assert saved == [b] and sw.closed == ["b.SLDPRT"] and result["saved"] is True
+
+
+def test_save_before_close_saves_references_only_for_assemblies(monkeypatch):
+    calls = []
+    monkeypatch.setattr(server, "get_com_member", sw_connect_get_com_member, raising=False)
+    monkeypatch.setattr(server, "save_document",
+                        lambda m, file_path=None, save_referenced=False: calls.append((m.GetTitle(), save_referenced)) or True,
+                        raising=False)
+    asm = FakeDoc("A.SLDASM", r"C:\W\A.SLDASM", doc_type=2)
+    part = FakeDoc("b.SLDPRT", r"C:\W\b.SLDPRT")
+    assert server._save_before_close(asm) and server._save_before_close(part)
+    assert calls == [("A.SLDASM", True), ("b.SLDPRT", False)]
 
 
 def test_active_close_save_failure_keeps_document(monkeypatch):

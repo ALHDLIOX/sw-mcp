@@ -429,6 +429,40 @@ def test_closing_assembly_lists_unloaded_components_and_continues():
     assert "unloaded_components" not in result["closed"][1]
 
 
+def test_closing_clean_assembly_with_dirty_component_saves_it_when_asked():
+    # 真机 12-12：只存装配体时组件修改被丢弃；装配体没改、组件改了也要调 save（回调连同引用文档一起存）
+    asm, c1, c2, solo, top = _asm_with_components()
+    sw = CloseSW([asm, c1, c2, solo], active=solo, unload_with={"Top.SLDASM": [c1, c2]})
+    saved = []
+
+    def save(model):
+        saved.append(model.GetTitle())
+        c1.GetSaveFlag = lambda: False
+        return True
+
+    result = docs.close_documents(sw, [r"C:\W\Top.SLDASM"], save_changes=True, save=save, top_level=top)
+    assert saved == ["Top.SLDASM"]
+    entry = result["closed"][0]
+    assert entry["saved"] is True and entry["discarded_changes"] is False
+    assert [c["discarded_changes"] for c in entry["unloaded_components"]] == [False, False]
+
+
+def test_closing_clean_assembly_with_clean_components_does_not_save():
+    asm, _c1, c2, solo, top = _asm_with_components()
+    sw = CloseSW([asm, c2, solo], active=solo, unload_with={"Top.SLDASM": [c2]})
+    saved = []
+    result = docs.close_documents(sw, [r"C:\W\Top.SLDASM"], save_changes=True,
+                                  save=lambda m: saved.append(m) or True, top_level=top)
+    assert saved == [] and result["closed"][0]["saved"] is False
+
+
+def test_close_not_open_with_no_documents_has_single_parentheses():
+    sw = CloseSW([], active=None)
+    with pytest.raises(docs.CloseTargetError) as info:
+        docs.close_documents(sw, ["x.SLDPRT"])
+    assert "已打开文档（无）" in str(info.value)
+
+
 def test_closing_assembly_without_top_level_info_still_flags_unexpected():
     asm, c1, c2, solo, _top = _asm_with_components()
     sw = CloseSW([asm, c1, solo], active=solo, unload_with={"Top.SLDASM": [c1]})

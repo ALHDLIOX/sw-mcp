@@ -754,13 +754,15 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
     return model
 
 
-def save_document(model, file_path=None):
+def save_document(model, file_path=None, save_referenced=False):
     """
     保存文档。
 
     参数:
         model: IModelDoc2 对象
         file_path: 另存为路径，None 则保存到当前位置
+        save_referenced: 原位保存时一并保存它引用的、有未保存修改的文档
+            （swSaveAsOptions_SaveReferenced=4；装配体关闭前保存组件用）
 
     返回:
         bool 成功/失败
@@ -775,7 +777,8 @@ def save_document(model, file_path=None):
             file_path, 0, 1, create_empty_dispatch_variant(), errors, warnings
         )
     else:
-        success = model.Save3(1, errors, warnings)
+        # swSaveAsOptions_Silent=1，SaveReferenced=4
+        success = model.Save3(1 | (4 if save_referenced else 0), errors, warnings)
 
     if success:
         print(f"保存成功: {file_path or get_com_member(model, 'GetPathName')}")

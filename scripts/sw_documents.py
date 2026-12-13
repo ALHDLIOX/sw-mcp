@@ -57,7 +57,7 @@ LISTING_LIMIT = 10
 def _short_listing(items: List[str], limit: int = LISTING_LIMIT) -> str:
     """列出前 limit 项并注明总数。"""
     if not items:
-        return "（无）"
+        return "无"
     shown = ", ".join(items[:limit])
     if len(items) > limit:
         return f"共 {len(items)} 个，前 {limit} 个: {shown}"
@@ -326,6 +326,8 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
     - 关闭时传完整路径（无路径的新文档才用标题），关前核对目标仍开着，关后按路径回读：
       目标之外的文档少了就停止并报错（``error``，``unexpectedly_closed`` 列出多关的），不再关后面的。
     - ``save_changes`` 为真且文档有未保存修改时先保存，保存失败则不关；为假则丢弃修改。
+      装配体目标只要它或候选组件有未保存修改就调 ``save``；``save`` 回调应对装配体连同引用文档
+      一起保存（真机 12-12：只 Save3(1) 时组件修改会随装配体关闭被丢弃）。
     - 关前记下活动文档；关完后若它还开着但前台变了，切回去并回读；它自己被关掉则不切。
     - 目标是装配体时，随它卸载的组件文档（``top_level`` 判定不是顶层的）不算多关，
       列在该条 closed 的 ``unloaded_components`` 里；不传 ``top_level`` 则一律按多关处理。
@@ -375,12 +377,14 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
             if key not in snap:
                 raise CloseMismatchError(f"关闭前目标已不在已打开文档中: {info['path'] or info['title']}")
             saved = False
-            if info["dirty"] and save_changes:
+            unloadable = _component_candidates(sw, model, info, key, open_models, top_level)
+            # 装配体本身没改、只有组件改了也要保存（save 回调对装配体连同引用文档一起存）
+            if save_changes and (info["dirty"] or any(c["discarded_changes"] for c in unloadable.values())):
                 if not save(model):
                     failed.append({**entry, "reason": "保存失败，未关闭"})
                     continue
                 saved = True
-            unloadable = _component_candidates(sw, model, info, key, open_models, top_level)
+                unloadable = _component_candidates(sw, model, info, key, open_models, top_level)
             close(sw, info["path"] or info["title"])
             if on_closed is not None:
                 on_closed(model)

@@ -912,7 +912,7 @@ class SolidWorksCloseDocumentsInput(BaseInput):
         description="Documents to close: full path, or bare file name (case-insensitive) when it matches exactly one open document. Only these are closed, without activating them.",
     )
     close_all: bool = Field(default=False, description="Close all documents when true; otherwise close active document.")
-    save_changes: bool = Field(default=False, description="Save changed documents before closing (applies to paths, the active document and close_all); false discards changes.")
+    save_changes: bool = Field(default=False, description="Save changed documents before closing (applies to paths, the active document and close_all; an assembly is saved together with its changed components); false discards changes.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
     @model_validator(mode="after")
@@ -3298,6 +3298,11 @@ def solidworks_save_document(params: SolidWorksSaveDocumentInput = SolidWorksSav
     return _run_locked(op, params.response_format)
 
 
+def _save_before_close(model) -> bool:
+    """关闭前保存：装配体连同有未保存修改的组件一起存，否则组件修改会随装配体关闭被丢弃。"""
+    return save_document(model, save_referenced=get_com_member(model, "GetType") == 2)
+
+
 @mcp.tool(
     name="solidworks_close_documents",
     title="Close SolidWorks Documents",
@@ -3313,7 +3318,8 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
 
     With `paths` (full path or file name), only the listed documents are closed, without activating them;
     the previously active document is restored and the result reports what was closed and the active document afterwards.
-    `save_changes` saves changed documents before closing; otherwise unsaved changes are discarded.
+    `save_changes` saves changed documents before closing (an assembly together with its changed components);
+    otherwise unsaved changes are discarded.
     """
 
     def op():
@@ -3322,7 +3328,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             try:
                 result = close_open_documents(
                     sw, params.paths, save_changes=params.save_changes,
-                    save=save_document, on_closed=clear_sketch_selection_cache,
+                    save=_save_before_close, on_closed=clear_sketch_selection_cache,
                     top_level=read_top_level_paths,
                 )
             except CloseTargetError as exc:
@@ -3339,7 +3345,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
         title = get_com_member(model, "GetTitle")
         saved = False
         if params.save_changes and read_document_dirty(model):
-            if not save_document(model):
+            if not _save_before_close(model):
                 return {"status": "error", "error_type": "SaveFailed", "message": f"保存失败，未关闭: {title}"}
             saved = True
         sw.CloseDoc(title)
