@@ -29,11 +29,16 @@ class HoleFeatureCreationError(RuntimeError):
                          f"diagnostics={json.dumps(diagnostics, ensure_ascii=False)}")
 
 
-def _failed_cut_diagnostics(model, sketch_ref, plane_name, depth, direction=True):
-    """尽力回读失败后的状态；字段读取失败不能覆盖原始创建失败。"""
+def _failed_cut_diagnostics(model, sketch_ref, plane_name, depth, direction=True, reverse_direction=False):
+    """尽力回读失败后的状态；字段读取失败不能覆盖原始创建失败。
+
+    ``reverse_direction`` 是工具参数原值；``featurecut_dir`` 是传给 FeatureCut4 的 Dir 标志，
+    两者互为相反（Dir = not reverse_direction），不要混读。
+    """
     result = {"operation": "FeatureCut4", "state": "after_failed_cut",
               "plane_name": str(plane_name), "sketch_name": str(sketch_ref),
-              "depth_m": depth, "direction_reversed": bool(direction), "both_directions": False}
+              "depth_m": depth, "reverse_direction": bool(reverse_direction), "featurecut_dir": bool(direction),
+              "both_directions": False}
     reads = {
         "selection_count": lambda: int(get_com_member(model.SelectionManager, "GetSelectedObjectCount2", -1)),
         "editing_sketch": lambda: get_com_member(model.SketchManager, "ActiveSketch") is not None,
@@ -146,7 +151,8 @@ def _circle_cut(model, plane_name: str, center, diameter: float, depth: float,
     feature = extrude_cut(model, sketch_name, depth, direction=direction)
     if feature is None:
         raise HoleFeatureCreationError(feature_name,
-            _failed_cut_diagnostics(model, sketch_name, plane_name, depth, direction))
+            _failed_cut_diagnostics(model, sketch_name, plane_name, depth, direction,
+                                    reverse_direction=bool(reverse_direction)))
     name = _feature_name(feature, feature_name)
     checks = sw_ref_plane.check_feature_axes(feature, placement, diameter / 2.0, name)
     placement = sw_ref_plane.public_placement(placement)
