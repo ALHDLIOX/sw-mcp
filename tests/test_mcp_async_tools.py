@@ -298,6 +298,12 @@ def test_cancelled_request_does_not_run_after_it_finally_gets_the_lock(monkeypat
     )
     runs = []
     original = server.connect_solidworks
+    outcomes = []
+    real_run = server._run_locked  # 已被上面的 lambda 包过一层，这里再记录返回值
+    monkeypatch.setattr(
+        server, "_run_locked",
+        lambda *a, **k: outcomes.append(real_run(*a, **k)) or outcomes[-1],
+    )
 
     def connect(**kwargs):
         runs.append(threading.current_thread().name)
@@ -316,6 +322,7 @@ def test_cancelled_request_does_not_run_after_it_finally_gets_the_lock(monkeypat
 
     asyncio.run(scenario())
     assert len(runs) == 1  # 被取消的第二次没有执行 operation
+    assert any(json.loads(o).get("error_type") == "Cancelled" for o in outcomes)  # 它确实走到了取消分支
     assert server._sw_lock.acquire(timeout=1)  # 它也没有留着锁
     server._sw_lock.release()
 
@@ -336,6 +343,16 @@ def test_cancelled_marker_returns_cancelled_error_without_running_operation():
 
 def test_pool_queue_time_counts_against_lock_timeout():
     ran = []
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with server._sw_lock:
+            held.set()
+            release.wait(GUARD_SECONDS)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(GUARD_SECONDS)
     server._tool_context.queued_at = time.monotonic() - 10  # 在池队列里已经排了 10 秒
     try:
         result = json.loads(server._run_locked(lambda: ran.append(1) or {"status": "ok"},
@@ -343,6 +360,8 @@ def test_pool_queue_time_counts_against_lock_timeout():
                                                timeout_seconds=5))
     finally:
         server._tool_context.queued_at = None
+        release.set()
+        holder.join(GUARD_SECONDS)
     assert result["error_type"] == "SolidWorksBusyTimeout"
     assert ran == []
 
@@ -354,3 +373,34 @@ def test_sketch_cache_is_cleared_on_the_holding_thread_before_release(monkeypatc
                         raising=False)
     server._run_locked(lambda: {"status": "ok"}, server.ResponseFormat.JSON, load_automation=False)
     assert cleared == [(threading.get_ident(), True)]
+
+
+def test_nested_run_locked_ignores_queue_deadline_and_clears_cache_once(monkeypatch):
+    cleared = []
+    monkeypatch.setattr(server, "clear_sketch_selection_cache", lambda *a: cleared.append(1), raising=False)
+    inner = []
+
+    def outer_op():
+        # 外层已排队 10 秒用尽了 5 秒超时；内层是同线程重入，不该再被排队时间判超时。
+        inner.append(json.loads(server._run_locked(lambda: {"status": "ok"}, server.ResponseFormat.JSON,
+                                                   load_automation=False, timeout_seconds=5)))
+        assert cleared == []  # 内层结束不清缓存
+        return {"status": "ok"}
+
+    server._tool_context.queued_at = time.monotonic() - 4.9
+    try:
+        server._run_locked(outer_op, server.ResponseFormat.JSON, load_automation=False, timeout_seconds=5)
+    finally:
+        server._tool_context.queued_at = None
+    assert inner[0]["status"] == "ok"
+    assert cleared == [1]
+
+
+def test_expired_deadline_still_takes_a_free_lock():
+    server._tool_context.queued_at = time.monotonic() - 10
+    try:
+        result = json.loads(server._run_locked(lambda: {"status": "ok"}, server.ResponseFormat.JSON,
+                                               load_automation=False, timeout_seconds=5))
+    finally:
+        server._tool_context.queued_at = None
+    assert result["status"] == "ok"

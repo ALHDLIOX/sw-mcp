@@ -2030,9 +2030,13 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
     各自 CoInitialize（STA），只用本线程的连接缓存，COM 对象不跨线程。
     """
     # 在线程池里排队的时间也算进锁超时。
-    queued_at = getattr(_tool_context, "queued_at", None)
+    # 嵌套调用（同线程已在 _run_locked 里）只有最外层按排队时间扣减、检查取消、清缓存。
+    depth = getattr(_tool_context, "depth", 0)
+    outermost = depth == 0
+    queued_at = getattr(_tool_context, "queued_at", None) if outermost else None
     remaining = timeout_seconds if queued_at is None else timeout_seconds - (time.monotonic() - queued_at)
-    if remaining <= 0 or not _acquire_sw_lock(remaining):
+    # 剩余时间用完时仍非阻塞试一次：锁正好空着就不该报超时。
+    if not _acquire_sw_lock(max(remaining, 0.0)):
         holder = dict(_lock_state)
         payload = {
             "status": "error",
@@ -2046,8 +2050,9 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
         }
         return _result(payload, response_format)
 
+    _tool_context.depth = depth + 1
     try:
-        cancelled = getattr(_tool_context, "cancelled", None)
+        cancelled = getattr(_tool_context, "cancelled", None) if outermost else None
         if cancelled is not None and cancelled.is_set():
             # 客户端已取消这次请求（多半是超时后重试了）；不能在锁释放后静默再执行一遍。
             return _result({
@@ -2066,7 +2071,8 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
     finally:
         # 草图选择缓存按线程隔离且只在一次工具调用内有效：在持锁线程里释放锁之前清掉，
         # 避免 ISketch 引用留在池线程里，也不会跨线程释放 COM 对象。
-        clear_cache = globals().get("clear_sketch_selection_cache")
+        _tool_context.depth = depth
+        clear_cache = globals().get("clear_sketch_selection_cache") if outermost else None
         if clear_cache is not None:
             try:
                 clear_cache()
