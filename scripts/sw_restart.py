@@ -30,9 +30,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 try:
-    from .sw_probe import REPROBE_TIMEOUT_SECONDS, ProbeResult, probe_instance, shared_probe
+    from .sw_probe import REPROBE_TIMEOUT_SECONDS, ProbeResult, probe_instance, probe_timeout_seconds, shared_probe
 except ImportError:
-    from sw_probe import REPROBE_TIMEOUT_SECONDS, ProbeResult, probe_instance, shared_probe
+    from sw_probe import REPROBE_TIMEOUT_SECONDS, ProbeResult, probe_instance, probe_timeout_seconds, shared_probe
 
 logger = logging.getLogger("sw_mcp.restart")
 
@@ -389,7 +389,9 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     ``confirm`` 必须为 True；有进程但读不到文档、或有未存盘（含读不出是否未存盘）的文档时，没有 ``force`` 一律拒绝。
     ``only_pids`` 只杀这些进程（自动路径用来限定同会话的卡死进程）。
     自动路径（``auto``）若这时 COM 其实可达则不杀，返回 blocked。
-    ``unresponsive``：目标是“已注册但无响应”的实例，读文档清单走带超时的探活线程。
+    ``unresponsive``：目标是“已注册但无响应”的实例。读文档清单在探活开着（SW_MCP_PROBE_TIMEOUT 大于 0）时
+    一律走带超时的探活线程，手动重启也一样：实例卡死时读不到清单，按“读不到”处理，需要 ``force``
+    才杀；不会在本线程上无限阻塞并一直占着全局锁。探活关闭时回到旧的直接读取。
     """
     plat = platform or Platform()
     log: list[str] = []
@@ -424,7 +426,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     if untouched:
         note(logging.WARNING, f"另有 SLDWORKS 进程 {untouched} 不在本服务所在会话（或会话读不到），不会被重启")
 
-    documents = _snapshot_documents(plat, pids, timed=unresponsive)
+    documents = _snapshot_documents(plat, pids, timed=unresponsive or probe_timeout_seconds(environ) > 0)
     docs = documents["documents"]
     dirty = [d for d in docs if d["dirty"]]
     unknown = [d for d in docs if d["dirty"] is None]

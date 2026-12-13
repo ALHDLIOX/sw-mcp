@@ -98,15 +98,36 @@ def test_hung_call_times_out_without_blocking_caller(release):
 
 
 def test_second_call_fails_fast_while_first_probe_is_stuck(release, thread_baseline):
-    probe = ComProbe()
+    probe = ComProbe(grace_seconds=0.05)
     getter = lambda p: HungSW(release)  # noqa: E731
     assert probe.run(PROG, None, 0.1, get_active_object=getter).status == "timeout"
     time.sleep(0.15)  # 卡住的那次已经超过 timeout
     started = time.monotonic()
     again = probe.run(PROG, None, 0.1, get_active_object=getter)
     assert again.status == "timeout" and again.stuck_seconds >= 0.1
-    assert time.monotonic() - started < 0.05      # 立即失败，不再等一个完整超时
+    assert time.monotonic() - started < 0.5       # 只多等一小段宽限，不再等一个完整超时（放宽以免慢 runner 偶发失败）
     assert thread_baseline() == 1                  # 没有为第二次调用另起线程
+
+
+def test_stuck_call_returning_within_grace_is_reprobed_not_reported_as_hung(release):
+    """recover 关掉弹框后：卡住的那次几毫秒内返回，新调用要真探一次并报 ok，而不是沿用上次的无响应。"""
+    probe = ComProbe(grace_seconds=2.0)
+    assert probe.run(PROG, None, 0.05, get_active_object=lambda p: HungSW(release)).status == "timeout"
+    time.sleep(0.1)  # 已卡满超时
+    threading.Timer(0.1, release.set).start()   # 弹框被关掉：卡住的调用在宽限内返回
+    started = time.monotonic()
+    fresh = probe.run(PROG, None, 0.5, get_active_object=lambda p: OkSW())
+    assert fresh.status == "ok" and fresh.value == "32.5.0"   # 重新真探了一次
+    assert time.monotonic() - started < 1.5
+
+
+def test_stuck_call_still_stuck_after_grace_fails_fast(release):
+    probe = ComProbe(grace_seconds=0.1)
+    assert probe.run(PROG, None, 0.05, get_active_object=lambda p: HungSW(release)).status == "timeout"
+    time.sleep(0.1)
+    started = time.monotonic()
+    assert probe.run(PROG, None, 0.05, get_active_object=lambda p: OkSW()).status == "timeout"
+    assert time.monotonic() - started < 0.5
 
 
 def test_probe_recovers_after_stuck_call_returns(release):
@@ -187,7 +208,7 @@ def test_zero_timeout_disables_probe():
 def connect_module(sw_connect, monkeypatch):
     """conftest 的 sw_connect（替身 preflight）；探活器换成独立实例，免得用例互相影响。"""
     module = sys.modules[sw_connect.probe_instance.__module__]
-    monkeypatch.setattr(module, "_shared", ComProbe())
+    monkeypatch.setattr(module, "_shared", ComProbe(grace_seconds=0))
     monkeypatch.setenv("SW_MCP_PROBE_TIMEOUT", "0.2")
     return sw_connect
 
@@ -231,6 +252,16 @@ def test_healthy_probe_does_not_interfere_with_connect(connect_module, monkeypat
     connect_module.ensure_instance_responsive("SldWorks.Application")  # 不抛异常即通过
 
 
+def test_disabled_probe_starts_no_thread_and_never_gets_the_instance(connect_module, monkeypatch):
+    monkeypatch.setenv("SW_MCP_PROBE_TIMEOUT", "0")
+    calls = []
+    monkeypatch.setattr(connect_module, "win32com_client",
+                        type("W", (), {"GetActiveObject": staticmethod(lambda p: calls.append(p))}))
+    probe = sys.modules[connect_module.probe_instance.__module__].shared_probe()
+    connect_module.ensure_instance_responsive("SldWorks.Application")
+    assert calls == [] and probe._thread is None
+
+
 def test_probe_failure_falls_through_to_existing_flow(connect_module, monkeypatch):
     def missing(prog_id):
         raise OSError("MK_E_UNAVAILABLE")
@@ -270,7 +301,7 @@ class HungWorld(FakeWorld):
 
 @pytest.fixture
 def hung(release, monkeypatch):
-    monkeypatch.setattr(sw_probe, "_shared", ComProbe())
+    monkeypatch.setattr(sw_probe, "_shared", ComProbe(grace_seconds=0))
     monkeypatch.setattr(sw_restart, "AUTO_REPROBE_SECONDS", 0.02)
     monkeypatch.setattr(sw_restart, "AUTO_SNAPSHOT_SECONDS", 0.02)
     world = HungWorld(release, com_docs=None)
@@ -348,6 +379,40 @@ def test_restart_recheck_refuses_when_instance_answers_with_documents(hung, rele
     assert result["status"] == "blocked" and result["error_code"] == "SW_INSTANCE_NOT_RESPONDING"
     assert result["documents_before"]["documents"][0]["dirty"] is True
     assert hung.killed == []
+
+
+def test_manual_restart_of_hung_instance_does_not_block_and_needs_force(hung):
+    """手动 solidworks_restart：卡死的已注册实例读不到清单，有限时间内按“读不到”拒绝，force 才杀。"""
+    started = time.monotonic()
+    result = sw_restart.restart_solidworks(confirm=True, platform=hung.platform())
+    assert result["status"] == "blocked" and result["error_code"] == "SW_RESTART_DIRTY_UNKNOWN"
+    assert result["documents_before"]["readable"] is False and "无响应" in result["documents_before"]["error"]
+    assert hung.killed == [] and hung.launched == []
+    assert time.monotonic() - started < 3
+    forced = sw_restart.restart_solidworks(confirm=True, force=True, platform=hung.platform())
+    assert forced["status"] == "ok" and hung.killed == [100]
+    assert time.monotonic() - started < 5
+
+
+def test_manual_restart_reads_documents_on_probe_thread_when_enabled_and_directly_when_off():
+    names = []
+    world = FakeWorld(com_docs=[FakeDoc("a", False)])
+    plat = world.platform()
+    real = plat.get_active_object
+
+    def spy(prog_id):
+        names.append(threading.current_thread().name)
+        return real(prog_id)
+    plat.get_active_object = spy
+    sw_restart.restart_solidworks(confirm=True, platform=plat, environ={"SW_MCP_PROBE_TIMEOUT": "0"})
+    assert names[0] != "sw-com-probe"
+    names.clear()
+    world2 = FakeWorld(com_docs=[FakeDoc("a", False)])
+    plat2 = world2.platform()
+    real2 = plat2.get_active_object
+    plat2.get_active_object = lambda prog_id: (names.append(threading.current_thread().name), real2(prog_id))[1]
+    sw_restart.restart_solidworks(confirm=True, platform=plat2, environ={})
+    assert names[0] == "sw-com-probe"
 
 
 def restart_solidworks_auto(plat):

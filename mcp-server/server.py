@@ -1658,7 +1658,8 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
         if str(code) == "SW_INSTANCE_NOT_RESPONDING":
             payload["suggestion"] = (
                 "SolidWorks 已注册但探活超时，可能在忙或已卡死。稍后重试；检查是否有弹框（solidworks_recover）；"
-                "确认已卡死且没有未存盘文档后调用 solidworks_restart。不要连续重试，探活线程仍卡着时调用会立即失败。"
+                "确认已卡死且没有未存盘文档后调用 solidworks_restart（卡死时读不到未存盘清单，需要 confirm=true 加 force=true 才会杀）。"
+                "不要连续重试，探活线程仍卡着时调用会立即失败。"
             )
         if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_INSTANCE_NOT_RESPONDING", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_RESTART_RATE_LIMITED"}:
             payload["status"] = "blocked"

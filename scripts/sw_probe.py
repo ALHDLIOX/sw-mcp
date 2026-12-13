@@ -32,6 +32,9 @@ PROBE_TIMEOUT_ENV = "SW_MCP_PROBE_TIMEOUT"
 DEFAULT_PROBE_TIMEOUT_SECONDS = 12.0
 # 自动重启复核时的短探活：只想知道卡住的那次调用有没有恢复。
 REPROBE_TIMEOUT_SECONDS = 2.0
+# 上一次探活已卡满超时时，快速失败前先给它这么久的宽限：它多半是被弹框挡住，用户或 solidworks_recover
+# 刚关掉弹框，卡住的调用马上就会返回；返回了就重新真探一次，而不是继续沿用“无响应”。
+STUCK_GRACE_SECONDS = 1.0
 
 
 def probe_timeout_seconds(environ: Mapping[str, str] | None = None) -> float:
@@ -91,8 +94,9 @@ class ComProbe:
     """常驻单线程探活器；``run`` 线程安全，同一时刻最多一个请求在飞。"""
 
     def __init__(self, co_initialize: Callable[[], None] = _default_co_initialize,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, grace_seconds: float = STUCK_GRACE_SECONDS):
         self._co_initialize = co_initialize
+        self._grace = grace_seconds
         self._clock = clock
         self._lock = threading.Lock()
         self._current: _Request | None = None
@@ -150,8 +154,8 @@ class ComProbe:
             get_active_object: Callable[[str], Any] | None = None) -> ProbeResult:
         """@brief 在探活线程里取实例并执行 ``fn(sw)``（默认读 RevisionNumber），最多等 ``timeout`` 秒。
 
-        上一次探活仍卡在 COM 调用里时：它已持续满 ``timeout`` 秒就立刻返回 timeout；
-        不满则只等到满为止，期间它返回了就接着用同一个线程跑这一次。
+        上一次探活仍卡在 COM 调用里时：它已持续满 ``timeout`` 秒就只再等一小段宽限（``STUCK_GRACE_SECONDS``），
+        仍没返回就返回 timeout（快速失败）；不满则等到满为止。期间它返回了，就接着用同一个线程重新真探一次。
         """
         if timeout <= 0:
             return ProbeResult("disabled")
@@ -169,8 +173,9 @@ class ComProbe:
                     break
             stuck = self._clock() - current.started
             if stuck >= timeout:
-                return ProbeResult("timeout", stuck_seconds=stuck)
-            current.done.wait(min(deadline - self._clock(), timeout - stuck))
+                current.done.wait(min(self._grace, timeout))
+            else:
+                current.done.wait(min(deadline - self._clock(), timeout - stuck))
             if not current.done.is_set():
                 return ProbeResult("timeout", stuck_seconds=self._clock() - current.started)
         request.done.wait(max(0.0, deadline - self._clock()))
