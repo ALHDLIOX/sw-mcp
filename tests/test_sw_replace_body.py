@@ -608,14 +608,36 @@ def test_set_writable_prefers_model_doc_then_falls_back_to_extension():
     assert rb._set_writable(legacy) is True and calls == [False]
 
 
-def test_step_document_without_path_is_closed_by_step_file_path_never_title(tmp_path):
+def test_step_document_without_path_is_closed_by_unique_title(tmp_path):
+    # 318 实测：LoadFile4 读进来的 STEP 文档没有路径，CloseDoc(STEP 路径) 关不掉，CloseDoc(标题) 能关
     rig = Rig(tmp_path, step_doc=FakeStepDoc(path=""))
     result = rig.run()
-    # 文档没有路径时用 STEP 文件的完整路径；这里假 SW 对不上，如实报没关掉，而不是退回按标题关
+    assert rig.sw.closed == ["P117_new"]
+    assert result["step_document_closed"] is True and result["warnings"] == [NO_PARENT_WARNING]
+    assert any(d is rig.part for d in rig.sw.docs)
+    assert not any(d is rig.step_doc for d in rig.sw.docs)
+
+
+@pytest.mark.parametrize("title", ["P117", "p117.SLDPRT", "P117.sldprt"])
+def test_pathless_step_document_named_like_the_part_is_never_closed_by_title(tmp_path, title):
+    # 同名（P117.step 换 P117.SLDPRT）：按标题关会关到零件，只试 STEP 路径，关不掉如实报
+    rig = Rig(tmp_path, step_doc=FakeStepDoc(title=title, path=""))
+    result = rig.run()
+    assert result["status"] == "ok"
     assert rig.sw.closed == [str(rig.step_file)]
     assert result["step_document_closed"] is False
     assert any("没有关掉" in w for w in result["warnings"])
-    assert any(Path(d.GetPathName()).name == "P117.SLDPRT" for d in rig.sw.docs)  # 零件还开着
+    assert any(d is rig.part for d in rig.sw.docs)  # 零件还开着
+
+
+def test_pathless_step_document_with_non_unique_title_is_not_closed_by_title(tmp_path):
+    rig = Rig(tmp_path, step_doc=FakeStepDoc(path=""))
+    other = FakeStepDoc(title="P117_new.SLDASM", path=str(tmp_path / "x" / "P117_new.SLDASM"))
+    rig.sw.docs.append(other)
+    result = rig.run()
+    assert rig.sw.closed == [str(rig.step_file)]
+    assert result["step_document_closed"] is False
+    assert any(d is other for d in rig.sw.docs)
 
 
 def test_step_document_with_path_is_closed_by_its_own_full_path(tmp_path):
@@ -650,7 +672,7 @@ def test_same_name_failure_path_closes_step_by_path_and_keeps_part(tmp_path):
 
 def test_close_step_reports_when_target_part_got_closed(tmp_path):
     rig = Rig(tmp_path)
-    def wrong_close(sw, model, step_path):  # 假设某实现关错了，关掉的是零件
+    def wrong_close(sw, model, step_path, part_file):  # 假设某实现关错了，关掉的是零件
         sw.docs.remove(rig.part)
         rig.part.closed = True
 
@@ -876,10 +898,13 @@ def test_default_close_and_reload_signatures_use_full_path_and_reload_api():
     from types import SimpleNamespace
 
     closed = []
-    sw = SimpleNamespace(CloseDoc=lambda name: closed.append(name))
-    rb._close_doc(sw, SimpleNamespace(GetPathName=lambda: "C:/x/a.step", GetTitle=lambda: "a"), "C:/y/b.step")
-    rb._close_doc(sw, SimpleNamespace(GetPathName=lambda: "", GetTitle=lambda: "a"), "C:/y/b.step")
-    assert closed == ["C:/x/a.step", "C:/y/b.step"]  # 永远不是标题
+    part = SimpleNamespace(GetPathName=lambda: "C:/y/a.SLDPRT", GetTitle=lambda: "a.SLDPRT")
+    pathless = SimpleNamespace(GetPathName=lambda: "", GetTitle=lambda: "a")
+    sw = SimpleNamespace(CloseDoc=lambda name: closed.append(name), GetDocuments=lambda: [part, pathless])
+    rb._close_doc(sw, SimpleNamespace(GetPathName=lambda: "C:/x/a.step", GetTitle=lambda: "a"), "C:/y/b.step",
+                  "C:/y/a.SLDPRT")
+    rb._close_doc(sw, pathless, "C:/y/a.step", "C:/y/a.SLDPRT")  # 与零件同名：不按标题
+    assert closed == ["C:/x/a.step", "C:/y/a.step"]
     seen = []
     rb._reload(None, SimpleNamespace(ReloadOrReplace=lambda *a: seen.append(a) or 0), "C:/x/p.SLDPRT")
     assert seen == [(False, "C:/x/p.SLDPRT", True)]
@@ -903,7 +928,7 @@ def test_failure_after_successful_save_never_reloads_or_says_restore_from_backup
 def test_post_save_exception_inside_close_is_a_warning_not_a_failure(tmp_path):
     rig = Rig(tmp_path)
 
-    def boom(sw, model, step_path):
+    def boom(sw, model, step_path, part_file):
         raise RuntimeError("CloseDoc 抛了")
 
     rig.ops.close_doc = boom
@@ -920,7 +945,7 @@ def test_part_title_read_before_step_close(tmp_path):
     original_title = rig.part.GetTitle
     rig.part.GetTitle = lambda: order.append("title") or original_title()
     inner = rig.ops.close_doc
-    rig.ops.close_doc = lambda sw, model, path: order.append("close") or inner(sw, model, path)
+    rig.ops.close_doc = lambda sw, model, path, part: order.append("close") or inner(sw, model, path, part)
     rig.run()
     assert order.index("title") < order.index("close")
 

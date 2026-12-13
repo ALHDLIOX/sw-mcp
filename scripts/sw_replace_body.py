@@ -159,15 +159,43 @@ def _load_step(sw: Any, path: str) -> Any:
     return open_document(sw, path, raise_on_error=True)
 
 
-def _close_doc(sw: Any, model: Any, step_path: str) -> None:
-    """关闭自己读进来的 STEP 文档（不保存）：只按完整路径关，**绝不按标题**。
+def _stem(name: str) -> str:
+    """标题或文件名去掉 SolidWorks 文档扩展名、转小写（标题可能带也可能不带扩展名）。"""
+    base = os.path.basename(str(name or "")).strip()
+    root, ext = os.path.splitext(base)
+    return (root if ext.lower() in {".sldprt", ".sldasm", ".slddrw"} else base).lower()
 
-    318 实测：STEP 与零件同名（P117.step / P117.SLDPRT）时按标题 CloseDoc 关掉了零件。
-    文档自己有路径就用它，没有就用 STEP 文件的完整路径；都关不掉时调用方（``_close_step``）
-    回读发现，如实报“没关掉”，由人手动关。真机待验证：STEP 文档的 GetPathName 是否为 STEP 路径、
-    CloseDoc 是否接受完整路径。
+
+def _title_close_is_safe(sw: Any, title: str, part_file: str) -> bool:
+    """按标题关 STEP 临时文档是否安全：标题（去扩展名）在已打开文档里唯一，且与目标零件不同名。"""
+    stem = _stem(title)
+    if not stem or stem == _stem(part_file):
+        return False
+    same = 0
+    for m in docs.read_open_documents(sw):
+        if _stem(str(_g(m, "GetTitle") or "")) == stem or _stem(_path_of(m)) == stem:
+            same += 1
+    return same == 1
+
+
+def _close_doc(sw: Any, model: Any, step_path: str, part_file: str) -> None:
+    """关闭自己读进来的 STEP 文档（不保存），绝不关到目标零件。
+
+    318 实测（SW 2024 SP5）：``LoadFile4`` 读进来的 STEP 文档 ``GetPathName`` 为空，标题是
+    “<STEP 文件名>.SLDPRT”；``CloseDoc(STEP 完整路径)`` 关不掉它，``CloseDoc(标题)`` 能关掉。
+    同名时（P117.step / P117.SLDPRT）按标题关会关掉零件。所以：文档有路径就按路径关；没有路径时，
+    只有标题在已打开文档里唯一、且与目标零件不同名才按标题关，否则只试 STEP 完整路径（多半关不掉），
+    由调用方（``_close_step``）回读发现、如实报“没关掉”，让人手动关。
     """
-    docs.close_by_name(sw, _path_of(model) or step_path)
+    path = _path_of(model)
+    if path:
+        docs.close_by_name(sw, path)
+        return
+    title = str(_g(model, "GetTitle") or "")
+    if _title_close_is_safe(sw, title, part_file):
+        docs.close_by_name(sw, title)
+    else:
+        docs.close_by_name(sw, step_path)
 
 
 def _activate(sw: Any, path: str) -> None:
@@ -232,7 +260,7 @@ def _interference(asm: Any) -> Dict[str, Any]:
 @dataclass
 class ReplaceOps:
     load_step: Callable[[Any, str], Any] = _load_step
-    close_doc: Callable[[Any, Any, str], None] = _close_doc
+    close_doc: Callable[[Any, Any, str, str], None] = _close_doc
     activate: Callable[[Any, str], None] = _activate
     delete_feature: Callable[[Any, Any, str], None] = _delete_feature
     create_feature: Callable[[Any, Any], Any] = _create_feature
@@ -439,7 +467,7 @@ def _close_step(sw: Any, model: Any, part_file: str, step_path: str,
     try:
         key = (str(_g(model, "GetTitle") or ""), docs.normalize_path(_path_of(model)))
         before = _doc_counts(sw)
-        ops.close_doc(sw, model, step_path)
+        ops.close_doc(sw, model, step_path, part_file)
         after = _doc_counts(sw)
     except Exception as exc:
         return False, f"关闭 STEP 临时文档出错: {exc}"
@@ -447,7 +475,7 @@ def _close_step(sw: Any, model: Any, part_file: str, step_path: str,
     if not part_key_open:
         return False, "关闭 STEP 临时文档时目标零件也被关掉了，请检查（零件文件已按流程处理，必要时从备份恢复）"
     if after.get(key, 0) >= before.get(key, 0):
-        return False, "STEP 临时文档没有关掉（不按标题关，防止关错零件），请手动关闭（不保存）"
+        return False, "STEP 临时文档没有关掉（它没有路径，且标题与目标零件同名或不唯一，为防关错零件不按标题关），请手动关闭（不保存）"
     return True, None
 
 
