@@ -2930,6 +2930,16 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 ),
             }
 
+        # 按 feature_name 改名并回读；改名失败（重名等）不报错，放进 warnings，返回实际名字
+        warnings = []
+        if params.feature_name:
+            # 复用孔工具的改名回读（失败时返回当前实际名称，不抛错）
+            feature_name_of = importlib.import_module("scripts.sw_hole_features")._feature_name
+            actual_name = str(feature_name_of(feature, params.feature_name))
+            if actual_name != params.feature_name:
+                warnings.append(
+                    f"特征未能改名为 {params.feature_name!r}（可能重名），实际名称是 {actual_name!r}。")
+
         # 按模型坐标给的圆心、槽端回读圆柱面轴核对；对不上报错（特征已建，提示删除）
         checks = None
         if params.shape in ("circle", "slot"):
@@ -2946,6 +2956,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             "shape": params.shape,
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
+            **({"warnings": warnings} if warnings else {}),
             "sketch_name": str(sketch_ref),
             "depth_mm": params.depth_mm,
             "operation": "cut" if params.cut else ("midplane" if params.midplane else "boss"),
