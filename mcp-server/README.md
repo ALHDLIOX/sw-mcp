@@ -326,7 +326,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_open_document` | 打开已有 SolidWorks 文档 | 是 |
 | `solidworks_list_documents` | 列出已打开文档（标题、路径、类型、未保存、只读、是否活动、top_level：false 表示是某个已打开装配体的组件）和 `active_path` | 否 |
 | `solidworks_activate_document` | 把已打开文档切到前台并回读核对；可给完整路径或唯一的文件名（不分大小写），可选 `open_if_needed` 先打开（须给完整路径） | 是 |
-| `solidworks_add_component` | 向活动装配体添加零件/子装配体，可选固定组件 | 是 |
+| `solidworks_add_component` | 向活动装配体添加零件/子装配体，可选旋转（rot3x3，显式设变换并回读）和固定 | 是 |
 | `solidworks_set_component_fixed` | 按组件名关键字固定或浮动装配体组件，返回回读的改前改后 `fixed` | 是 |
 | `solidworks_list_components` | 列出装配体组件的名称、路径、配置、压缩/隐藏/固定状态和位置（mm、3x3 旋转） | 否 |
 | `solidworks_set_component_state` | 按精确名字改组件显隐、压缩或位置（改位置时 Unfix → 设变换 → 回读核对 → 恢复 Fixed），返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |

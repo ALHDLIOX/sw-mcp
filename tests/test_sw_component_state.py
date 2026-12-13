@@ -1,6 +1,7 @@
 """组件状态工具（issue #7）的离线测试：假 COM 对象，不连 SolidWorks。"""
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -72,6 +73,7 @@ def make_ops(drift=None, fail_apply_for=None, log=None):
         set_hidden=lambda asm, comp, hidden: setattr(comp, "Visible", 0 if hidden else 1),
         set_suppressed=lambda comp, sup: setattr(comp, "IsSuppressed", sup),
         rebuild=lambda asm: log.append(("rebuild",)),
+        delete_component=lambda asm, comp: (log.append(("delete",)), asm.comps.remove(comp)),
     )
     return ops, log
 
@@ -301,6 +303,18 @@ def test_default_set_hidden_writes_visible_without_selection():
     assert comp.Visible == cs.SW_COMPONENT_VISIBLE and asm.calls == []
 
 
+def test_default_make_transform_uses_sw_assembly_create_math_transform(monkeypatch):
+    # 真机 12-12：原默认实现直接调 CreateTransform，dynamic.Dispatch 下报 server threw an exception
+    import types
+    calls = []
+    fake = types.ModuleType("scripts.sw_assembly")
+    fake.create_math_transform = lambda sw, values: calls.append((sw, values)) or "T"
+    monkeypatch.setitem(sys.modules, "scripts.sw_assembly", fake)
+    arr = list(range(16))
+    assert cs.ComponentOps().make_transform("SW", arr) == "T"
+    assert calls == [("SW", arr)]
+
+
 def test_set_state_hidden_with_default_ops_round_trip():
     comp = FakeComponent("A<1>", fixed=True)
     comp.IsFixed = True
@@ -413,3 +427,198 @@ def test_server_set_component_fixed_payload_keys(monkeypatch):
     assert out["status"] == "ok" and out["fixed"] is True
     assert out["before"] == {"fixed": False} and out["after"] == {"fixed": True}
     assert out["component"] == {"name": "A<1>"} and out["document"] == {"type": 2}
+
+
+# ---- issue #33：add_component 的旋转 ----
+
+ROT_Z90 = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+
+
+def test_place_inserted_component_sets_and_reads_back():
+    comp = FakeComponent("A<1>", xyz_mm=(5, 5, 5))  # 插入时在包围盒中心附近
+    ops, log = make_ops()
+    out = cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [10, 20, 30], ROT_Z90)
+    assert out["xyz_mm"] == pytest.approx([10, 20, 30])
+    assert out["rot3x3"] == [0, -1, 0, 1, 0, 0, 0, 0, 1]
+    assert out["fixed"] is False
+    assert ("rebuild",) in log and not [e for e in log if e[0] == "fixed"]
+
+
+def test_place_inserted_component_fix_after():
+    comp = FakeComponent("A<1>")
+    ops, log = make_ops()
+    out = cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [1, 2, 3], ROT_Z90, fix_after=True)
+    assert out["fixed"] is True and comp.fixed is True
+    assert [e for e in log if e[0] == "fixed"] == [("fixed", True)]
+    assert [e[0] for e in log].index("apply") < log.index(("fixed", True))  # 先设变换再固定
+
+
+def test_place_inserted_component_keeps_already_fixed():
+    comp = FakeComponent("A<1>", fixed=True)  # 插入后 SolidWorks 已自动固定
+    ops, log = make_ops()
+    out = cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [1, 2, 3], ROT_Z90, fix_after=False)
+    assert out["fixed"] is True and comp.fixed is True
+    assert [e for e in log if e[0] == "fixed"] == [("fixed", False), ("fixed", True)]  # 先 Unfix 设变换，再恢复
+    assert log.index(("fixed", False)) < [e[0] for e in log].index("apply")
+
+
+def test_place_inserted_component_readback_mismatch_deletes_component():
+    comp = FakeComponent("A<1>", xyz_mm=(5, 5, 5))
+    asm = FakeAsm([comp])
+    ops, log = make_ops(drift=1e-5)
+    with pytest.raises(RuntimeError, match=r"组件 A<1> 已插入但.*旋转回读不符.*已删除该组件，可直接重试"):
+        cs.place_inserted_component(None, asm, ops, comp, [10, 20, 30], ROT_Z90)
+    assert asm.comps == [] and ("delete",) in log
+
+
+def test_place_inserted_component_fixed_failure_restores_fixed_then_deletes():
+    comp = FakeComponent("A<1>", fixed=True)
+    asm = FakeAsm([comp])
+    ops, log = make_ops(drift=1e-4)
+    with pytest.raises(RuntimeError, match="回读不符.*已删除"):
+        cs.place_inserted_component(None, asm, ops, comp, [10, 0, 0], ROT_Z90)
+    assert [e for e in log if e[0] == "fixed"] == [("fixed", False), ("fixed", True)]  # 失败也先恢复 Fixed
+    assert asm.comps == []
+
+
+def test_place_inserted_component_set_fixed_failure_deletes():
+    comp = FakeComponent("A<1>")
+    asm = FakeAsm([comp])
+    ops, _ = make_ops()
+    ops.set_fixed = lambda a, c, f: (_ for _ in ()).throw(RuntimeError("fix boom"))
+    with pytest.raises(RuntimeError, match="fix boom.*已删除"):
+        cs.place_inserted_component(None, asm, ops, comp, [1, 2, 3], ROT_Z90, fix_after=True)
+    assert asm.comps == []
+
+
+def test_place_inserted_component_delete_failure_tells_not_to_retry():
+    comp = FakeComponent("A<1>")
+    asm = FakeAsm([comp])
+    ops, _ = make_ops(drift=1e-5)
+    ops.delete_component = lambda a, c: (_ for _ in ()).throw(RuntimeError("del boom"))
+    with pytest.raises(RuntimeError, match="删除该组件也失败（del boom）.*请勿重新调用 add_component"):
+        cs.place_inserted_component(None, asm, ops, comp, [1, 2, 3], ROT_Z90)
+    ops, _ = make_ops(drift=1e-5)  # drift 只对第一次生效，换一份新的
+    ops.delete_component = lambda a, c: None  # 调用没生效
+    with pytest.raises(RuntimeError, match="删除后组件仍在装配体里"):
+        cs.place_inserted_component(None, asm, ops, comp, [1, 2, 3], ROT_Z90)
+
+
+def test_validate_rotation():
+    assert cs.validate_rotation(ROT_Z90) == [0, -1, 0, 1, 0, 0, 0, 0, 1]
+    c, s_ = math.cos(math.radians(30)), math.sin(math.radians(30))
+    cs.validate_rotation([c, s_, 0, -s_, c, 0, 0, 0, 1])
+    with pytest.raises(ValueError, match="正交"):
+        cs.validate_rotation([0.7071, 0.7071, 0, -0.7071, 0.7071, 0, 0, 0, 1])  # 取整值
+    with pytest.raises(ValueError, match="行列式"):
+        cs.validate_rotation([1, 0, 0, 0, 1, 0, 0, 0, -1])  # 镜像
+    with pytest.raises(ValueError, match="正交"):
+        cs.validate_rotation([2, 0, 0, 0, 1, 0, 0, 0, 1])
+    with pytest.raises(ValueError, match="非有限"):
+        cs.validate_rotation([float("nan")] + [0] * 8)
+
+
+def test_place_inserted_component_rejects_bad_input():
+    comp = FakeComponent("A<1>")
+    ops, _ = make_ops()
+    with pytest.raises(ValueError, match="rot3x3"):
+        cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [0, 0, 0], [1, 0, 0])
+    with pytest.raises(ValueError, match="xyz_mm"):
+        cs.place_inserted_component(None, FakeAsm([comp]), ops, comp, [0, 0], ROT_Z90)
+    sup = FakeComponent("B<1>", suppressed=True)
+    asm = FakeAsm([sup])
+    with pytest.raises(RuntimeError, match="压缩.*已删除"):
+        cs.place_inserted_component(None, asm, ops, sup, [0, 0, 0], ROT_Z90)
+    assert asm.comps == []
+
+
+def _patch_add_tool(monkeypatch, comp, calls):
+    import server
+
+    asm = FakeAsm([comp])
+    monkeypatch.setattr(server, "_active_assembly_required", lambda: (object(), asm))
+    monkeypatch.setattr(server, "assembly_add_component", lambda *a, **k: comp, raising=False)
+    monkeypatch.setattr(server, "resolve_component", lambda c: None, raising=False)
+    monkeypatch.setattr(server, "mm", lambda v: v / 1000.0, raising=False)
+    monkeypatch.setattr(server, "assembly_create_math_transform", lambda sw, v: None, raising=False)
+    monkeypatch.setattr(server, "get_components", lambda a: a.comps, raising=False)
+    monkeypatch.setattr(server, "_component_summary", lambda c: {"name": c.Name2}, raising=False)
+    monkeypatch.setattr(server, "_model_summary", lambda a: {}, raising=False)
+    monkeypatch.setattr(server, "_set_component_fixed", lambda a, c, fixed=True: calls.append(fixed) or True)
+    monkeypatch.setattr(server, "_run_locked", lambda op, fmt: op())
+    return server
+
+
+def test_add_component_tool_without_rotation_is_unchanged(monkeypatch, tmp_path):
+    part = tmp_path / "p.SLDPRT"
+    part.write_text("x")
+    comp, calls = FakeComponent("A<1>"), []
+    server = _patch_add_tool(monkeypatch, comp, calls)
+    called = []
+    monkeypatch.setattr(sw_component_state_mod(), "place_inserted_component", lambda *a, **k: called.append(1))
+    out = server.solidworks_add_component(server.SolidWorksAddComponentInput(path=str(part), fix_component=True))
+    assert out["transform"] is None and out["fixed"] is True and calls == [True] and not called
+
+
+def sw_component_state_mod():
+    import server
+
+    return server.sw_component_state
+
+
+def test_add_component_tool_with_rotation_reads_back(monkeypatch, tmp_path):
+    part = tmp_path / "p.SLDPRT"
+    part.write_text("x")
+    comp, calls = FakeComponent("A<1>", xyz_mm=(5, 5, 5)), []
+    server = _patch_add_tool(monkeypatch, comp, calls)
+    ops, _ = make_ops()
+    monkeypatch.setattr(server.sw_component_state, "ComponentOps", lambda **k: ops)
+    out = server.solidworks_add_component(server.SolidWorksAddComponentInput(
+        path=str(part), x_mm=10, y_mm=20, z_mm=30, rot3x3=[0, -1, 0, 1, 0, 0, 0, 0, 1], fix_component=True))
+    assert out["transform"]["xyz_mm"] == pytest.approx([10, 20, 30])
+    assert out["transform"]["rot3x3"] == [0, -1, 0, 1, 0, 0, 0, 0, 1]
+    assert out["fixed"] is True and comp.fixed is True and calls == []  # 走 ComponentOps，不走旧的固定函数
+    with pytest.raises(ValueError):
+        server.SolidWorksAddComponentInput(path=str(part), rot3x3=[1, 0, 0])
+
+
+def test_place_inserted_component_fix_uses_empty_dispatch_not_none(monkeypatch):
+    """旋转路径的 Fix 走默认 set_fixed → _select_component：Select4 的 SelectData 必须是空 Dispatch，不是 None。"""
+    from tests.fakes import FakeVariant
+    monkeypatch.setattr(cs, "_empty_dispatch", lambda: FakeVariant("VT_DISPATCH", None))
+    comp = SelectableComponent("A<1>")
+    comp.fixed = False
+    asm = StrictAsm([comp])
+    asm.FixComponent = lambda: comp.__setattr__("fixed", True)
+    ops, _ = make_ops()
+    ops.set_fixed = cs.ComponentOps().set_fixed  # 用默认实现，别用假的
+    out = cs.place_inserted_component(None, asm, ops, comp, [10, 20, 30], ROT_Z90, fix_after=True)
+    assert out["fixed"] is True
+    assert len(comp.data) == 1 and comp.data[0] is not None and isinstance(comp.data[0], FakeVariant)
+
+def test_add_component_tool_rejects_bad_rotation_before_inserting(monkeypatch, tmp_path):
+    part = tmp_path / "p.SLDPRT"
+    part.write_text("x")
+    comp, calls = FakeComponent("A<1>"), []
+    server = _patch_add_tool(monkeypatch, comp, calls)
+    inserted = []
+    monkeypatch.setattr(server, "assembly_add_component", lambda *a, **k: inserted.append(1) or comp, raising=False)
+    for bad in ([0.7071, 0.7071, 0, -0.7071, 0.7071, 0, 0, 0, 1], [1, 0, 0, 0, 1, 0, 0, 0, -1]):
+        with pytest.raises(ValueError):
+            server.solidworks_add_component(server.SolidWorksAddComponentInput(path=str(part), rot3x3=bad))
+    assert inserted == []
+
+
+def test_add_component_tool_transform_failure_deletes_component(monkeypatch, tmp_path):
+    part = tmp_path / "p.SLDPRT"
+    part.write_text("x")
+    comp, calls = FakeComponent("A<1>", xyz_mm=(5, 5, 5)), []
+    server = _patch_add_tool(monkeypatch, comp, calls)
+    ops, _ = make_ops(drift=1e-5)
+    monkeypatch.setattr(server.sw_component_state, "ComponentOps", lambda **k: ops)
+    asm = FakeAsm([comp])
+    monkeypatch.setattr(server, "_active_assembly_required", lambda: (object(), asm))
+    with pytest.raises(RuntimeError, match="已删除该组件"):
+        server.solidworks_add_component(server.SolidWorksAddComponentInput(
+            path=str(part), rot3x3=[0, -1, 0, 1, 0, 0, 0, 0, 1]))
+    assert asm.comps == []
