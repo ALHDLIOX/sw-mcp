@@ -34,7 +34,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，78 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，79 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -47,7 +47,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 78 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 79 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -62,6 +62,26 @@ python mcp-server\server.py
 | `SW_AUTO_INSTALL_DEPENDENCIES` | `on` | 设置 `off` 禁止基础 COM 预检和桌面执行器自动安装依赖 |
 
 `solidworks_lookup_api` 支持 `interface` + `member` 或自然语言 `task`，按目标版本查证本机类型库、API Help 和官方文档；直读失败且无缓存时使用匿名 Parallel，仅发送公开版本、接口、成员及官方链接。默认按需自动配置依赖，MCP 注解因此标记为可能修改环境；`auto_install=false` 禁用安装，`offline=true` 禁用联网和安装。服务端会按参数区分副作用，用户配置的服务端审批模式仍然生效。结果区分版本证据、来源和获取时间，不能代替真机验证。多个目标无法确定时不会猜测或启动 SolidWorks。`solidworks_connect` 支持可选 `version` 年份并检查实际连接版本。
+
+### 重启 SolidWorks
+
+`solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值，再强杀 `SLDWORKS.exe`、重新启动（不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档、读不出是否未存盘的文档、或有进程但读不到文档列表（COM 不可达，无法确认有没有未存盘修改）时，没传 `force=true` 一律拒绝。手动重启只处理和服务同会话的 `SLDWORKS.exe`，别的会话里的实例在返回的 `untouched_pids` 里列出、不会被碰；文档清单只覆盖 ROT 里的那一个实例，同会话还有其它实例时，它们按“读不到”处理，同样需要 `force=true`。
+
+`solidworks_connect` 和 `solidworks_health_check(start_solidworks=true)` 遇到 `SW_INSTANCE_NOT_READY` 时，**只有拿到卡死证据才自动重启**，结果里写明“已自动重启”和原因。条件全部满足才杀：
+
+- 只处理和 MCP 服务同一 Windows 会话的 `SLDWORKS.exe`；
+- 探测 15 秒（不沿用调用方的 `wait_seconds`）内 `GetActiveObject` 始终取不到，取到则报错不杀；
+- 进程已超过 120 秒加载保护期，且主窗口持续无响应（`IsHungAppWindow`）或始终没有主窗口；
+- 探测期内进程 CPU 时间几乎不增长（增长超过 1 秒说明在重建或打开文件，不算卡死；CPU 时间读不到时同样不杀）。
+
+不满足时照旧报 `SW_INSTANCE_NOT_READY`，信息里写明没重启的原因（权限级别/会话不同导致 ROT 看不见、仍在加载、窗口可响应等），不占频率额度。另外：同一服务进程 10 分钟内自动重启最多 1 次，超过报 `SW_RESTART_RATE_LIMITED`；`SW_MCP_AUTO_RESTART=0` 关闭；进程不存在时 `connect` 照旧直接启动，不算重启。杀进程时读不到未存盘列表，照常重启并在日志里写明。如果根因其实是“COM 启动的实例不在 ROT 里”，此时主窗口响应正常，自动路径按设计不会重启，需要手动调用 `solidworks_restart`。
+
+重启日志除返回值外，追加写入 `SW_MCP_RESTART_LOG`（默认 `%TEMP%\sw-mcp-restart.log`）。
+
+新实例不能是 MCP 服务的子进程，否则重启或停止 `sw-mcp-http` 计划任务时会被任务的 Job 一并杀掉。两种启动方式：
+
+- 默认：`CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS` 运行 `cmd /c start "" "<SLDWORKS.exe>"`（路径全程加引号）。Job 不允许 breakaway 时报 `SW_RESTART_BREAKAWAY_DENIED`，不会静默留在 Job 里。
+- 设置 `SW_MCP_RESTART_TASK=<任务名>`：改用 `schtasks /Run /TN <任务名>` 启动一个预先建好的任务。建任务示例（管理员，用户和路径按实际改）：`schtasks /Create /TN sw-mcp-launch-sw /TR "\"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\SLDWORKS.exe\"" /SC ONCE /ST 00:00 /IT /RU <登录用户> /F`。
 
 ### 任务授权和可选逐次审批
 
@@ -128,7 +148,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-78 个工具全部可见。
+79 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -180,7 +200,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 78 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 79 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -299,13 +319,14 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `cadstudio_create_ocp_loft` | 从白名单封闭截面生成真实直纹 Loft STEP/BREP/STL，并重开验证 B-Rep | 否 |
 | `cadstudio_create_ocp_surface` | 从严格 JSON 生成平滑 Loft、直线/圆弧 Sweep、闭壳 Knit 或开放面 Thicken，并返回连续性采样证据 | 否 |
 | `solidworks_health_check` | 检查 Python 依赖、SolidWorks 检测、Motion 类型库和可选实时连接；连接时附带顶层/全部文档数、文档预算和进程私有内存 | 否 |
-| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要 | 否 |
+| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要；`SW_INSTANCE_NOT_READY` 且有卡死证据时自动重启，见下方“重启 SolidWorks” | 是，可能自动强杀进程 |
+| `solidworks_restart` | 强杀 SLDWORKS.exe 后普通方式重新启动并等 COM 注册，返回新 PID、内存和耗时；需 `confirm=true`，有未存盘或读不到文档时需 `force=true` | 是，未存盘修改会丢失 |
 | `solidworks_new_document` | 新建零件/装配体/工程图 | 是 |
 | `solidworks_create_basic_part` | 创建基础盒体/圆柱零件，可保存并设置文档颜色 | 是 |
 | `solidworks_open_document` | 打开已有 SolidWorks 文档 | 是 |
 | `solidworks_list_documents` | 列出已打开文档（标题、路径、类型、未保存、只读、是否活动、top_level：false 表示是某个已打开装配体的组件）和 `active_path` | 否 |
 | `solidworks_activate_document` | 把已打开文档切到前台并回读核对；可给完整路径或唯一的文件名（不分大小写），可选 `open_if_needed` 先打开（须给完整路径） | 是 |
-| `solidworks_add_component` | 向活动装配体添加零件/子装配体，可选固定组件 | 是 |
+| `solidworks_add_component` | 向活动装配体添加零件/子装配体，可选旋转（rot3x3，显式设变换并回读）和固定 | 是 |
 | `solidworks_set_component_fixed` | 按组件名关键字固定或浮动装配体组件，返回回读的改前改后 `fixed` | 是 |
 | `solidworks_list_components` | 列出装配体组件的名称、路径、配置、压缩/隐藏/固定状态和位置（mm、3x3 旋转） | 否 |
 | `solidworks_set_component_state` | 按精确名字改组件显隐、压缩或位置（改位置时 Unfix → 设变换 → 回读核对 → 恢复 Fixed），返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |

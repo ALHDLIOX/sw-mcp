@@ -176,6 +176,7 @@ def _load_automation_modules() -> None:
         "SW_MATE_COINCIDENT": assembly.SW_MATE_COINCIDENT,
         "SW_MATE_DISTANCE": assembly.SW_MATE_DISTANCE,
         "assembly_add_component": assembly.add_component,
+        "assembly_create_math_transform": assembly.create_math_transform,
         "add_concentric_mate_by_cylinders": assembly.add_concentric_mate_by_cylinders,
         "add_mate5_checked": assembly.add_mate5_checked,
         "collect_mate_feature_summary": assembly.collect_mate_feature_summary,
@@ -307,6 +308,18 @@ class SolidWorksConnectInput(BaseInput):
     visible: bool = Field(default=True, description="Whether a newly started SolidWorks instance should be visible.")
     wait_seconds: int = Field(default=5, ge=0, le=60, description="Seconds to wait after starting SolidWorks.")
     version: Optional[int] = Field(default=None, ge=2010, le=2035, description="Optional target SolidWorks year; reject a different connected version.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SolidWorksRestartInput(BaseInput):
+    """Input for killing and restarting SolidWorks."""
+
+    confirm: bool = Field(default=False, description="Must be true: restart force-kills SLDWORKS.exe and loses unsaved changes.")
+    force: bool = Field(default=False, description="Restart even when open documents have unsaved changes, or when the open documents cannot be read (COM unreachable) so unsaved changes cannot be ruled out.")
+    start_timeout_seconds: Optional[float] = Field(
+        default=None, gt=0.0, le=600.0,
+        description="Seconds to wait for the new instance to register with COM; default SW_MCP_RESTART_TIMEOUT or 120.",
+    )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -932,11 +945,24 @@ class SolidWorksAddComponentInput(BaseInput):
     """Input for adding a component to the active assembly."""
 
     path: str = Field(..., min_length=1, description="Absolute path to .SLDPRT or .SLDASM component.")
-    x_mm: float = Field(default=0.0, description="Insertion X coordinate in mm.")
-    y_mm: float = Field(default=0.0, description="Insertion Y coordinate in mm.")
-    z_mm: float = Field(default=0.0, description="Insertion Z coordinate in mm.")
+    x_mm: float = Field(default=0.0, description=(
+        "Insertion X in mm. Without rot3x3 this is where AddComponent5 puts the part's bounding-box center; "
+        "with rot3x3 it is the part ORIGIN in assembly coords (for origin placement without rotation, pass identity rot3x3)."))
+    y_mm: float = Field(default=0.0, description="Insertion Y in mm (same meaning as x_mm).")
+    z_mm: float = Field(default=0.0, description="Insertion Z in mm (same meaning as x_mm).")
     config_name: str = Field(default="", description="Optional component configuration name.")
-    fix_component: bool = Field(default=False, description="Fix the inserted component in the assembly.")
+    fix_component: bool = Field(default=False, description=(
+        "Fix the inserted component. False means 'do not fix additionally': a component SolidWorks already "
+        "fixed on insertion (e.g. the first one) stays fixed."))
+    rot3x3: Optional[list[float]] = Field(
+        default=None, min_length=9, max_length=9,
+        description=(
+            "Optional rotation, same convention as list_components rot3x3 (SolidWorks ArrayData[0:9], "
+            "row i = component axis i in assembly coords). Must be orthonormal with determinant +1 "
+            "(1e-6) - give exact values, rounded ones like 0.7071 are rejected BEFORE insertion. When given, "
+            "x/y/z_mm is the part ORIGIN in assembly coords (not the bbox center): the transform is set "
+            "explicitly after insertion and read back (1e-3 mm, 1e-6); on failure the inserted component is "
+            "deleted. Omitted = old behavior (AddComponent5 position, no explicit transform)."))
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
     @field_validator("path")
@@ -944,6 +970,13 @@ class SolidWorksAddComponentInput(BaseInput):
     def component_path_must_exist(cls, value: str) -> str:
         if not Path(os.path.expandvars(value)).expanduser().exists():
             raise ValueError(f"File does not exist: {value}")
+        return value
+
+    @field_validator("rot3x3")
+    @classmethod
+    def rotation_must_be_proper(cls, value):
+        if value is not None:
+            sw_component_state.validate_rotation(value)  # 插入前拒绝，避免留下半成品组件
         return value
 
 
@@ -1598,6 +1631,8 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
                 "reverse_direction=true after confirming the geometry. Record the SolidWorks revision and a copy "
                 "of the reproduction part; do not automatically retry."
             )
+        if isinstance(getattr(exc, "details", None), dict) and exc.details:
+            payload["details"] = exc.details
         if hasattr(exc, "warnings") and hasattr(exc, "error_code"):
             payload["file_load_errors"] = exc.error_code
             payload["file_load_warnings"] = exc.warnings
@@ -1606,7 +1641,7 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
                 "The feature was built but its read-back axis misses the requested model-space point. Inspect it, "
                 "delete it with solidworks_delete_feature, then retry with corrected coordinates; do not automatically retry."
             )
-        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL"}:
+        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_RESTART_RATE_LIMITED"}:
             payload["status"] = "blocked"
     return _result(payload, response_format)
 
@@ -2085,6 +2120,41 @@ def cadstudio_create_ocp_surface(params: CadStudioOcpSurfaceInput) -> str:
     return _run_locked(op, params.response_format, load_automation=False)
 
 
+def _connect_with_auto_restart(**kwargs):
+    """connect_solidworks；进程在而 COM 不可达（SW_INSTANCE_NOT_READY）时自动重启后再连一次。
+
+    返回 ((sw, model), 自动重启信息或 None)。SW_MCP_AUTO_RESTART=0 可关闭。
+    """
+    from scripts.sw_restart import connect_with_auto_restart
+
+    def connect():
+        _lock_state["operation"] = "solidworks_connect（可能正在自动重启 SolidWorks，最长约 3 分钟）"
+        return connect_solidworks(**kwargs)
+
+    result, info = connect_with_auto_restart(connect, platform=_restart_platform())
+    if info:
+        _forget_restarted_instance()
+    return result, info
+
+
+def _restart_platform():
+    """重启用的系统调用集合；内存读取复用本文件的 _process_private_mb。"""
+    from scripts.sw_restart import Platform
+
+    return Platform(memory_mb=_process_private_mb)
+
+
+def _forget_restarted_instance() -> None:
+    """重启后旧实例的 COM 代理和草图缓存都已失效，立即清掉。"""
+    connect = sys.modules.get("scripts.sw_connect")  # 没加载过就没有缓存，不为清缓存去导入 COM 依赖
+    try:
+        if connect is not None:
+            connect._connection_state.application = None
+            clear_sketch_selection_cache()
+    except Exception:
+        pass
+
+
 @mcp.tool(
     name="solidworks_connect",
     title="Connect to SolidWorks",
@@ -2102,7 +2172,7 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
         kwargs = {"wait_seconds": params.wait_seconds, "visible": params.visible}
         if params.version is not None:
             kwargs["version"] = params.version
-        sw, model = connect_solidworks(**kwargs)
+        (sw, model), auto_restart = _connect_with_auto_restart(**kwargs)
         try:
             process_id = int(get_com_member(sw, "GetProcessID"))
             if process_id <= 0:
@@ -2114,15 +2184,46 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
             year = int(revision.split(".", 1)[0]) + 1992
         except (ValueError, IndexError):
             year = None
-        return {
+        payload = {
             "status": "ok",
             "revision": revision,
             "year": year,
             "process_id": process_id,
             "active_document": _model_summary(model) if model else None,
         }
+        if auto_restart:
+            payload["auto_restarted"] = True
+            payload["message"] = auto_restart["message"]
+            payload["auto_restart"] = auto_restart
+        return payload
 
     return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_restart",
+    title="Restart SolidWorks",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()) -> str:
+    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses without force=true when documents are unsaved or unreadable."""
+
+    def op():
+        from scripts.sw_restart import restart_solidworks
+
+        _lock_state["operation"] = f"solidworks_restart（重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+        result = restart_solidworks(confirm=params.confirm, force=params.force, reason="solidworks_restart 调用",
+                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform())
+        if result.get("restarted"):
+            _forget_restarted_instance()
+        return result
+
+    return _run_locked(op, params.response_format, load_automation=False)
 
 
 @mcp.tool(
@@ -2221,7 +2322,9 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
             checks["motion_type_library_ready"] = False
         if params.start_solidworks and not missing:
             _load_automation_modules()
-            sw, model = connect_solidworks(wait_seconds=1)
+            (sw, model), auto_restart = _connect_with_auto_restart(wait_seconds=1)
+            if auto_restart:
+                checks["auto_restart"] = auto_restart
             checks["solidworks_revision"] = get_com_member(sw, "RevisionNumber")
             checks["active_document"] = _model_summary(model) if model else None
             try:
@@ -2241,6 +2344,8 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
             issues.append("SolidWorks COM registration or installation was not detected.")
         if params.check_motion_type_library and not checks.get("motion_type_library_ready"):
             issues.append("Motion Study type library was not found; rotary motor tools may fail.")
+        if checks.get("auto_restart"):
+            issues.append(checks["auto_restart"]["message"])
         return {
             "status": "ok" if not issues else "warning",
             "checks": checks,
@@ -3279,7 +3384,7 @@ def solidworks_activate_document(params: SolidWorksActivateDocumentInput) -> str
     },
 )
 def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
-    """Add an existing part/subassembly to the active assembly, optionally fixing it."""
+    """Add an existing part/subassembly to the active assembly, optionally rotated (rot3x3) and fixed."""
 
     def op():
         sw, asm = _active_assembly_required()
@@ -3296,12 +3401,20 @@ def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
             raise RuntimeError(f"AddComponent4 failed: {params.path}")
         resolve_component(component)
         fixed = None
-        if params.fix_component:
+        transform = None
+        if params.rot3x3 is not None:
+            ops = sw_component_state.ComponentOps(make_transform=assembly_create_math_transform)
+            transform = sw_component_state.place_inserted_component(
+                sw, asm, ops, component, [params.x_mm, params.y_mm, params.z_mm], params.rot3x3,
+                fix_after=params.fix_component)
+            fixed = transform["fixed"]
+        elif params.fix_component:
             fixed = _set_component_fixed(asm, component, fixed=True)
         return {
             "status": "ok",
             "component": _component_summary(component),
             "fixed": fixed,
+            "transform": transform,
             "component_count": len(get_components(asm)),
             "document": _model_summary(asm),
         }
