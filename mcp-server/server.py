@@ -56,6 +56,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
+from scripts import sw_documents  # noqa: E402
+from scripts import sw_feature_tree  # noqa: E402
 from scripts import sw_ref_plane  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
 from document_identity import has_bound_document, verify_bound_document  # noqa: E402
@@ -4423,6 +4425,51 @@ def solidworks_validate_motion_study(params: SolidWorksMotionValidationInput = S
             "motion": audit,
             "document": _model_summary(asm),
         }
+
+    return _run_locked(op, params.response_format)
+
+
+class SolidWorksInspectFeaturesInput(BaseInput):
+    """Input for the read-only feature tree / sketch / file dependency query."""
+
+    document_path: Optional[str] = Field(
+        default=None, max_length=1024,
+        description="Full path (or unique file name) of an already-open part or assembly; omitted = active document (never opens or activates).")
+    include: list[Literal["features", "sketches", "dependencies"]] = Field(
+        default_factory=lambda: ["features"], min_length=1, max_length=3,
+        description="What to read: features (tree order, type, suppressed, parents/children), sketches (plane or face, segment count, fully defined), dependencies (referenced files, missing ones flagged).")
+    max_features: int = Field(
+        default=500, ge=1, le=5000,
+        description="Max top-level features scanned (also bounds sketches); beyond it truncated=true. Assembly components are not expanded.")
+    traverse_dependencies: bool = Field(
+        default=False, description="dependencies only: true = include nested references, false = direct references.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+def _inspect_features_target(params):
+    """Resolve the document to read; under a bound document only the bound active one is allowed."""
+    if has_bound_document() or not params.document_path:
+        sw, active = _active_model_required()
+        if params.document_path and sw_documents.find_open_document([active], params.document_path) is None:
+            raise RuntimeError("已绑定文档时 document_path 必须是当前激活的文档。")
+        return sw, sw_feature_tree.resolve_target(sw, active, None)
+    sw, _model = connect_solidworks(wait_seconds=1)
+    return sw, sw_feature_tree.resolve_target(sw, None, params.document_path)
+
+
+@mcp.tool(
+    name="solidworks_inspect_features",
+    title="Inspect Feature Tree, Sketches And File Dependencies",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_inspect_features(params: SolidWorksInspectFeaturesInput = SolidWorksInspectFeaturesInput()) -> str:
+    """Read-only: feature tree (name/type/suppressed/parents/children), sketches (plane or face with source, segments, fully defined) and file dependencies (missing flagged) of a part or assembly; top-level features only (no sub-features such as mates under a mate group); never opens, activates, edits or saves."""
+
+    def op():
+        sw, model = _inspect_features_target(params)
+        result = sw_feature_tree.inspect_features(
+            sw, model, list(dict.fromkeys(params.include)), params.max_features, params.traverse_dependencies)
+        return {"status": "ok", **result, "document": _model_summary(model)}
 
     return _run_locked(op, params.response_format)
 
