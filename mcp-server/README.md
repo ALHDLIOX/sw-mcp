@@ -58,6 +58,8 @@ python mcp-server\server.py
 | `SW_MCP_APPROVAL` | `auto` | `auto`：发现模式用 `task`、完整模式用 `client`；`task`：信任客户端的任务授权，不逐次确认；`server`：本地逐次审批账本；`client`：交给客户端逐工具审批，仅允许完整模式；`elicit`：走 MCP elicitation（可能被 agent 自动应答）；`off`：关闭服务端审批 |
 | `SW_MCP_APPROVAL_DIR` | `%LOCALAPPDATA%\SolidWorksMCP\approvals` | 审批账本目录 |
 | `SW_API_LOOKUP_NETWORK` | `on` | 设置 `off` 禁止本项目 API 查证访问官方文档；不控制客户端自己的搜索 |
+| `SW_MCP_PROBE_TIMEOUT` | `12` | 连接前探活超时秒数；已注册的 SolidWorks 超过它没响应就报 `SW_INSTANCE_NOT_RESPONDING`；`0` 关闭探活 |
+| `SW_MCP_HUNG_RESTART_SECONDS` | `300` | 已注册（ROT 里能看到）的实例卡死时，卡死证据要持续这么久才自动重启；`0` 表示首次判定就重启 |
 | `SW_API_LOOKUP_AUTO_INSTALL` | `on` | 设置 `off` 禁止 API 查证自动安装依赖和恢复帮助文件 |
 | `SW_AUTO_INSTALL_DEPENDENCIES` | `on` | 设置 `off` 禁止基础 COM 预检和桌面执行器自动安装依赖 |
 
@@ -75,6 +77,8 @@ python mcp-server\server.py
 - 探测期内进程 CPU 时间几乎不增长（增长超过 1 秒说明在重建或打开文件，不算卡死；CPU 时间读不到时同样不杀）。
 
 不满足时照旧报 `SW_INSTANCE_NOT_READY`，信息里写明没重启的原因（权限级别/会话不同导致 ROT 看不见、仍在加载、窗口可响应等），不占频率额度。另外：同一服务进程 10 分钟内自动重启最多 1 次，超过报 `SW_RESTART_RATE_LIMITED`；`SW_MCP_AUTO_RESTART=0` 关闭；进程不存在时 `connect` 照旧直接启动，不算重启。杀进程时读不到未存盘列表，照常重启并在日志里写明。如果根因其实是“COM 启动的实例不在 ROT 里”，此时主窗口响应正常，自动路径按设计不会重启，需要手动调用 `solidworks_restart`。
+
+**已注册但卡死的实例**：每次连接检查（所有工具开头的 `connect_solidworks`，包括缓存的连接）先在一个后台探活线程里取实例并读 `RevisionNumber`，只等 `SW_MCP_PROBE_TIMEOUT`（默认 12 秒：正常是毫秒级，重建/打开大文件可能忙十几秒，又要短于客户端常见的 60 秒超时），超时报 `SW_INSTANCE_NOT_RESPONDING`，不再无限阻塞、不再占着全局锁。探活线程全进程只有一个；它卡在调用里时，后续调用发现那次已卡满超时就立即失败，调用返回后自动恢复。`solidworks_connect` 和 `solidworks_health_check(start_solidworks=true)` 遇到它走和上面同一套卡死证据（探测期内探活始终没恢复，其余条件相同），但已注册的实例很可能正有人在用，所以更谨慎：**证据满足也先只报 `SW_INSTANCE_NOT_RESPONDING`，不立即杀**；从第一次判定卡死起，后续每次检查都连续满足证据达 `SW_MCP_HUNG_RESTART_SECONDS`（默认 300 秒）才自动重启，仍受 `SW_MCP_AUTO_RESTART` 和 10 分钟限频约束。期间只要有一次探活成功（任何工具调用都算）、主窗口有响应、CPU 在涨或取不到进程，计时清零。**计时只在有工具调用进来时推进，没有后台定时器去主动杀进程**：卡死后没有调用就不会有任何动作，所以要在 5 分钟之后的某次调用里才会重启。COM 连不上（`SW_INSTANCE_NOT_READY`）仍按 #48 原逻辑，不受这个时间约束。证据不足（CPU 在涨、窗口能响应、进程太新）只返回错误，不杀。重启前读文档清单也走探活线程：卡死时读不到，照上面的规矩仍重启；读得到说明已恢复，不杀。其它工具遇到它只返回错误（`status: blocked`），建议稍后重试、`solidworks_recover` 查弹框，确认已卡死且无未存盘文档后手动 `solidworks_restart`；手动重启在探活开着时同样经探活线程读清单，卡死读不到就按“读不到”处理，需要 `force=true` 才杀，不会在服务线程上无限阻塞。卡住的探活已满超时时，新调用先给 1 秒宽限，期间它返回了（例如弹框刚被关掉）就重新真探一次，否则才快速失败。
 
 重启日志除返回值外，追加写入 `SW_MCP_RESTART_LOG`（默认 `%TEMP%\sw-mcp-restart.log`）。
 
@@ -319,7 +323,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `cadstudio_create_ocp_loft` | 从白名单封闭截面生成真实直纹 Loft STEP/BREP/STL，并重开验证 B-Rep | 否 |
 | `cadstudio_create_ocp_surface` | 从严格 JSON 生成平滑 Loft、直线/圆弧 Sweep、闭壳 Knit 或开放面 Thicken，并返回连续性采样证据 | 否 |
 | `solidworks_health_check` | 检查 Python 依赖、SolidWorks 检测、Motion 类型库和可选实时连接；连接时附带顶层/全部文档数、文档预算和进程私有内存 | 否 |
-| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要；`SW_INSTANCE_NOT_READY` 且有卡死证据时自动重启，见下方“重启 SolidWorks” | 是，可能自动强杀进程 |
+| `solidworks_connect` | 连接/启动 SolidWorks 并返回活动文档摘要；`SW_INSTANCE_NOT_READY` / `SW_INSTANCE_NOT_RESPONDING` 且有卡死证据时自动重启，见下方“重启 SolidWorks” | 是，可能自动强杀进程 |
 | `solidworks_restart` | 强杀 SLDWORKS.exe 后普通方式重新启动并等 COM 注册，返回新 PID、内存和耗时；需 `confirm=true`，有未存盘或读不到文档时需 `force=true` | 是，未存盘修改会丢失 |
 | `solidworks_new_document` | 新建零件/装配体/工程图 | 是 |
 | `solidworks_create_basic_part` | 创建基础盒体/圆柱零件，可保存并设置文档颜色 | 是 |
