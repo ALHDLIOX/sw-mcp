@@ -36,9 +36,10 @@ STEP_EXTENSIONS = (".step", ".stp")
 # swCreateFeatureBodyOpts_e.swCreateFeatureBodyCheck
 SW_CREATE_FEATURE_BODY_CHECK = 1
 
-# 导入实体特征的 GetTypeName2。真机待验证：318 上 Imported1 的实际类型名；
+# 导入实体特征的 GetTypeName2。318 实测（SW 2024 SP5）：打开 STEP 再另存的零件，导入特征叫
+# “<文件名>.step<1>”、类型 MBimport；其余几个是旧版本或 CreateFeatureFromBody3 可能给的类型名。
 # 对不上时工具会拒绝并在错误里列出实际类型，不会误删。
-IMPORTED_FEATURE_TYPES = frozenset({"BaseBody", "ImportedBody", "Imported", "ImportedSolid"})
+IMPORTED_FEATURE_TYPES = frozenset({"MBimport", "BaseBody", "ImportedBody", "Imported", "ImportedSolid"})
 # 不算建模特征的系统节点（与 sw_edit._FOLDER_TYPES 同源；标准基准面另按名字放行）
 BENIGN_FEATURE_TYPES = frozenset({
     "FavoriteFolder", "HistoryFolder", "SelectionSetFolder", "SensorFolder", "DocsFolder",

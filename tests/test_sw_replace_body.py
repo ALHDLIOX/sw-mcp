@@ -281,6 +281,14 @@ def test_replaces_single_imported_feature_and_reads_back(tmp_path):
     assert result["parent"] is None
 
 
+def test_step_import_feature_type_mbimport_is_accepted(tmp_path):
+    # 318 实测：SW 2024 打开 STEP 另存的零件，导入特征名 "xxx.step<1>"、类型 MBimport
+    features = default_features()[:5] + [FakeFeature("p58_v1.step<1>", "MBimport")]
+    result = Rig(tmp_path, features=features).run()
+    assert result["status"] == "ok"
+    assert result["replaced_feature"] == "p58_v1.step<1>"
+
+
 def test_custom_backup_dir_and_existing_backup_not_overwritten(tmp_path):
     target = tmp_path / "bk"
     first = Rig(tmp_path).run(backup_dir=str(target))
