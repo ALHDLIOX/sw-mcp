@@ -5,6 +5,8 @@ import contextlib
 import json
 import os
 import sys
+import threading
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -198,17 +200,45 @@ def test_close_and_verify_reports_collateral_closes():
 
 # ---- 跨进程锁、状态文件时效、遗留恢复失败 ------------------------------------
 
+def _test_lock(path, timeout):
+    # Windows 走命名 Mutex：用本测试专用的名字，别和 318 上正在跑的服务撞；其它平台走锁文件
+    name = f"Local\\sw-mcp-test-{uuid.uuid4().hex}"
+    return lambda: sb.ImportLock(name=name, path=path, timeout=timeout)
+
+
+@contextlib.contextmanager
+def _held_elsewhere(make_lock):
+    """在另一个线程里持锁（模拟另一个进程）：Windows 的 Mutex 在同一线程里可重入，同线程测不出互斥。"""
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with make_lock():
+            entered.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert entered.wait(10)
+    try:
+        yield
+    finally:
+        release.set()
+        thread.join(10)
+
+
 def test_import_lock_blocks_a_second_holder_and_releases(tmp_path):
     path = str(tmp_path / "lock")
-    with sb.ImportLock(path=path, timeout=0.2):
+    make = _test_lock(path, 0.2)
+    with _held_elsewhere(make):
         with pytest.raises(sb.StepBodiesError, match="另一个导入正在进行"):
-            with sb.ImportLock(path=path, timeout=0.2):
+            with make():
                 pass
-    with sb.ImportLock(path=path, timeout=0.2):  # 释放后可以再拿
+    with make():  # 释放后可以再拿
         pass
     assert not os.path.exists(path)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows 走命名 Mutex，前任异常退出由系统交还（WAIT_ABANDONED），没有锁文件")
 def test_import_lock_clears_a_stale_lock_from_a_dead_process(tmp_path):
     path = tmp_path / "lock"
     path.write_text("999999999")  # 不存在的进程号
@@ -219,10 +249,10 @@ def test_import_lock_clears_a_stale_lock_from_a_dead_process(tmp_path):
 def test_busy_lock_leaves_options_and_state_untouched(tmp_path):
     prefs = {691: True, 220: False, 579: 7}
     state = tmp_path / "state.json"
-    path = str(tmp_path / "lock")
-    ops = fake_option_ops(prefs, state, lock=lambda: sb.ImportLock(path=path, timeout=0.1))
+    make = _test_lock(str(tmp_path / "lock"), 0.1)
+    ops = fake_option_ops(prefs, state, lock=make)
     loaded = []
-    with sb.ImportLock(path=path, timeout=0.1):  # 另一个进程正在导入
+    with _held_elsewhere(make):  # 另一个进程正在导入
         with pytest.raises(sb.StepBodiesError, match="另一个导入正在进行"):
             sb.load_step_with_options(None, "x.step", ops, False, {}, load=lambda sw, p: loaded.append(p))
     assert loaded == [] and prefs == {691: True, 220: False, 579: 7} and not state.exists()

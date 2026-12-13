@@ -157,7 +157,7 @@ class Rig:
             return False
         if self.save_as_fails:
             if self.partial_file:
-                Path(path).write_text("半截")
+                Path(path).write_text("半截", encoding="utf-8")
             return False
         Path(path).write_text("sldprt")
         model.path = path
@@ -631,13 +631,13 @@ def test_assembly_rechecks_existing_file_right_before_save_as(tmp_path):
 
     def new_part_then_file_appears(s):
         doc = real(s)
-        target.write_text("别人刚存的")  # LoadFile4 期间文件冒出来
+        target.write_text("别人刚存的", encoding="utf-8")  # LoadFile4 期间文件冒出来
         return doc
 
     rig.ops.new_part = new_part_then_file_appears
     result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: {})
     assert result["status"] == "error" and result["stage"] == "new_part" and "不覆盖" in result["message"]
-    assert target.read_text() == "别人刚存的" and rig.removed_files == []  # 不是自己存的，绝不删
+    assert target.read_text(encoding="utf-8") == "别人刚存的" and rig.removed_files == []  # 不是自己存的，绝不删
     assert all("step_" in p for p in rig.saved_as)  # 没往目标路径另存
 
 
