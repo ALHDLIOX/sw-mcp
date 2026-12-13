@@ -19,9 +19,15 @@ INCLUDE_CHOICES = ("features", "sketches", "dependencies")
 
 # 草图特征的类型名（GetTypeName2）：二维草图、三维草图
 _SKETCH_TYPES = ("ProfileFeature", "3DProfileFeature")
-# swConstrainedStatus_e：318 已验证 3 = 完全定义（sw_sketch_quality 同此取值），0 = 未知；其余值只原样返回
+# swConstrainedStatus_e：1 未知、2 欠定义、3 完全定义、4 过定义、5 无解、6 解无效、7 自动求解关闭；没有 0。
+# 1 和 7 说明读不出约束状态，fully_defined 给 None。
 _SKETCH_FULLY_DEFINED = 3
-_SKETCH_UNKNOWN = 0
+_SKETCH_STATUS_UNREADABLE = (1, 7)
+# swSelectType_e：GetReferenceEntity 返回的实体类型（2 面、4 基准面）；真机待验证
+_SEL_FACES = 2
+_SEL_DATUM_PLANES = 4
+# 推断草图所在面时忽略的父特征类型（约束里引用原点很常见，不代表草图画在原点上）
+_IGNORED_PARENT_TYPES = ("OriginProfileFeature",)
 
 
 def _names(features: Any) -> List[str]:
@@ -35,16 +41,29 @@ def _names(features: Any) -> List[str]:
 
 
 def read_dependencies_raw(sw: Any, model: Any, path: str, traverse: bool) -> tuple:
-    """读文档依赖，返回 (所用接口名, 原始数组)。
+    """读文档依赖，返回 (所用接口名, 原始数组, 说明或 None)。
 
     真机待验证：ISldWorks.GetDocumentDependencies2(FileName, TraverseFlag, SearchFlag, AddReadOnlyInfo)
-    的参数形态和返回（[名, 路径, 名, 路径, ...]）。该接口出错时退回 318 已用过的
-    IModelDoc2.GetDependencies2(Traverse, SearchFlag, AddReadOnlyInfo)。
+    的参数形态和返回（[名, 路径, 名, 路径, ...]）。该接口出错或返回空时，用 318 已用过的
+    IModelDoc2.GetDependencies2(Traverse, SearchFlag, AddReadOnlyInfo) 核对：核对到了就用它的结果，
+    核对也空就在说明里写明，核对出错则说明结果不可信；不把“主接口返回空”静默当成没有依赖。
     """
+    note = None
     try:
-        return "GetDocumentDependencies2", _member(sw, "GetDocumentDependencies2", path, bool(traverse), True, False)
+        raw = _member(sw, "GetDocumentDependencies2", path, bool(traverse), True, False)
+        if list(raw or ()):
+            return "GetDocumentDependencies2", raw, None
+        note = "GetDocumentDependencies2 返回空"
     except Exception:
-        return "GetDependencies2", _member(model, "GetDependencies2", bool(traverse), True, False)
+        raw = _member(model, "GetDependencies2", bool(traverse), True, False)
+        return "GetDependencies2", raw, "GetDocumentDependencies2 出错，已改用 GetDependencies2"
+    try:
+        raw = _member(model, "GetDependencies2", bool(traverse), True, False)
+    except Exception:
+        return "GetDocumentDependencies2", None, note + "，GetDependencies2 核对失败，空结果不可信"
+    if list(raw or ()):
+        return "GetDependencies2", raw, note + "，已改用 GetDependencies2"
+    return "GetDocumentDependencies2", None, note + "，GetDependencies2 核对也为空"
 
 
 @dataclass
@@ -64,6 +83,8 @@ class FeatureTreeOps:
     constrained_status: Callable[[Any], Optional[int]] = None  # type: ignore[assignment]
     # 草图法向（模型坐标单位向量）。复用 sw_ref_plane.sketch_frame（ModelToSketchTransform，318 已验证）
     sketch_normal: Callable[[Any], Optional[List[float]]] = None  # type: ignore[assignment]
+    # 草图所在的参照实体。真机待验证：ISketch.GetReferenceEntity(out EntityType)，返回 (实体, swSelectType_e) 或 None
+    reference_entity: Callable[[Any], Optional[tuple]] = None  # type: ignore[assignment]
     # 文档依赖。见 read_dependencies_raw
     dependencies: Callable[[Any, Any, str, bool], tuple] = None  # type: ignore[assignment]
     # 文件是否存在（判缺失）
@@ -92,6 +113,15 @@ class FeatureTreeOps:
                 from scripts import sw_ref_plane  # noqa: PLC0415  延迟导入，保持本模块离线可测
                 return [round(v, 6) for v in sw_ref_plane.sketch_frame(sketch).normal]
             self.sketch_normal = sketch_normal
+        if self.reference_entity is None:
+            def reference_entity(sketch: Any) -> Optional[tuple]:
+                # EntityType 是 out 参数，要传 byref VARIANT（见 sw_component_state._empty_dispatch 的同类写法）
+                import pythoncom  # noqa: PLC0415  仅真机路径需要
+                from win32com.client import VARIANT  # noqa: PLC0415
+                entity_type = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                entity = _member(sketch, "GetReferenceEntity", entity_type)
+                return None if entity is None else (entity, int(entity_type.value))
+            self.reference_entity = reference_entity
         if self.dependencies is None:
             self.dependencies = read_dependencies_raw
         if self.file_exists is None:
@@ -121,26 +151,59 @@ def _iter_top_features(model: Any):
         feature = _opt_member(feature, "GetNextFeature")
 
 
-def _plane_info(parents: List[Any]) -> Dict[str, Any]:
-    """草图所在的基准面或面。
+def _entity_name(entity: Any, kind: str) -> str:
+    """参照实体 → 特征名：面取 IFace2.GetFeature 的特征，基准面直接取名字（IRefPlane 没有就取 GetFeature）。
 
-    草图的父特征里有基准面（RefPlane）就是画在基准面上；否则取第一个非草图的父特征，
-    当作面所属的特征。真机待验证：多个父特征（转换实体引用等）时的取舍。
+    真机待验证：GetReferenceEntity 返回的是 IFace2 / IRefPlane / IFeature 里的哪一种。
     """
-    for parent in parents:
-        if str(_opt_member(parent, "GetTypeName2") or "") == "RefPlane":
-            return {"kind": "plane", "name": str(_opt_member(parent, "Name") or "")}
-    for parent in parents:
-        if str(_opt_member(parent, "GetTypeName2") or "") not in _SKETCH_TYPES:
-            return {"kind": "face", "feature": str(_opt_member(parent, "Name") or "")}
-    return {"kind": "unknown"}
+    if kind == "plane":
+        name = _opt_member(entity, "Name")
+        if name:
+            return str(name)
+    feature = _opt_member(entity, "GetFeature")
+    return str(_opt_member(feature, "Name") or "") if feature is not None else ""
 
 
-def _describe_sketch(feature: Any, feature_type: str, parents: List[Any], ops: FeatureTreeOps) -> Dict[str, Any]:
+def _plane_info(sketch: Any, parents: Optional[List[Any]], ops: FeatureTreeOps) -> Dict[str, Any]:
+    """草图所在的基准面或面，``source`` 写明怎么得到的。
+
+    先用 ISketch.GetReferenceEntity（直接给出草图所在的面或基准面）；拿不到再按父特征推断。
+    GetParents 是“父子关系”里的全部父特征，约束引用的基准面、别的特征也在里面，所以推断时去掉草图和原点，
+    剩下恰好一个才下结论（基准面 → plane，其他 → face）；多于一个返回 ambiguous 加候选，不挑一个。
+    """
+    if sketch is not None:
+        try:
+            found = ops.reference_entity(sketch)
+        except Exception:
+            found = None
+        if found is not None:
+            entity, entity_type = found
+            kind = {_SEL_FACES: "face", _SEL_DATUM_PLANES: "plane"}.get(entity_type)
+            name = _entity_name(entity, kind) if kind else ""
+            if name:
+                key = "feature" if kind == "face" else "name"
+                return {"kind": kind, key: name, "source": "GetReferenceEntity"}
+    candidates = []
+    for parent in parents or ():
+        parent_type = str(_opt_member(parent, "GetTypeName2") or "")
+        if parent_type not in _SKETCH_TYPES and parent_type not in _IGNORED_PARENT_TYPES:
+            candidates.append((str(_opt_member(parent, "Name") or ""), parent_type))
+    if len(candidates) == 1:
+        name, parent_type = candidates[0]
+        if parent_type == "RefPlane":
+            return {"kind": "plane", "name": name, "source": "inferred"}
+        return {"kind": "face", "feature": name, "source": "inferred"}
+    if candidates:
+        return {"kind": "ambiguous", "source": "inferred",
+                "candidates": [{"name": name, "type": parent_type} for name, parent_type in candidates]}
+    return {"kind": "unknown", "source": "inferred"}
+
+
+def _describe_sketch(feature: Any, feature_type: str, parents: Optional[List[Any]], ops: FeatureTreeOps) -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "name": str(_opt_member(feature, "Name") or ""),
         "type": feature_type,
-        "placement": {"kind": "3d"} if feature_type == "3DProfileFeature" else _plane_info(parents),
+        "placement": None,
         "segment_count": None,
         "constrained_status": None,
         "fully_defined": None,
@@ -149,6 +212,10 @@ def _describe_sketch(feature: Any, feature_type: str, parents: List[Any], ops: F
         sketch = ops.sketch_of(feature)
     except Exception:
         sketch = None
+    if feature_type == "3DProfileFeature":
+        info["placement"] = {"kind": "3d"}
+    else:
+        info["placement"] = _plane_info(sketch, parents, ops)
     if sketch is None:
         return info
     try:
@@ -158,7 +225,7 @@ def _describe_sketch(feature: Any, feature_type: str, parents: List[Any], ops: F
     try:
         status = ops.constrained_status(sketch)
         info["constrained_status"] = status
-        if status is not None and status != _SKETCH_UNKNOWN:
+        if status is not None and status not in _SKETCH_STATUS_UNREADABLE:
             info["fully_defined"] = status == _SKETCH_FULLY_DEFINED
     except Exception:
         pass
@@ -170,6 +237,15 @@ def _describe_sketch(feature: Any, feature_type: str, parents: List[Any], ops: F
         if normal is not None:
             info["placement"]["normal"] = normal
     return info
+
+
+def _read_relation(read: Callable[[Any], Any], feature: Any, errors: List[str], label: str) -> Optional[List[Any]]:
+    """读父或子特征数组；失败记进 errors 并返回 None，不影响别的特征。"""
+    try:
+        return list(read(feature) or ())
+    except Exception as exc:
+        errors.append(f"{label}: {exc}")
+        return None
 
 
 def read_features_and_sketches(model: Any, include: List[str], max_features: int,
@@ -186,18 +262,37 @@ def read_features_and_sketches(model: Any, include: List[str], max_features: int
             truncated = True
             break
         scanned += 1
-        feature_type = str(_opt_member(feature, "GetTypeName2") or "")
+        errors: List[str] = []
+        try:
+            feature_type = str(_opt_member(feature, "GetTypeName2") or "")
+        except Exception as exc:
+            feature_type = ""
+            errors.append(f"type: {exc}")
         is_sketch = feature_type in _SKETCH_TYPES
-        parents = list(ops.parents(feature) or ()) if (want_features or (want_sketches and is_sketch)) else []
+        need_parents = want_features or (want_sketches and is_sketch)
+        parents = _read_relation(ops.parents, feature, errors, "parents") if need_parents else None
         if want_features:
-            features.append({
+            children = _read_relation(ops.children, feature, errors, "children")
+            try:
+                name = str(_opt_member(feature, "Name") or "")
+            except Exception as exc:
+                name = ""
+                errors.append(f"name: {exc}")
+            try:
+                suppressed = ops.is_suppressed(feature)
+            except Exception:
+                suppressed = None
+            entry = {
                 "index": scanned,
-                "name": str(_opt_member(feature, "Name") or ""),
+                "name": name,
                 "type": feature_type,
-                "suppressed": ops.is_suppressed(feature),
-                "parents": _names(parents),
-                "children": _names(ops.children(feature) or ()),
-            })
+                "suppressed": suppressed,
+                "parents": None if parents is None else _names(parents),
+                "children": None if children is None else _names(children),
+            }
+            if errors:
+                entry["error"] = "; ".join(errors)
+            features.append(entry)
         if want_sketches and is_sketch:
             sketches.append(_describe_sketch(feature, feature_type, parents, ops))
     result: Dict[str, Any] = {"scanned_features": scanned, "truncated": truncated}
@@ -213,7 +308,7 @@ def read_dependencies(sw: Any, model: Any, traverse: bool, ops: FeatureTreeOps) 
     path = str(_opt_member(model, "GetPathName") or "")
     if not path:
         raise RuntimeError("文档还没保存，没有文件依赖可读。")
-    source, raw = ops.dependencies(sw, model, path, traverse)
+    source, raw, note = ops.dependencies(sw, model, path, traverse)
     values = list(raw or ())
     if len(values) % 2:
         raise RuntimeError(f"依赖数组长度异常: {len(values)}（应为 名字/路径 成对）")
@@ -223,13 +318,16 @@ def read_dependencies(sw: Any, model: Any, traverse: bool, ops: FeatureTreeOps) 
         dep_path = str(values[index + 1] or "")
         items.append({"name": name, "path": dep_path,
                       "missing": not dep_path or not ops.file_exists(dep_path)})
-    return {
+    info = {
         "source": source,
         "traverse": bool(traverse),
         "total": len(items),
         "missing_count": sum(1 for item in items if item["missing"]),
         "items": items,
     }
+    if note:
+        info["note"] = note
+    return info
 
 
 def inspect_features(sw: Any, model: Any, include: List[str], max_features: int,

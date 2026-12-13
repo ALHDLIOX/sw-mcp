@@ -16,7 +16,8 @@ import policy  # noqa: E402
 
 
 class FakeSketch:
-    def __init__(self, segments, status, normal):
+    def __init__(self, segments, status, normal, ref=None):
+        self.ref = ref
         self.GetSketchSegments = [object()] * segments if segments else None
         self.GetConstrainedStatus = status
         self.normal = normal
@@ -79,6 +80,7 @@ class FakeSw:
 def make_ops(existing=(), **overrides):
     ops = ft.FeatureTreeOps(
         sketch_normal=lambda sketch: sketch.normal,
+        reference_entity=lambda sketch: sketch.ref,
         file_exists=lambda path: path in existing,
     )
     for key, value in overrides.items():
@@ -92,7 +94,7 @@ def part_tree():
     front = FakeFeature("前视基准面", "RefPlane")
     sketch1 = FakeFeature("草图1", "ProfileFeature", sketch=FakeSketch(4, 3, [0.0, 0.0, 1.0]))
     boss = FakeFeature("凸台-拉伸1", "Extrusion")
-    sketch2 = FakeFeature("草图2", "ProfileFeature", sketch=FakeSketch(1, 1, [0.0, 0.0, -1.0]))
+    sketch2 = FakeFeature("草图2", "ProfileFeature", sketch=FakeSketch(1, 2, [0.0, 0.0, -1.0]))
     cut = FakeFeature("切除-拉伸1", "Cut", suppressed=True)
     link(front, sketch1)
     link(sketch1, boss)
@@ -123,11 +125,13 @@ def test_sketches_on_plane_and_on_face():
     assert "features" not in result
     sketch1, sketch2 = result["sketches"]
     assert sketch1["name"] == "草图1"
-    assert sketch1["placement"] == {"kind": "plane", "name": "前视基准面", "normal": [0.0, 0.0, 1.0]}
+    assert sketch1["placement"] == {
+        "kind": "plane", "name": "前视基准面", "source": "inferred", "normal": [0.0, 0.0, 1.0]}
     assert sketch1["segment_count"] == 4
     assert sketch1["fully_defined"] is True and sketch1["constrained_status"] == 3
     # 草图2 的父特征是凸台：面所属特征
-    assert sketch2["placement"] == {"kind": "face", "feature": "凸台-拉伸1", "normal": [0.0, 0.0, -1.0]}
+    assert sketch2["placement"] == {
+        "kind": "face", "feature": "凸台-拉伸1", "source": "inferred", "normal": [0.0, 0.0, -1.0]}
     assert sketch2["segment_count"] == 1
     assert sketch2["fully_defined"] is False
 
@@ -141,7 +145,7 @@ def test_sketch_reads_degrade_to_none_when_com_fails():
     first = result["sketches"][0]
     assert first["segment_count"] is None and first["fully_defined"] is None
     assert first["constrained_status"] is None
-    assert first["placement"] == {"kind": "plane", "name": "前视基准面"}
+    assert first["placement"] == {"kind": "plane", "name": "前视基准面", "source": "inferred"}
 
 
 def test_max_features_truncates_and_says_so():
@@ -184,7 +188,7 @@ def test_assembly_top_level_features_without_descending_into_components():
 
 
 def test_3d_sketch_has_no_plane():
-    sketch = FakeFeature("3D草图1", "3DProfileFeature", sketch=FakeSketch(2, 1, None))
+    sketch = FakeFeature("3D草图1", "3DProfileFeature", sketch=FakeSketch(2, 2, None))
     result = ft.inspect_features(FakeSw(), FakeModel([sketch]), ["sketches"], 10, ops=make_ops())
     assert result["sketches"][0]["placement"] == {"kind": "3d"}
     assert result["sketches"][0]["segment_count"] == 2
@@ -209,8 +213,32 @@ def test_dependencies_flag_missing_files():
 
 
 def test_dependencies_empty_and_none():
-    info = ft.inspect_features(FakeSw(deps=None), part_tree(), ["dependencies"], 5, ops=make_ops())["dependencies"]
+    model = part_tree()
+    model.GetDependencies2 = lambda *args: None  # 备用接口也空：确实没有依赖，但要写明两个接口都空
+    info = ft.inspect_features(FakeSw(deps=None), model, ["dependencies"], 5, ops=make_ops())["dependencies"]
     assert info["total"] == 0 and info["missing_count"] == 0 and info["items"] == []
+    assert "核对也为空" in info["note"]
+
+
+def test_empty_primary_result_is_cross_checked_not_trusted():
+    model = part_tree()  # 备用接口返回一个依赖
+    sw = FakeSw(deps=[])
+    ops = ft.FeatureTreeOps(file_exists=lambda path: True)
+    info = ft.inspect_features(sw, model, ["dependencies"], 5, ops=ops)["dependencies"]
+    assert info["source"] == "GetDependencies2"
+    assert info["total"] == 1
+    assert "返回空" in info["note"]
+    # 备用接口出错：不当成“没有依赖”，说明结果不可信
+    def broken(*args):
+        raise RuntimeError("COM")
+    model.GetDependencies2 = broken
+    info = ft.inspect_features(sw, model, ["dependencies"], 5, ops=ops)["dependencies"]
+    assert info["total"] == 0 and "不可信" in info["note"]
+    # 主接口有结果时不多调一次
+    good = FakeSw(deps=["a.SLDPRT", "C:/proj/a.SLDPRT"])
+    model2 = part_tree()
+    ft.inspect_features(good, model2, ["dependencies"], 5, ops=ops)
+    assert model2.GetDependencies2_calls == []
 
 
 def test_dependencies_fall_back_to_model_api_when_document_api_fails():
@@ -219,6 +247,7 @@ def test_dependencies_fall_back_to_model_api_when_document_api_fails():
     ops = ft.FeatureTreeOps(file_exists=lambda path: True)
     info = ft.inspect_features(sw, model, ["dependencies"], 5, ops=ops)["dependencies"]
     assert info["source"] == "GetDependencies2"
+    assert "已改用" in info["note"]
     assert model.GetDependencies2_calls == [(False, True, False)]
     assert info["items"] == [{"name": "a.SLDPRT", "path": "C:/proj/a.SLDPRT", "missing": False}]
 
@@ -267,3 +296,139 @@ def test_tool_registered_read_only_and_input_validation():
         server.SolidWorksInspectFeaturesInput(include=[])
     with pytest.raises(ValueError):
         server.SolidWorksInspectFeaturesInput(max_features=0)
+
+
+def _face_sketch_model(parents_of_sketch, ref=None):
+    """凸台、一个面上的草图；parents_of_sketch 为草图的父特征。"""
+    boss = FakeFeature("凸台-拉伸1", "Extrusion")
+    sketch = FakeFeature("草图2", "ProfileFeature", sketch=FakeSketch(3, 3, [0.0, 0.0, 1.0], ref=ref))
+    for parent in parents_of_sketch(boss):
+        link(parent, sketch)
+    return FakeModel(chain([boss, sketch]))
+
+
+def test_face_sketch_with_constraint_to_plane_is_ambiguous_not_wrong():
+    right = FakeFeature("右视基准面", "RefPlane")
+    model = _face_sketch_model(lambda boss: [boss, right])
+    placement = ft.inspect_features(FakeSw(), model, ["sketches"], 50, ops=make_ops())["sketches"][0]["placement"]
+    assert placement["kind"] == "ambiguous" and placement["source"] == "inferred"
+    assert placement["candidates"] == [{"name": "凸台-拉伸1", "type": "Extrusion"},
+                                       {"name": "右视基准面", "type": "RefPlane"}]
+    assert placement["normal"] == [0.0, 0.0, 1.0]
+
+
+def test_origin_parent_is_ignored_when_inferring():
+    origin = FakeFeature("原点", "OriginProfileFeature")
+    model = _face_sketch_model(lambda boss: [origin, boss])
+    placement = ft.inspect_features(FakeSw(), model, ["sketches"], 50, ops=make_ops())["sketches"][0]["placement"]
+    assert placement["kind"] == "face" and placement["feature"] == "凸台-拉伸1"
+    only_origin = _face_sketch_model(lambda boss: [origin])
+    placement = ft.inspect_features(FakeSw(), only_origin, ["sketches"], 50, ops=make_ops())["sketches"][0]["placement"]
+    assert placement["kind"] == "unknown"
+
+
+def test_reference_entity_wins_over_parent_inference():
+    right = FakeFeature("右视基准面", "RefPlane")
+    face = type("Face", (), {})()
+    face.GetFeature = FakeFeature("凸台-拉伸1", "Extrusion")
+    model = _face_sketch_model(lambda boss: [boss, right], ref=(face, 2))
+    placement = ft.inspect_features(FakeSw(), model, ["sketches"], 50, ops=make_ops())["sketches"][0]["placement"]
+    assert placement == {"kind": "face", "feature": "凸台-拉伸1", "source": "GetReferenceEntity",
+                         "normal": [0.0, 0.0, 1.0]}
+    plane = FakeFeature("前视基准面", "RefPlane")
+    model = _face_sketch_model(lambda boss: [boss, right], ref=(plane, 4))
+    placement = ft.inspect_features(FakeSw(), model, ["sketches"], 50, ops=make_ops())["sketches"][0]["placement"]
+    assert placement["kind"] == "plane" and placement["name"] == "前视基准面"
+    assert placement["source"] == "GetReferenceEntity"
+
+
+def test_reference_entity_failure_or_unknown_type_falls_back():
+    def boom(_sketch):
+        raise RuntimeError("COM")
+
+    model = _face_sketch_model(lambda boss: [boss])
+    placement = ft.inspect_features(FakeSw(), model, ["sketches"], 50,
+                                    ops=make_ops(reference_entity=boom))["sketches"][0]["placement"]
+    assert placement["kind"] == "face" and placement["source"] == "inferred"
+    model = _face_sketch_model(lambda boss: [boss], ref=(object(), 99))
+    placement = ft.inspect_features(FakeSw(), model, ["sketches"], 50, ops=make_ops())["sketches"][0]["placement"]
+    assert placement["source"] == "inferred"
+
+
+@pytest.mark.parametrize("status,expected", [(1, None), (2, False), (3, True), (4, False), (5, False),
+                                             (6, False), (7, None)])
+def test_constrained_status_enum_mapping(status, expected):
+    sketch = FakeFeature("草图1", "ProfileFeature", sketch=FakeSketch(2, status, [0.0, 0.0, 1.0]))
+    result = ft.inspect_features(FakeSw(), FakeModel([sketch]), ["sketches"], 5, ops=make_ops())
+    assert result["sketches"][0]["fully_defined"] is expected
+    assert result["sketches"][0]["constrained_status"] == status
+
+
+def test_one_feature_relation_failure_does_not_fail_the_call():
+    model = part_tree()
+
+    def parents(feature):
+        if feature.Name == "前视基准面":
+            raise RuntimeError("COM exploded")
+        return feature.GetParents
+
+    result = ft.inspect_features(FakeSw(), model, ["features", "sketches"], 50, ops=make_ops(parents=parents))
+    by_name = {item["name"]: item for item in result["features"]}
+    assert by_name["前视基准面"]["parents"] is None
+    assert "COM exploded" in by_name["前视基准面"]["error"]
+    assert by_name["前视基准面"]["children"] == ["草图1"]  # 子特征照常读
+    assert "error" not in by_name["凸台-拉伸1"]
+    assert by_name["凸台-拉伸1"]["parents"] == ["草图1"]
+    assert len(result["features"]) == 6 and len(result["sketches"]) == 2
+    # 子特征失败同理
+    result = ft.inspect_features(FakeSw(), part_tree(), ["features"], 50,
+                                 ops=make_ops(children=lambda f: (_ for _ in ()).throw(RuntimeError("kids"))))
+    assert all(item["children"] is None and "kids" in item["error"] for item in result["features"])
+
+
+def test_suppression_read_failure_is_none():
+    def boom(_feature):
+        raise RuntimeError("COM")
+
+    result = ft.inspect_features(FakeSw(), part_tree(), ["features"], 50, ops=make_ops(is_suppressed=boom))
+    assert all(item["suppressed"] is None for item in result["features"])
+
+
+class _BoundPatch:
+    """替换 server 里的连接和绑定判断，不碰真机。"""
+
+    def __init__(self, monkeypatch, server, bound, active, opened=()):
+        self.sw = FakeSw(models=list(opened))
+        self.activated = []
+        monkeypatch.setattr(server, "has_bound_document", lambda: bound)
+        monkeypatch.setattr(server, "_active_model_required", lambda: (self.sw, active))
+        monkeypatch.setattr(server, "connect_solidworks", lambda **kw: (self.sw, active), raising=False)
+
+
+def test_server_target_unbound_finds_open_document_by_path_without_activating(monkeypatch):
+    import server
+
+    active = FakeModel([], path="C:/proj/a.SLDPRT")
+    other = FakeModel([], doc_type=2, path="C:/proj/b.SLDASM")
+    patch = _BoundPatch(monkeypatch, server, False, active, opened=[active, other])
+    params = server.SolidWorksInspectFeaturesInput(document_path="C:/proj/b.SLDASM")
+    sw, model = server._inspect_features_target(params)
+    assert model is other and sw is patch.sw
+    assert not hasattr(patch.sw, "ActivateDoc3")
+    _sw, model = server._inspect_features_target(server.SolidWorksInspectFeaturesInput())
+    assert model is active
+
+
+def test_server_target_bound_only_allows_the_active_document(monkeypatch):
+    import server
+
+    active = FakeModel([], path="C:/proj/a.SLDPRT")
+    other = FakeModel([], doc_type=2, path="C:/proj/b.SLDASM")
+    _BoundPatch(monkeypatch, server, True, active, opened=[active, other])
+    for allowed in ("C:/proj/a.SLDPRT", "c:\\proj\\A.sldprt", "a.SLDPRT"):
+        _sw, model = server._inspect_features_target(server.SolidWorksInspectFeaturesInput(document_path=allowed))
+        assert model is active
+    with pytest.raises(RuntimeError, match="已绑定文档"):
+        server._inspect_features_target(server.SolidWorksInspectFeaturesInput(document_path="C:/proj/b.SLDASM"))
+    with pytest.raises(RuntimeError, match="已绑定文档"):
+        server._inspect_features_target(server.SolidWorksInspectFeaturesInput(document_path="b.SLDASM"))

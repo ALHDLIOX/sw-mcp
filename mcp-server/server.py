@@ -56,6 +56,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
+from scripts import sw_documents  # noqa: E402
 from scripts import sw_feature_tree  # noqa: E402
 from scripts import sw_ref_plane  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
@@ -4442,10 +4443,8 @@ def _inspect_features_target(params):
     """Resolve the document to read; under a bound document only the bound active one is allowed."""
     if has_bound_document() or not params.document_path:
         sw, active = _active_model_required()
-        if params.document_path:
-            same = os.path.normcase(os.path.normpath(str(get_com_member(active, "GetPathName"))))
-            if same != os.path.normcase(os.path.normpath(params.document_path)):
-                raise RuntimeError("已绑定文档时 document_path 必须是当前激活的文档。")
+        if params.document_path and sw_documents.find_open_document([active], params.document_path) is None:
+            raise RuntimeError("已绑定文档时 document_path 必须是当前激活的文档。")
         return sw, sw_feature_tree.resolve_target(sw, active, None)
     sw, _model = connect_solidworks(wait_seconds=1)
     return sw, sw_feature_tree.resolve_target(sw, None, params.document_path)
@@ -4457,7 +4456,7 @@ def _inspect_features_target(params):
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_inspect_features(params: SolidWorksInspectFeaturesInput = SolidWorksInspectFeaturesInput()) -> str:
-    """Read-only: feature tree (name/type/suppressed/parents/children), sketches (plane or face, segments, fully defined) and file dependencies (missing flagged) of a part or assembly; never opens, activates, edits or saves."""
+    """Read-only: feature tree (name/type/suppressed/parents/children), sketches (plane or face with source, segments, fully defined) and file dependencies (missing flagged) of a part or assembly; top-level features only (no sub-features such as mates under a mate group); never opens, activates, edits or saves."""
 
     def op():
         sw, model = _inspect_features_target(params)
