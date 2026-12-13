@@ -287,3 +287,70 @@ def test_stdout_proxy_passes_buffer_through_for_the_transport(monkeypatch):
         pass
     # stdio 传输在事件循环线程里读 sys.stdout.buffer，必须拿到原始流的 buffer。
     assert sys.stdout.buffer is stream.buffer
+
+
+def test_cancelled_request_does_not_run_after_it_finally_gets_the_lock(monkeypatch, blocking_connect):
+    real_run_locked = server._run_locked
+    monkeypatch.setattr(
+        server, "_run_locked",
+        lambda op, fmt, load_automation=True, timeout_seconds=GUARD_SECONDS: real_run_locked(
+            op, fmt, load_automation=load_automation, timeout_seconds=timeout_seconds),
+    )
+    runs = []
+    original = server.connect_solidworks
+
+    def connect(**kwargs):
+        runs.append(threading.current_thread().name)
+        return original(**kwargs)
+
+    monkeypatch.setattr(server, "connect_solidworks", connect, raising=False)
+
+    async def scenario():
+        first = asyncio.create_task(_call("solidworks_list_documents"))
+        await _wait_set(blocking_connect["entered"])
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_call("solidworks_list_documents"), 0.3)
+        blocking_connect["release"].set()
+        await first
+        await asyncio.sleep(0.5)  # 给被取消的线程拿锁、检查取消标记的时间
+
+    asyncio.run(scenario())
+    assert len(runs) == 1  # 被取消的第二次没有执行 operation
+    assert server._sw_lock.acquire(timeout=1)  # 它也没有留着锁
+    server._sw_lock.release()
+
+
+def test_cancelled_marker_returns_cancelled_error_without_running_operation():
+    ran = []
+    server._tool_context.cancelled = threading.Event()
+    server._tool_context.cancelled.set()
+    try:
+        result = json.loads(server._run_locked(lambda: ran.append(1) or {"status": "ok"},
+                                               server.ResponseFormat.JSON, load_automation=False))
+    finally:
+        server._tool_context.cancelled = None
+    assert result["status"] == "error" and result["error_type"] == "Cancelled"
+    assert ran == [] and server._sw_lock.acquire(timeout=1)
+    server._sw_lock.release()
+
+
+def test_pool_queue_time_counts_against_lock_timeout():
+    ran = []
+    server._tool_context.queued_at = time.monotonic() - 10  # 在池队列里已经排了 10 秒
+    try:
+        result = json.loads(server._run_locked(lambda: ran.append(1) or {"status": "ok"},
+                                               server.ResponseFormat.JSON, load_automation=False,
+                                               timeout_seconds=5))
+    finally:
+        server._tool_context.queued_at = None
+    assert result["error_type"] == "SolidWorksBusyTimeout"
+    assert ran == []
+
+
+def test_sketch_cache_is_cleared_on_the_holding_thread_before_release(monkeypatch):
+    cleared = []
+    monkeypatch.setattr(server, "clear_sketch_selection_cache",
+                        lambda *a: cleared.append((threading.get_ident(), server._lock_state["acquired_at"] is not None)),
+                        raising=False)
+    server._run_locked(lambda: {"status": "ok"}, server.ResponseFormat.JSON, load_automation=False)
+    assert cleared == [(threading.get_ident(), True)]

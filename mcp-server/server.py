@@ -292,7 +292,9 @@ _diagnostic_pool = ThreadPoolExecutor(
     max_workers=DIAGNOSTIC_POOL_THREADS, thread_name_prefix="sw-diag", initializer=_pool_thread_init)
 
 
-_tool_context = threading.local()  # 当前线程正在执行的工具名，持锁时写进 _lock_state
+# 当前线程正在执行的工具：name（持锁时写进 _lock_state）、cancelled（请求被取消的 Event）、
+# queued_at（提交时刻，排队时间计入锁超时）。
+_tool_context = threading.local()
 
 
 class _ThreadStdout:
@@ -343,16 +345,28 @@ def _offload_to_pool(fn, tool_name: str):
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
+        cancelled = threading.Event()
+        queued_at = time.monotonic()
+
         def call():
             _tool_context.name = tool_name
+            _tool_context.cancelled = cancelled
+            _tool_context.queued_at = queued_at
             try:
                 with _stdout_to_stderr():
                     return fn(*args, **kwargs)
             finally:
                 _tool_context.name = None
+                _tool_context.cancelled = None
+                _tool_context.queued_at = None
 
         context = contextvars.copy_context()
-        return await asyncio.get_running_loop().run_in_executor(pool_of, context.run, call)
+        try:
+            return await asyncio.get_running_loop().run_in_executor(pool_of, context.run, call)
+        except asyncio.CancelledError:
+            # 线程里已经在等锁的函数停不下来；告诉它请求已取消，拿到锁后不要再执行。
+            cancelled.set()
+            raise
 
     return wrapper
 
@@ -1960,18 +1974,18 @@ def _acquire_sw_lock(timeout_seconds: float) -> bool:
     """带超时抢 SW 操作锁；成功后登记持有者信息。"""
     if not _sw_lock.acquire(timeout=timeout_seconds):
         return False
-    _lock_state["acquired_at"] = time.time()
-    _lock_state["thread"] = threading.current_thread().name
-    _lock_state["operation"] = None
-    _lock_state["tool"] = getattr(_tool_context, "name", None)
+    # 一次 update，不拿锁的 recover / health_check 不会读到写了一半的状态。
+    _lock_state.update({
+        "acquired_at": time.time(),
+        "thread": threading.current_thread().name,
+        "operation": None,
+        "tool": getattr(_tool_context, "name", None),
+    })
     return True
 
 
 def _release_sw_lock() -> None:
-    _lock_state["acquired_at"] = None
-    _lock_state["thread"] = None
-    _lock_state["operation"] = None
-    _lock_state["tool"] = None
+    _lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
     _sw_lock.release()
 
 
@@ -2015,13 +2029,16 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
     工具在线程池里并发进入这里；锁保证同一时刻只有一个线程碰 SolidWorks，拿到锁的线程
     各自 CoInitialize（STA），只用本线程的连接缓存，COM 对象不跨线程。
     """
-    if not _acquire_sw_lock(timeout_seconds):
+    # 在线程池里排队的时间也算进锁超时。
+    queued_at = getattr(_tool_context, "queued_at", None)
+    remaining = timeout_seconds if queued_at is None else timeout_seconds - (time.monotonic() - queued_at)
+    if remaining <= 0 or not _acquire_sw_lock(remaining):
         holder = dict(_lock_state)
         payload = {
             "status": "error",
             "error_type": "SolidWorksBusyTimeout",
             "message": (
-                f"等待 SolidWorks 操作锁超过 {timeout_seconds:.0f} 秒仍未获得。"
+                f"等待 SolidWorks 操作锁超过 {timeout_seconds:.0f} 秒仍未获得（含线程池排队时间）。"
                 f"上一个操作可能被模态对话框阻塞。"
             ),
             "holder": holder,
@@ -2030,6 +2047,14 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
         return _result(payload, response_format)
 
     try:
+        cancelled = getattr(_tool_context, "cancelled", None)
+        if cancelled is not None and cancelled.is_set():
+            # 客户端已取消这次请求（多半是超时后重试了）；不能在锁释放后静默再执行一遍。
+            return _result({
+                "status": "error",
+                "error_type": "Cancelled",
+                "message": "请求已被客户端取消，拿到 SolidWorks 锁后未执行任何操作。",
+            }, response_format)
         if load_automation:
             _load_automation_modules()
         _coinitialize()
@@ -2039,6 +2064,14 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
     except Exception as exc:
         return _tool_error(exc, response_format)
     finally:
+        # 草图选择缓存按线程隔离且只在一次工具调用内有效：在持锁线程里释放锁之前清掉，
+        # 避免 ISketch 引用留在池线程里，也不会跨线程释放 COM 对象。
+        clear_cache = globals().get("clear_sketch_selection_cache")
+        if clear_cache is not None:
+            try:
+                clear_cache()
+            except Exception:
+                pass
         _release_sw_lock()
 
 
