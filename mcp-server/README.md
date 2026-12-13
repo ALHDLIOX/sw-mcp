@@ -34,7 +34,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，80 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，81 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -47,7 +47,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 80 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 81 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -152,7 +152,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-80 个工具全部可见。
+81 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -204,7 +204,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 80 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 81 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -358,6 +358,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_inspect_drawing` | 只读读取工程图页、视图、尺寸、注释、表格和 BMP 预览证据 | 否，写审查输出 |
 | `solidworks_create_hole_feature` | 创建盲孔、通孔、沉孔、沉头孔或半圆端槽，并返回参数证据 | 是 |
 | `solidworks_create_ref_plane` | 以基准面（标准面或已建参考面）或平的面（给面上一点，mm）为基准建偏置参考面，可反向，返回新面名及回读的原点、法向、实测偏置；新面名可作 `plane_name` 传给草图拉伸和孔工具，这两个工具也可用 `face_point_mm` 直接在平的面上起草图（按面枚举找面，与视向无关；面上默认凸台向外、切除和孔向里）。参考面和面上的草图 X/Y 由 SolidWorks 定，位置用 `center_model_mm` 等模型坐标给，工具换算并回读孔轴核对；返回里带草图坐标系 | 是 |
+| `solidworks_import_step_into_active` | 把 STEP 导入当前文档，不要求已保存。零件：STEP 实体建成导入特征加进当前零件（`merge_bodies` 可先合并，不相连的保持独立），不保存；装配体：先存成 `output_dir` 下的新零件（不覆盖）再插入为组件（位置、`rot3x3`、`fix_component` 同 add_component，默认零件原点放在 x/y/z_mm）。读 STEP 时关掉导入询问选项并在结束时恢复；临时文档只按完整路径关；返回实体数、体积、包围盒（mm）及与 STEP 本身的对比，不符时撤掉新建的特征 | 是 |
 | `solidworks_inspect_hole_features` | 读取 B-Rep 孔段、复合孔、槽端圆弧并验证孔位 | 否 |
 | `solidworks_inspect_features` | 只读：特征树（名字、类型、压缩状态、父子，按树的顺序，顶层不进组件）、草图（基准面名或面所属特征 + 法向、线段数、是否完全定义）、文件依赖（名字、路径、缺失标记）；`include` 选读哪些，`document_path` 可指已打开文档（不打开、不激活），`max_features` 超了截断并标明 | 否 |
 | `solidworks_add_rotary_motor` | 在活动装配体中新建 Motion Study 并添加匀速旋转马达 | 是 |
