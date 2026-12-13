@@ -2,7 +2,9 @@
 SolidWorks 零件建模工具
 提供草图绘制和特征创建的常用函数
 """
+import threading
 import weakref
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from contextlib import contextmanager
 
@@ -138,7 +140,39 @@ def _document_fingerprint(model):
     return document
 
 
-_SKETCH_SELECTION_CACHE = {}
+class _ThreadLocalDict(MutableMapping):
+    """每个线程一份的字典。
+
+    缓存里的 ISketch 是 COM 对象，只能在创建它的线程（套间）里用。MCP 服务把工具放进线程池
+    并发调度，进程级的全局字典会让线程 B 取到线程 A 的 COM 对象，所以按线程隔离。
+    """
+
+    def __init__(self):
+        self._local = threading.local()
+
+    def _data(self):
+        data = getattr(self._local, "data", None)
+        if data is None:
+            data = self._local.data = {}
+        return data
+
+    def __getitem__(self, key):
+        return self._data()[key]
+
+    def __setitem__(self, key, value):
+        self._data()[key] = value
+
+    def __delitem__(self, key):
+        del self._data()[key]
+
+    def __iter__(self):
+        return iter(self._data())
+
+    def __len__(self):
+        return len(self._data())
+
+
+_SKETCH_SELECTION_CACHE = _ThreadLocalDict()
 _SKETCH_CACHE_LIMIT = 32
 
 
@@ -152,6 +186,8 @@ def clear_sketch_selection_cache(model=None):
     说明:
         长跑进程（例如常驻 MCP server）必须调用本函数，否则缓存会一直持有已关闭
         文档的 ISketch COM 对象，导致 SolidWorks 侧无法释放文档。
+        缓存按线程隔离，本函数只清当前线程的条目；其它线程的条目会在文档指纹对不上时被丢弃，
+        并受每线程条目数上限约束。
     """
     if model is None:
         _SKETCH_SELECTION_CACHE.clear()
