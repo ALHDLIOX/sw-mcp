@@ -1,11 +1,16 @@
-"""原地替换导入实体（issue #32）：保留零件内部 ID，装配配合和工程图不断。
+"""原地替换导入实体（issue #32、#60）：保留零件文件和内部 ID，装配体里的组件不丢。
 
-流程：解析目标 → 检查特征树（只许一个导入特征）→ 备份 → LoadFile4 读 STEP 取实体 →
+保留的只是零件文件和零件内部 ID（组件不会变成“ID 不匹配”）；引用导入实体面/边的配合和尺寸
+**会断**（真机实验：删除重建、SetImportedFileName、Update3DInterconnectModel 都保不住，配合一律变
+错误码 51），替换后需要重新配合。给了父装配体时，替换前后各读一遍所有配合的错误码，报告新断掉的配合。
+
+流程：解析目标 → 检查特征树（只许一个导入特征）→ 读父装配体配合基线 → 备份 → LoadFile4 读 STEP 取实体 →
 删导入特征 → ``CreateFeatureFromBody3`` 放入新实体 → 回读体积、面数、包围盒并与 STEP 实体对比 →
-可选重建父装配体并跑干涉检查 → 保存。
+可选重建父装配体、对比配合、跑干涉检查 → 保存。
 
-中途失败：说明停在哪一步、备份在哪、零件是否已被改；改过的先尝试 ``EditUndo2`` 撤回，
-不保存，撤不回就提示关闭不保存并从备份恢复。不会留下半改的零件还报成功。
+中途失败：说明停在哪一步、备份在哪、零件是否已被改；改过的用 ``ReloadOrReplace`` 丢弃内存修改、
+从磁盘重新载入来恢复（真机上 ``EditUndo2`` 撤不干净），再回读特征树和实体数核对后如实报告，
+不保存；恢复不了就提示关闭不保存并从备份恢复。不会留下半改的零件还报成功。
 
 本模块不依赖 pywin32（COM 读取复用 ``sw_documents``，文档查找、激活也复用它）；会改 SolidWorks
 状态的调用集中在 ``ReplaceOps`` 的默认实现里，测试时整体替换。标注“真机待验证”的调用没在 SW2024 上跑过。
@@ -52,9 +57,10 @@ BENIGN_FEATURE_TYPES = frozenset({
 class ReplaceBodyError(RuntimeError):
     """替换失败；``stage`` 是停下的步骤，信息保持简短。"""
 
-    def __init__(self, stage: str, message: str):
+    def __init__(self, stage: str, message: str, details: Optional[Dict[str, Any]] = None):
         super().__init__(message)
         self.stage = stage
+        self.details = details or {}  # 并入失败结果的附加字段（如配合清单）
 
 
 def _g(obj: Any, name: str, *args: Any) -> Any:
@@ -153,12 +159,15 @@ def _load_step(sw: Any, path: str) -> Any:
     return open_document(sw, path, raise_on_error=True)
 
 
-def _close_doc(sw: Any, model: Any) -> None:
-    """关闭自己读进来的 STEP 文档（不保存）：有路径传完整路径，导入文档没有路径才用标题
-    （写法同 sw_documents.close_by_name）。真机待验证：CloseDoc 接受标题；标题与零件重名时可能关错，
-    所以调用方（``_close_step``）会回读核对。
+def _close_doc(sw: Any, model: Any, step_path: str) -> None:
+    """关闭自己读进来的 STEP 文档（不保存）：只按完整路径关，**绝不按标题**。
+
+    318 实测：STEP 与零件同名（P117.step / P117.SLDPRT）时按标题 CloseDoc 关掉了零件。
+    文档自己有路径就用它，没有就用 STEP 文件的完整路径；都关不掉时调用方（``_close_step``）
+    回读发现，如实报“没关掉”，由人手动关。真机待验证：STEP 文档的 GetPathName 是否为 STEP 路径、
+    CloseDoc 是否接受完整路径。
     """
-    docs.close_by_name(sw, _path_of(model) or str(_g(model, "GetTitle") or ""))
+    docs.close_by_name(sw, _path_of(model) or step_path)
 
 
 def _activate(sw: Any, path: str) -> None:
@@ -188,9 +197,14 @@ def _rebuild(model: Any) -> bool:
     return bool(_g(model, "ForceRebuild3", False))
 
 
-def _undo(model: Any, steps: int) -> None:
-    """真机待验证：IModelDoc2.EditUndo2(steps)；删除和创建各算几步以回读为准。"""
-    model.EditUndo2(steps)
+def _reload(sw: Any, model: Any, part_file: str) -> Any:
+    """丢弃内存修改、从磁盘重新载入零件（失败恢复用，不依赖撤销栈）。
+
+    318 实测 ``EditUndo2`` 不可靠（特征树回到原样但实体多出一个）。``IModelDoc2.ReloadOrReplace(
+    ReadOnly, NewName, DiscardChanges)``：同名重载、丢弃修改。真机待验证：返回值含义（swFileLoadError_e，
+    0 成功）、重载后原 model 对象是否仍有效——所以返回值不当依据，调用方重新按路径取文档并回读核对。
+    """
+    return model.ReloadOrReplace(False, part_file, True)
 
 
 def _set_writable(model: Any) -> bool:
@@ -218,15 +232,133 @@ def _interference(asm: Any) -> Dict[str, Any]:
 @dataclass
 class ReplaceOps:
     load_step: Callable[[Any, str], Any] = _load_step
-    close_doc: Callable[[Any, Any], None] = _close_doc
+    close_doc: Callable[[Any, Any, str], None] = _close_doc
     activate: Callable[[Any, str], None] = _activate
     delete_feature: Callable[[Any, Any, str], None] = _delete_feature
     create_feature: Callable[[Any, Any], Any] = _create_feature
     rebuild: Callable[[Any], bool] = _rebuild
-    undo: Callable[[Any, int], None] = _undo
+    reload: Callable[[Any, Any, str], Any] = _reload
     set_writable: Callable[[Any], bool] = _set_writable
     save: Callable[[Any], bool] = _save
     interference: Callable[[Any], Dict[str, Any]] = _interference
+    read_mates: Callable[[Any], Dict[str, Any]] = lambda asm: read_mates(asm)
+
+
+# ---- 配合错误码前后对比（issue #60）------------------------------------------
+
+# 不是真正配合的特征：配合组文件夹、配合参考
+NON_MATE_TYPES = frozenset({"MateGroup", "MateReference"})
+
+
+def _default_health(feature: Any) -> Dict[str, Any]:
+    """GetErrorCode2 回读（复用 sw_review._feature_health；它依赖 pywin32，所以延迟导入）。"""
+    from scripts.sw_review import _feature_health
+    return _feature_health(feature)
+
+
+def _iter_with_subfeatures(model: Any):
+    for feature in iter_features(model):
+        stack = [feature]
+        while stack:
+            current = stack.pop()
+            yield current
+            children = []
+            sub = _g(current, "GetFirstSubFeature")
+            while sub is not None:
+                children.append(sub)
+                sub = _g(sub, "GetNextSubFeature")
+            stack.extend(reversed(children))
+
+
+def read_mates(asm: Any, health: Optional[Callable[[Any], Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """读装配体及其子装配体里每个配合的 GetErrorCode2。
+
+    返回 ``{"mates": [{scope, name, type, error_code, is_warning}], "unreadable": [说明]}``。
+    ``scope`` 是配合所在装配体的路径（顶层就是父装配体自己）；读不到错误码的配合、没加载的子装配体
+    记进 ``unreadable``，不猜。真机待验证：子装配体的配合在子装配体文档的特征树里
+    （``IComponent2.GetModelDoc2`` 取文档）；``GetErrorCode2`` 的 by-ref 参数处理在 ``_feature_health`` 里。
+    """
+    health = health or _default_health
+    mates: List[Dict[str, Any]] = []
+    unreadable: List[str] = []
+    scanned = set()
+
+    def scan(doc: Any, scope: str) -> None:
+        key = docs.normalize_path(scope) or scope
+        if key in scanned:
+            return
+        scanned.add(key)
+        for feature in _iter_with_subfeatures(doc):
+            kind = str(_g(feature, "GetTypeName2") or "")
+            if not kind.startswith("Mate") or kind in NON_MATE_TYPES:
+                continue
+            name = str(_g(feature, "Name") or "")
+            try:
+                info = health(feature)
+            except Exception as exc:
+                info = {"health_error": str(exc)}
+            code = info.get("error_code")
+            if code is None:
+                unreadable.append(f"{scope} 的配合 {name}: " + str(info.get("health_error") or "读不到错误码"))
+                continue
+            warning = info.get("is_warning")
+            mates.append({"scope": scope, "name": name, "type": kind, "error_code": int(code),
+                          "is_warning": None if warning is None else bool(warning)})
+
+    scan(asm, _path_of(asm))
+    try:
+        components = list(_g(asm, "GetComponents", False) or ())
+    except Exception as exc:
+        components = []
+        unreadable.append(f"读不到子装配体列表，子装配体里的配合没有检查: {exc}")
+    for component in components:
+        try:
+            path = str(_g(component, "GetPathName") or "")
+            if not path.lower().endswith(".sldasm"):
+                continue
+            sub = _g(component, "GetModelDoc2")
+            if sub is None:
+                if (docs.normalize_path(path) or path) not in scanned:
+                    unreadable.append(f"子装配体 {path} 没有加载（压缩或轻化），里面的配合没有检查")
+                continue
+            scan(sub, path)
+        except Exception as exc:
+            unreadable.append(f"子装配体读取失败: {exc}")
+    return {"mates": mates, "unreadable": unreadable}
+
+
+def compare_mates(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
+    """对比替换前后：新断掉（新出错）的配合、本来就有问题的、消失的、读不到的。
+
+    “新断掉”：替换后错误码非 0 且不是警告，而替换前不存在、错误码为 0 或码不同；只是警告的
+    单列 ``newly_warning``（不触发 revert_if_mates_break）。
+    """
+    index = {(m["scope"], m["name"]): m for m in before["mates"]}
+    seen = set()
+    newly_broken: List[Dict[str, Any]] = []
+    newly_warning: List[Dict[str, Any]] = []
+    already = 0
+    for mate in after["mates"]:
+        key = (mate["scope"], mate["name"])
+        seen.add(key)
+        old = index.get(key)
+        code = mate["error_code"]
+        if code == 0:
+            continue
+        if old is not None and old["error_code"] == code:
+            already += 1
+            continue
+        row = {"scope": mate["scope"], "name": mate["name"], "type": mate["type"], "error_code": code,
+               "is_warning": mate["is_warning"], "error_code_before": None if old is None else old["error_code"]}
+        (newly_warning if mate["is_warning"] is True else newly_broken).append(row)
+    missing = [f"{m['scope']} 的配合 {m['name']}" for k, m in index.items() if k not in seen]
+    return {
+        "before_count": len(before["mates"]), "after_count": len(after["mates"]),
+        "newly_broken_count": len(newly_broken), "newly_broken": newly_broken[:LISTING_LIMIT * 5],
+        "newly_warning_count": len(newly_warning), "newly_warning": newly_warning[:LISTING_LIMIT],
+        "already_abnormal_count": already, "missing_after": missing[:LISTING_LIMIT],
+        "unreadable": list(dict.fromkeys(before["unreadable"] + after["unreadable"]))[:LISTING_LIMIT * 2],
+    }
 
 
 # ---- 主流程 -----------------------------------------------------------------
@@ -282,7 +414,7 @@ def _load_step_body(sw: Any, step_path: str, part_file: str,
             raise ReplaceBodyError("load_step", "STEP 实体 Copy 失败")
     except BaseException:
         if opened_here:
-            _close_step(sw, model, part_file, ops)
+            _close_step(sw, model, part_file, step_path, ops)
         raise
     return model, copy, metrics, opened_here
 
@@ -295,16 +427,17 @@ def _doc_counts(sw: Any) -> Dict[Tuple[str, str], int]:
     return counts
 
 
-def _close_step(sw: Any, model: Any, part_file: str, ops: ReplaceOps) -> Tuple[bool, Optional[str]]:
+def _close_step(sw: Any, model: Any, part_file: str, step_path: str,
+                ops: ReplaceOps) -> Tuple[bool, Optional[str]]:
     """关掉 STEP 临时文档并回读核对：STEP 文档确实少了一个、目标零件还开着才算关对。
 
-    STEP 与零件同名（P117.step 换 P117.SLDPRT）时按标题关可能关到零件，所以必须回读。
-    返回 (是否关对, 说明)。
+    只按文档自己的完整路径（没有就用 STEP 文件完整路径）关，不按标题，所以同名也不会关到零件；
+    仍然回读核对，关不掉就如实说。返回 (是否关对, 说明)。
     """
     key = (str(_g(model, "GetTitle") or ""), docs.normalize_path(_path_of(model)))
     try:
         before = _doc_counts(sw)
-        ops.close_doc(sw, model)
+        ops.close_doc(sw, model, step_path)
         after = _doc_counts(sw)
     except Exception as exc:
         return False, f"关闭 STEP 临时文档出错: {exc}"
@@ -312,39 +445,66 @@ def _close_step(sw: Any, model: Any, part_file: str, ops: ReplaceOps) -> Tuple[b
     if not part_key_open:
         return False, "关闭 STEP 临时文档时目标零件也被关掉了，请检查（零件文件已按流程处理，必要时从备份恢复）"
     if after.get(key, 0) >= before.get(key, 0):
-        return False, "STEP 临时文档没有关掉，请手动关闭（不保存）"
+        return False, "STEP 临时文档没有关掉（不按标题关，防止关错零件），请手动关闭（不保存）"
     return True, None
 
 
-def _revert(model: Any, ops: ReplaceOps, steps: int, before: Dict[str, Any]) -> Optional[bool]:
-    """EditUndo2 撤回并回读：特征树恢复成一个导入特征、体积与替换前一致才算撤回。"""
+def _revert(sw: Any, model: Any, ops: ReplaceOps, part_file: str, old_name: str,
+            before: Dict[str, Any]) -> Tuple[Optional[bool], Any]:
+    """丢弃内存修改、从磁盘重载零件，并回读核对；返回 (是否恢复到替换前, 重载后的文档对象)。
+
+    核对：特征树恰好一个导入特征且名字没变、没有别的建模特征、恰好一个实体、体积面数包围盒与替换前一致。
+    任何一项对不上或重载出错都返回 False，不假装恢复成功。
+    """
+    fresh = model
     try:
-        ops.undo(model, steps)
-        tree = inspect_feature_tree(model)
-        bodies = solid_bodies(model)
-        if tree["others"] or len(tree["imported"]) != 1 or len(bodies) != 1:
-            return False
+        ops.reload(sw, model, part_file)
+        fresh = _resolve_open(sw, part_file)  # 重载后原对象可能失效，重新按路径取
+        tree = inspect_feature_tree(fresh)
+        bodies = solid_bodies(fresh)
+        if tree["others"] or len(tree["imported"]) != 1 or tree["imported"][0][0] != old_name or len(bodies) != 1:
+            return False, fresh
         now = read_body_metrics(bodies[0])
-        return not compare_metrics(before, now)["problems"]
+        return not compare_metrics(before, now)["problems"], fresh
     except Exception:
-        return False
+        return False, fresh
+
+
+def _mates_report(parent: Any, mates_before: Optional[Dict[str, Any]], note: Optional[str],
+                  ops: ReplaceOps) -> Dict[str, Any]:
+    """替换后读配合并与替换前对比；读不到时 status 标明原因，不猜。"""
+    if mates_before is None:
+        return {"status": "unavailable", "message": note or "没有替换前的配合基线"}
+    try:
+        after = ops.read_mates(parent)
+    except Exception as exc:
+        return {"status": "unavailable", "message": f"替换后读取配合失败: {exc}"}
+    return {"status": "ok", **compare_mates(mates_before, after)}
 
 
 def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] = None,
                           backup_dir: Optional[str] = None, parent_path: Optional[str] = None,
+                          revert_if_mates_break: bool = False,
                           ops: Optional[ReplaceOps] = None,
                           now: Callable[[], datetime] = datetime.now) -> Dict[str, Any]:
-    """原地替换零件里唯一的导入实体并保存；失败时返回 status=error 的结构化结果（不抛）。"""
+    """原地替换零件里唯一的导入实体并保存；失败时返回 status=error 的结构化结果（不抛）。
+
+    给了 ``parent_path`` 时替换前后各读一遍配合错误码，新断掉的配合写进 ``parent.mates``；
+    配合断了不算失败、照常保存，除非 ``revert_if_mates_break`` 为真才恢复零件、不保存。
+    """
     ops = ops or ReplaceOps()
-    state: Dict[str, Any] = {"stage": "resolve", "backup": None, "modified": False, "undo_steps": 0}
+    state: Dict[str, Any] = {"stage": "resolve", "backup": None, "modified": False}
     model: Any = None
     step_model: Any = None
     step_opened = False
     part_file = ""
     before: Optional[Dict[str, Any]] = None
+    old_name = ""
     parent: Any = None
     try:
         text = os.path.expanduser(os.path.expandvars(str(step_path or ""))).strip()
+        if revert_if_mates_break and not parent_path:
+            raise ReplaceBodyError("resolve", "revert_if_mates_break 需要同时给 parent_assembly_path")
         if not text.lower().endswith(STEP_EXTENSIONS):
             raise ReplaceBodyError("resolve", "step_path 必须是 .step / .stp 文件")
         if not os.path.isfile(text):
@@ -380,6 +540,17 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
             raise ReplaceBodyError("inspect", f"零件里有 {len(old_bodies)} 个实体，只支持恰好 1 个，未改动任何东西")
         before = read_body_metrics(old_bodies[0])
 
+        mates_before: Optional[Dict[str, Any]] = None
+        mates_note: Optional[str] = None
+        if parent is not None:
+            state["stage"] = "mates"
+            try:
+                mates_before = ops.read_mates(parent)
+            except Exception as exc:
+                mates_note = f"替换前读取配合失败: {exc}"
+                if revert_if_mates_break:
+                    raise ReplaceBodyError("mates", mates_note + "；无法判断配合是否断开，未改动任何东西")
+
         state["stage"] = "backup"
         stamp = now().strftime("%Y%m%d_%H%M%S")
         state["backup"] = _backup(part_file, backup_dir, stamp)
@@ -392,26 +563,22 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         try:
             ops.delete_feature(model, old_feature, old_name)
         except Exception:
-            # 抛错前可能已经删掉：先按“已改”算（读特征树也失败时宁可撤回再回读核对），
-            # 能确认导入特征还在才算没改，否则撤回会误撤别的操作
+            # 抛错前可能已经删掉：先按“已改”算（读特征树也失败时宁可重载再回读核对），
+            # 能确认导入特征还在才算没改
             state["modified"] = True
-            state["undo_steps"] = 1
             try:
                 state["modified"] = not inspect_feature_tree(model)["imported"]
             except Exception:
                 pass
             raise
         state["modified"] = True
-        state["undo_steps"] = 1
         if inspect_feature_tree(model)["imported"]:
-            # 没删掉就没有可撤的改动；这时再 EditUndo2 会撤掉用户之前的操作
+            # 没删掉就没有要恢复的改动
             state["modified"] = False
-            state["undo_steps"] = 0
             raise ReplaceBodyError("replace", f"删除导入特征 {old_name} 没有生效，未改动任何东西")
         new_feature = ops.create_feature(model, body_copy)
         if new_feature is None:
             raise ReplaceBodyError("replace", "CreateFeatureFromBody3 没有返回特征")
-        state["undo_steps"] = 2
         if not ops.rebuild(model):
             raise ReplaceBodyError("replace", "替换后重建失败")
 
@@ -427,16 +594,32 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         if diff["problems"]:
             raise ReplaceBodyError("verify", "回读与 STEP 不一致: " + "；".join(diff["problems"]))
 
+        warnings: List[str] = []
         parent_info = None
         if parent is not None:
             state["stage"] = "parent"
             ops.activate(sw, _path_of(parent))
             rebuilt = bool(ops.rebuild(parent))
+            mates_report = _mates_report(parent, mates_before, mates_note, ops)
+            broken = int(mates_report.get("newly_broken_count") or 0)
+            if revert_if_mates_break and mates_report["status"] != "ok":
+                raise ReplaceBodyError("mates", "替换后无法读取配合状态，无法确认配合没断: "
+                                       + str(mates_report.get("message")), {"mates": mates_report})
+            if revert_if_mates_break and broken:
+                raise ReplaceBodyError(
+                    "mates", f"替换后有 {broken} 个配合断开（revert_if_mates_break=true，已恢复零件、未保存）",
+                    {"mates": mates_report})
             if not rebuilt:
-                raise ReplaceBodyError("parent", "父装配体重建失败")
+                if not broken:
+                    raise ReplaceBodyError("parent", "父装配体重建失败")
+                warnings.append("父装配体重建返回失败，原因多半是下面断开的配合")
+            if broken:
+                warnings.append(f"{broken} 个配合断开（引用了旧实体的面/边），保存后需要重新配合，清单见 parent.mates")
+            elif mates_report["status"] != "ok":
+                warnings.append("没能比较配合前后状态: " + str(mates_report.get("message")))
             report = ops.interference(parent)
             parent_info = {
-                "path": _path_of(parent), "rebuild_ok": rebuilt,
+                "path": _path_of(parent), "rebuild_ok": rebuilt, "mates": mates_report,
                 "interference": {k: report.get(k) for k in
                                  ("status", "interference_count", "severity", "max_volume_mm3", "errors")},
                 "interference_items": list(report.get("items") or [])[:LISTING_LIMIT],
@@ -456,10 +639,9 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         if not ops.save(model):
             raise ReplaceBodyError("save", "保存失败，磁盘上的零件文件状态未知，请对照备份")
 
-        warnings: List[str] = []
         closed = None
         if step_opened:
-            closed, note = _close_step(sw, step_model, part_file, ops)
+            closed, note = _close_step(sw, step_model, part_file, step_path, ops)
             step_opened = False
             if note:
                 warnings.append(note)
@@ -479,37 +661,39 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         }
     except Exception as exc:
         return _failure(sw, exc, state, model, ops, step_model if step_opened else None,
-                        part_file, before=before, parent=parent)
+                        part_file, step_path, before=before, old_name=old_name, parent=parent)
 
 
 def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: ReplaceOps,
-             step_model: Any, part_file: str, *, before: Optional[Dict[str, Any]], parent: Any) -> Dict[str, Any]:
-    """失败收尾：撤回改动（不保存）、关掉自己开的 STEP 文档，说明停在哪、备份在哪、零件改没改。"""
+             step_model: Any, part_file: str, step_path: str, *, before: Optional[Dict[str, Any]],
+             old_name: str, parent: Any) -> Dict[str, Any]:
+    """失败收尾：重载零件恢复（不保存）并回读核对、关掉自己开的 STEP 文档，说明停在哪、备份在哪、零件改没改。"""
     stage = getattr(exc, "stage", state["stage"])
     reverted: Optional[bool] = None
     if state["modified"] and model is not None and before is not None:
         try:
-            ops.activate(sw, part_file)  # 撤回要在零件是活动文档时做（parent 阶段活动的是装配体）
+            ops.activate(sw, part_file)  # 先切回零件（parent 阶段活动的是装配体）
         except Exception:
-            pass  # 切不回也继续撤回，撤不回回读会发现
-        reverted = _revert(model, ops, state["undo_steps"], before)
-        if parent is not None and stage in {"parent", "save"}:
+            pass  # 切不回也继续恢复，恢复不了回读会发现
+        reverted, _fresh = _revert(sw, model, ops, part_file, old_name, before)
+        if parent is not None and stage in {"parent", "mates", "save"}:
             try:
-                ops.rebuild(parent)
+                ops.rebuild(parent)  # 零件恢复后让装配体跟着重建
             except Exception:
                 pass
+    step_note = None
     if step_model is not None:
-        _close_step(sw, step_model, part_file, ops)
+        closed, step_note = _close_step(sw, step_model, part_file, step_path, ops)
     modified_now = bool(state["modified"]) and reverted is not True
     if not state["modified"]:
         advice = "零件没有被改动。"
     elif reverted:
-        advice = "零件的改动已撤回（未保存）。"
+        advice = "零件已从磁盘重新载入，内存里的改动已丢弃（未保存），特征树和实体数已回读核对。"
     else:
-        advice = "零件在内存里已被改动且没撤回：请关闭它且不保存，再从备份恢复。"
+        advice = "零件在内存里已被改动且没恢复：请关闭它且不保存，再从备份恢复。"
     if state["backup"]:
         advice += f" 备份: {state['backup']}"
-    return {
+    result = {
         "status": "error",
         "error_type": type(exc).__name__,
         "stage": stage,
@@ -521,3 +705,7 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
         "backup_path": state["backup"],
         "recovery": advice,
     }
+    if step_note:
+        result["warnings"] = [step_note]
+    result.update(getattr(exc, "details", None) or {})
+    return result

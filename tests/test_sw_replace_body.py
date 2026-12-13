@@ -1,4 +1,4 @@
-"""原地替换导入实体（issue #32）的离线测试：假 COM，不连 SolidWorks。"""
+"""原地替换导入实体（issue #32、#60）的离线测试：假 COM，不连 SolidWorks。"""
 from __future__ import annotations
 
 import json
@@ -40,6 +40,9 @@ class FakeFeature:
     def __init__(self, name, type_name):
         self.Name, self.type_name = name, type_name
         self._next = None
+        self.children = []
+        self._next_sub = None
+        self.error_code, self.is_warning = 0, False
 
     def GetTypeName2(self):
         return self.type_name
@@ -47,21 +50,31 @@ class FakeFeature:
     def GetNextFeature(self):
         return self._next
 
+    def GetFirstSubFeature(self):
+        for first, second in zip(self.children, self.children[1:]):
+            first._next_sub = second
+        return self.children[0] if self.children else None
+
+    def GetNextSubFeature(self):
+        return self._next_sub
+
     def Select2(self, append, mark):
         self.selected = True
         return True
 
 
 class FakePart:
-    """零件：特征链 + 实体；支持删除、CreateFeatureFromBody3、EditUndo2（按快照回退）。"""
+    """零件：特征链 + 实体；支持删除、CreateFeatureFromBody3、ReloadOrReplace（回到磁盘快照）。"""
 
     def __init__(self, path, title="P117", features=None, bodies=None, read_only=False, save_flag=False):
         self.path, self.title = str(path), title
         self.features = features if features is not None else default_features()
         self.bodies = bodies if bodies is not None else [FakeBody()]
         self.read_only, self.save_flag = read_only, save_flag
-        self.history = []
-        self.undo_works = True
+        self.disk_state = (list(self.features), list(self.bodies))  # 磁盘上的样子，重载就回到它
+        self.reload_works = True
+        self.reload_rename = False  # 重载回来的导入特征名与替换前不同
+        self.reload_extra_body = False  # 模拟 318 实测 3a：恢复后实体多出一个
         self.create_volume_factor = 1.0
         self.create_returns_feature = True
         self.rebuild_ok = True
@@ -113,7 +126,6 @@ class FakePart:
         self.calls.append("EditDelete")
         if not self.delete_works:
             return None
-        self.history.append((list(self.features), list(self.bodies)))
         self.features = [f for f in self.features if not getattr(f, "selected", False)]
         self.bodies = []
         return None
@@ -122,7 +134,6 @@ class FakePart:
         self.calls.append(("CreateFeatureFromBody3", simplify, options))
         if not self.create_returns_feature:
             return None
-        self.history.append((list(self.features), list(self.bodies)))
         feature = FakeFeature("Imported1", "BaseBody")
         self.features = self.features + [feature]
         self.bodies = [FakeBody(body.volume_m3 * self.create_volume_factor, body.faces, body.box)]
@@ -131,12 +142,20 @@ class FakePart:
     def ForceRebuild3(self, top_only):
         return self.rebuild_ok
 
-    def EditUndo2(self, steps):
-        self.calls.append(("EditUndo2", steps))
-        if not self.undo_works:
-            return
-        for _ in range(steps):
-            self.features, self.bodies = self.history.pop()
+    def ReloadOrReplace(self, read_only, new_name, discard_changes):
+        """IModelDoc2.ReloadOrReplace：丢弃内存修改，从磁盘重新载入（回到快照）。"""
+        self.calls.append(("ReloadOrReplace", read_only, new_name, discard_changes))
+        if not self.reload_works:
+            raise RuntimeError("重载失败")
+        features, bodies = self.disk_state
+        for feature in features:
+            feature.selected = False
+        self.features, self.bodies = list(features), list(bodies)
+        if self.reload_rename:
+            self.features = self.features[:-1] + [FakeFeature("Other", "BaseBody")]
+        if self.reload_extra_body:
+            self.bodies = self.bodies + [FakeBody()]
+        return 0
 
 
 def default_features():
@@ -148,33 +167,41 @@ def default_features():
 
 
 class FakeStepDoc:
-    def __init__(self, bodies=None, title="P117_new"):
+    def __init__(self, bodies=None, title="P117_new", path=None):
         self.bodies = bodies if bodies is not None else [FakeBody()]
         self.title = title
+        self.path = path  # None：Rig 填成 STEP 文件路径；""：模拟没有路径的导入文档
 
     def GetTitle(self):
         return self.title
 
     def GetPathName(self):
-        return ""
+        return self.path or ""
 
     def GetBodies2(self, body_type, hidden):
         return list(self.bodies)
 
 
 class FakeComponent:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, doc=None):
+        self.path, self.doc = path, doc
 
     def GetPathName(self):
         return self.path
 
+    def GetModelDoc2(self):
+        return self.doc
+
 
 class FakeAssembly:
-    def __init__(self, path, component_paths):
+    def __init__(self, path, component_paths, mates=None, sub_assemblies=None):
         self.path, self.component_paths = str(path), component_paths
         self.rebuilt = 0
         self.rebuild_ok = True
+        self.features = [FakeFeature("MateGroup1", "MateGroup")]
+        self.features[0].children = list(mates or [])
+        self.sub_assemblies = sub_assemblies or []  # [(路径, FakeAssembly 或 None)]
+        self.errors_after_rebuild = {}  # 配合名 -> (错误码, 是否警告)：重建后才出现
 
     def GetType(self):
         return 2
@@ -185,11 +212,22 @@ class FakeAssembly:
     def GetTitle(self):
         return Path(self.path).name
 
+    def FirstFeature(self):
+        for first, second in zip(self.features, self.features[1:]):
+            first._next = second
+        return self.features[0] if self.features else None
+
     def GetComponents(self, top_only):
-        return [FakeComponent(p) for p in self.component_paths]
+        parts = [FakeComponent(p) for p in self.component_paths]
+        return parts + [FakeComponent(path, doc) for path, doc in self.sub_assemblies]
 
     def ForceRebuild3(self, top_only):
         self.rebuilt += 1
+        for doc in [self] + [d for _, d in self.sub_assemblies if d is not None]:
+            for group in doc.features:
+                for mate in group.children:
+                    if mate.Name in self.errors_after_rebuild:
+                        mate.error_code, mate.is_warning = self.errors_after_rebuild[mate.Name]
         return self.rebuild_ok
 
 
@@ -222,6 +260,8 @@ class Rig:
         self.step_file.write_text("ISO-10303-21;")
         self.part = FakePart(self.part_file, **part_kwargs)
         self.step_doc = step_doc or FakeStepDoc()
+        if self.step_doc.path is None:
+            self.step_doc.path = str(self.step_file)
         self.asm = FakeAssembly(tmp_path / "A024.SLDASM", [str(self.part_file)])
         self.sw = FakeSW([self.part, self.asm])
         self.preopen_step = preopen_step
@@ -230,7 +270,7 @@ class Rig:
         self.log = []
         self.save_ok = True
         self.interference_calls = []
-        self.undo_count = 0
+        self.health = lambda f: {"error_code": f.error_code, "is_warning": f.is_warning, "health_status": "x"}
 
         def load_step(sw, path):
             self.log.append(("load_step", path))
@@ -256,7 +296,8 @@ class Rig:
                     "errors": [], "items": [{"index": 0, "volume_mm3": 2.5}]}
 
         self.ops = rb.ReplaceOps(
-            load_step=load_step, activate=activate, save=save, interference=interference)
+            load_step=load_step, activate=activate, save=save, interference=interference,
+            read_mates=lambda asm: rb.read_mates(asm, health=lambda f: self.health(f)))
 
     def run(self, **kwargs):
         kwargs.setdefault("part_path", str(self.part_file))
@@ -281,7 +322,7 @@ def test_replaces_single_imported_feature_and_reads_back(tmp_path):
     assert backup.parent == tmp_path / "_backup_20261212_103000"
     assert backup.read_bytes() == b"part-bytes"
     # 自己读进来的 STEP 文档用完关掉
-    assert result["step_document_closed"] is True and rig.sw.closed == ["P117_new"]
+    assert result["step_document_closed"] is True and rig.sw.closed == [str(rig.step_file)]
     assert result["parent"] is None
 
 
@@ -293,14 +334,14 @@ def test_step_import_feature_type_mbimport_is_accepted(tmp_path):
     assert result["replaced_feature"] == "p58_v1.step<1>"
 
 
-def test_delete_without_effect_errors_without_undo(tmp_path):
-    # EditDelete 没有返回值；删没删看特征树。没删掉时不能 EditUndo2，否则会撤掉用户之前的操作
+def test_delete_without_effect_errors_without_reload(tmp_path):
+    # EditDelete 没有返回值；删没删看特征树。没删掉就没有要恢复的改动，不重载
     rig = Rig(tmp_path)
     rig.part.delete_works = False
     result = rig.run()
     assert result["status"] == "error" and result["stage"] == "replace"
     assert result["part_modified_in_memory"] is False and result["reverted"] is None
-    assert not any(isinstance(c, tuple) and c[0] == "EditUndo2" for c in rig.part.calls)
+    assert not any(isinstance(c, tuple) and c[0] == "ReloadOrReplace" for c in rig.part.calls)
     assert rig.part.saved == 0
 
 
@@ -342,18 +383,19 @@ def test_requires_exactly_one_imported_feature(tmp_path, names, count):
     assert f"实际 {count} 个" in result["message"]
 
 
-def test_volume_mismatch_errors_reverts_and_does_not_save(tmp_path):
+def test_volume_mismatch_errors_reloads_and_does_not_save(tmp_path):
     rig = Rig(tmp_path)
     rig.part.create_volume_factor = 1.001
     result = rig.run()
     assert result["status"] == "error" and result["stage"] == "verify"
     assert "体积" in result["message"]
     assert result["reverted"] is True and result["part_modified_in_memory"] is False
-    assert ("EditUndo2", 2) in rig.part.calls
+    assert ("ReloadOrReplace", False, str(rig.part_file), True) in rig.part.calls  # 丢弃修改、从磁盘重载
+    assert not any(isinstance(c, tuple) and c[0] == "EditUndo2" for c in rig.part.calls)  # 不再靠撤销栈
     assert rig.part.saved == 0
     assert Path(result["backup_path"]).read_bytes() == b"part-bytes"
-    assert [f.Name for f in rig.part.features][-1] == "Imported1"  # 撤回后原导入特征回来了
-    assert rig.sw.closed == ["P117_new"]
+    assert [f.Name for f in rig.part.features][-1] == "Imported1"  # 重载后原导入特征回来了
+    assert rig.sw.closed == [str(rig.step_file)]
 
 
 def test_face_count_and_bbox_mismatch_reported(tmp_path):
@@ -373,10 +415,10 @@ def test_face_count_and_bbox_mismatch_reported(tmp_path):
     assert "面数" in result["message"] and "包围盒" in result["message"]
 
 
-def test_undo_failure_is_reported_not_hidden(tmp_path):
+def test_reload_failure_is_reported_not_hidden(tmp_path):
     rig = Rig(tmp_path)
     rig.part.create_volume_factor = 2.0
-    rig.part.undo_works = False
+    rig.part.reload_works = False
     result = rig.run()
     assert result["status"] == "error"
     assert result["reverted"] is False and result["part_modified_in_memory"] is True
@@ -384,13 +426,31 @@ def test_undo_failure_is_reported_not_hidden(tmp_path):
     assert rig.part.saved == 0
 
 
-def test_create_feature_none_undoes_the_delete(tmp_path):
+def test_recovery_with_extra_body_is_not_reported_as_reverted(tmp_path):
+    # 318 实测 3a：EditUndo2 之后特征树回到原样但实体有 2 个。恢复后回读实体数，对不上就如实报 False
+    rig = Rig(tmp_path)
+    rig.part.create_volume_factor = 2.0
+    rig.part.reload_extra_body = True
+    result = rig.run()
+    assert result["reverted"] is False and result["part_modified_in_memory"] is True
+    assert "没恢复" in result["recovery"]
+
+
+def test_recovery_checks_feature_name_not_just_count(tmp_path):
+    rig = Rig(tmp_path)
+    rig.part.create_volume_factor = 2.0
+    rig.part.reload_rename = True  # 重载回来的导入特征名与替换前不同
+    result = rig.run()
+    assert result["reverted"] is False
+
+
+def test_create_feature_none_reloads_after_the_delete(tmp_path):
     rig = Rig(tmp_path)
     rig.part.create_returns_feature = False
     result = rig.run()
     assert result["status"] == "error" and result["stage"] == "replace"
     assert result["reverted"] is True
-    assert ("EditUndo2", 1) in rig.part.calls
+    assert any(isinstance(c, tuple) and c[0] == "ReloadOrReplace" for c in rig.part.calls)
     assert [f.Name for f in rig.part.features][-1] == "Imported1"
 
 
@@ -418,6 +478,7 @@ def test_parent_assembly_rebuilt_and_interference_checked(tmp_path):
     assert result["parent"]["interference"]["interference_count"] == 1
     assert result["parent"]["interference_items"] == [{"index": 0, "volume_mm3": 2.5}]
     assert rig.interference_calls == [rig.asm] and rig.asm.rebuilt == 1
+    assert result["parent"]["mates"]["status"] == "ok" and result["parent"]["mates"]["newly_broken_count"] == 0
     names = [entry[1] for entry in rig.log if entry[0] == "activate"]
     assert "A024.SLDASM" in names and names[-1] == "P117.SLDPRT"  # 保存前切回零件
 
@@ -454,7 +515,7 @@ def test_step_with_two_bodies_refused_and_temp_doc_closed(tmp_path):
     result = rig.run()
     assert result["status"] == "error" and result["stage"] == "load_step"
     assert result["part_modified_in_memory"] is False and rig.part.calls == []
-    assert rig.sw.closed == ["P117_new"]
+    assert rig.sw.closed == [str(rig.step_file)]
 
 
 def test_preopened_step_document_is_not_closed(tmp_path):
@@ -497,7 +558,11 @@ def test_tool_registered_graded_and_wired(tmp_path, monkeypatch):
         step_path="C:/x/new.step", part_path="C:/x/P117.SLDPRT", parent_assembly_path="C:/x/A024.SLDASM")
     assert server.solidworks_replace_imported_body(params) == {"status": "ok"}
     assert seen == {"sw": "SW", "step": "C:/x/new.step", "part_path": "C:/x/P117.SLDPRT",
-                    "backup_dir": None, "parent_path": "C:/x/A024.SLDASM"}
+                    "backup_dir": None, "parent_path": "C:/x/A024.SLDASM", "revert_if_mates_break": False}
+    seen.clear()
+    server.solidworks_replace_imported_body(server.SolidWorksReplaceImportedBodyInput(
+        step_path="C:/x/new.step", parent_assembly_path="C:/x/A024.SLDASM", revert_if_mates_break=True))
+    assert seen["revert_if_mates_break"] is True
 
 
 def test_error_payload_passes_normalizer_as_error_and_ok_does_not(tmp_path):
@@ -534,32 +599,55 @@ def test_set_writable_prefers_model_doc_then_falls_back_to_extension():
     assert rb._set_writable(legacy) is True and calls == [False]
 
 
-def test_step_document_without_path_is_closed_by_title_and_verified(tmp_path):
-    rig = Rig(tmp_path)
+def test_step_document_without_path_is_closed_by_step_file_path_never_title(tmp_path):
+    rig = Rig(tmp_path, step_doc=FakeStepDoc(path=""))
     result = rig.run()
-    assert rig.sw.closed == ["P117_new"]
-    assert result["step_document_closed"] is True and result["warnings"] == []
+    # 文档没有路径时用 STEP 文件的完整路径；这里假 SW 对不上，如实报没关掉，而不是退回按标题关
+    assert rig.sw.closed == [str(rig.step_file)]
+    assert result["step_document_closed"] is False
+    assert any("没有关掉" in w for w in result["warnings"])
+    assert any(Path(d.GetPathName()).name == "P117.SLDPRT" for d in rig.sw.docs)  # 零件还开着
 
 
-def test_step_document_with_path_is_closed_by_full_path(tmp_path):
-    step_doc = FakeStepDoc()
-    step_doc.GetPathName = lambda: str(tmp_path / "other" / "P117_new.SLDPRT")
+def test_step_document_with_path_is_closed_by_its_own_full_path(tmp_path):
+    step_doc = FakeStepDoc(path=str(tmp_path / "other" / "P117_new.SLDPRT"))
     rig = Rig(tmp_path, step_doc=step_doc)
     result = rig.run()
     assert rig.sw.closed == [str(tmp_path / "other" / "P117_new.SLDPRT")]
-    assert result["step_document_closed"] is True
+    assert result["step_document_closed"] is True and result["warnings"] == []
 
 
-def test_same_name_step_document_close_is_verified_not_assumed(tmp_path):
-    # P117.step 换 P117.SLDPRT：导入文档标题与零件相同，按标题关会关到零件
+def test_same_name_step_document_never_closes_the_part(tmp_path):
+    # 318 实测 3b：P117.step 换 P117.SLDPRT，导入文档标题也是 P117；按标题关会关掉零件
     rig = Rig(tmp_path, step_doc=FakeStepDoc(title="P117"))
+    rig.step_file = tmp_path / "P117.step"
+    rig.step_file.write_text("ISO-10303-21;")
+    rig.step_doc.path = str(rig.step_file)
     result = rig.run()
-    assert result["status"] == "ok"  # 零件此时已保存
+    assert result["status"] == "ok"
+    assert "P117" not in rig.sw.closed  # 绝不按标题
+    assert rig.sw.closed == [str(rig.step_file)]
+    assert result["step_document_closed"] is True and result["warnings"] == []
+    assert any(d is rig.part for d in rig.sw.docs)  # 目标零件仍打开
+    assert not any(d is rig.step_doc for d in rig.sw.docs)
+
+
+def test_same_name_failure_path_closes_step_by_path_and_keeps_part(tmp_path):
+    rig = Rig(tmp_path, step_doc=FakeStepDoc(title="P117", bodies=[FakeBody(), FakeBody()]))
+    result = rig.run()
+    assert result["stage"] == "load_step"
+    assert rig.sw.closed == [str(rig.step_file)] and any(d is rig.part for d in rig.sw.docs)
+
+
+def test_close_step_reports_when_target_part_got_closed(tmp_path):
+    rig = Rig(tmp_path)
+    rig.ops.close_doc = lambda sw, model, step_path: sw.docs.remove(rig.part)  # 假设某实现关错了
+    result = rig.run()
     assert result["step_document_closed"] is False
     assert any("零件也被关掉" in w for w in result["warnings"])
 
 
-def test_parent_failure_switches_back_to_part_before_undo(tmp_path):
+def test_parent_failure_switches_back_to_part_before_reload(tmp_path):
     rig = Rig(tmp_path)
     rig.asm.rebuild_ok = False
     result = rig.run(parent_path=str(rig.asm.path))
@@ -567,8 +655,8 @@ def test_parent_failure_switches_back_to_part_before_undo(tmp_path):
     assert result["reverted"] is True and rig.part.saved == 0
     activations = [entry[1] for entry in rig.log if entry[0] == "activate"]
     assert activations[-1] == "P117.SLDPRT" and "A024.SLDASM" in activations
-    assert rig.part.calls[-1][0] == "EditUndo2"
-    assert rig.asm.rebuilt == 2  # 撤回后再重建一次装配体
+    assert rig.part.calls[-1][0] == "ReloadOrReplace"
+    assert rig.asm.rebuilt == 2  # 恢复后再重建一次装配体
 
 
 def test_delete_that_raises_after_deleting_is_still_reverted(tmp_path):
@@ -582,5 +670,199 @@ def test_delete_that_raises_after_deleting_is_still_reverted(tmp_path):
     rig.ops.delete_feature = delete_then_raise
     result = rig.run()
     assert result["status"] == "error" and result["stage"] == "replace"
-    assert result["reverted"] is True and ("EditUndo2", 1) in rig.part.calls
+    assert result["reverted"] is True
+    assert any(isinstance(c, tuple) and c[0] == "ReloadOrReplace" for c in rig.part.calls)
     assert [f.Name for f in rig.part.features][-1] == "Imported1"
+
+
+# ---- 配合前后对比（issue #60）-------------------------------------------------
+
+def make_mates():
+    concentric = FakeFeature("Concentric1", "MateConcentric")
+    coincident = FakeFeature("Coincident1", "MateCoincident")
+    reference = FakeFeature("MateReference1", "MateReference")  # 不是配合，不读
+    reference.error_code = 99
+    return [concentric, coincident, reference]
+
+
+def rig_with_mates(tmp_path, **kwargs):
+    rig = Rig(tmp_path, **kwargs)
+    rig.asm.features[0].children = make_mates()
+    return rig
+
+
+def test_broken_mate_is_reported_but_replacement_still_saved(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.asm.errors_after_rebuild = {"Concentric1": (51, False)}
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok" and rig.part.saved == 1  # 配合断了不算失败，照常保存
+    mates = result["parent"]["mates"]
+    assert mates["status"] == "ok" and mates["before_count"] == 2 and mates["after_count"] == 2
+    assert mates["newly_broken_count"] == 1
+    assert mates["newly_broken"] == [{
+        "scope": str(rig.asm.path), "name": "Concentric1", "type": "MateConcentric",
+        "error_code": 51, "is_warning": False, "error_code_before": 0}]
+    assert any("1 个配合断开" in w and "重新配合" in w for w in result["warnings"])
+
+
+def test_mate_check_reads_baseline_before_modifying_anything(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    order = []
+    inner = rig.ops.read_mates
+    rig.ops.read_mates = lambda asm: order.append(("read", len(rig.part.calls))) or inner(asm)
+    rig.run(parent_path=str(rig.asm.path))
+    assert order[0] == ("read", 0)  # 第一次读时零件还没被动过
+    assert len(order) == 2 and order[1][1] > 0
+
+
+def test_no_broken_mates_leaves_no_warning(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok" and result["warnings"] == []
+    assert result["parent"]["mates"]["newly_broken"] == []
+
+
+def test_revert_if_mates_break_reloads_part_and_does_not_save(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.asm.errors_after_rebuild = {"Concentric1": (51, False), "Coincident1": (51, False)}
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "error" and result["stage"] == "mates"
+    assert result["reverted"] is True and result["part_modified_in_memory"] is False
+    assert rig.part.saved == 0 and result["disk_file_modified"] is False
+    assert {m["name"] for m in result["mates"]["newly_broken"]} == {"Concentric1", "Coincident1"}
+    assert result["mates"]["newly_broken"][0]["error_code"] == 51
+    assert rig.part.calls[-1][0] == "ReloadOrReplace" and rig.asm.rebuilt == 2
+    assert [f.Name for f in rig.part.features][-1] == "Imported1"
+
+
+def test_revert_flag_without_broken_mates_saves_normally(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "ok" and rig.part.saved == 1
+
+
+def test_revert_flag_requires_parent_and_touches_nothing(tmp_path):
+    rig = Rig(tmp_path)
+    result = rig.run(revert_if_mates_break=True)
+    assert result["status"] == "error" and result["stage"] == "resolve"
+    assert "parent_assembly_path" in result["message"]
+    assert result["backup_path"] is None and rig.part.calls == []
+
+
+def test_already_broken_mate_is_not_counted_as_new(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.asm.features[0].children[0].error_code = 51
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "ok"
+    mates = result["parent"]["mates"]
+    assert mates["newly_broken_count"] == 0 and mates["already_abnormal_count"] == 1
+
+
+def test_warning_level_mate_issue_is_listed_separately_and_does_not_revert(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.asm.errors_after_rebuild = {"Coincident1": (7, True)}
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "ok"
+    mates = result["parent"]["mates"]
+    assert mates["newly_broken_count"] == 0 and mates["newly_warning_count"] == 1
+    assert mates["newly_warning"][0]["name"] == "Coincident1"
+
+
+def test_sub_assembly_mates_are_included_and_unloaded_ones_flagged(tmp_path):
+    rig = Rig(tmp_path)
+    sub_path = str(tmp_path / "SUB.SLDASM")
+    sub = FakeAssembly(sub_path, [], mates=[FakeFeature("SubMate1", "MateCoincident")])
+    rig.asm.sub_assemblies = [(sub_path, sub), (str(tmp_path / "LAZY.SLDASM"), None)]
+    rig.asm.errors_after_rebuild = {"SubMate1": (51, False)}
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok"
+    mates = result["parent"]["mates"]
+    assert mates["before_count"] == 1 and mates["newly_broken_count"] == 1
+    assert mates["newly_broken"][0]["scope"] == sub_path  # 标明是哪个子装配体里的配合
+    assert any("LAZY.SLDASM" in item and "没有加载" in item for item in mates["unreadable"])
+
+
+def test_unreadable_mate_is_marked_not_guessed(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.health = lambda f: ({"error_code": None, "health_error": "COM 出错"} if f.Name == "Coincident1"
+                            else {"error_code": f.error_code, "is_warning": f.is_warning})
+    result = rig.run(parent_path=str(rig.asm.path))
+    mates = result["parent"]["mates"]
+    assert result["status"] == "ok" and mates["before_count"] == 1 and mates["newly_broken_count"] == 0
+    assert any("Coincident1" in item and "COM 出错" in item for item in mates["unreadable"])
+
+
+def test_baseline_unreadable_still_replaces_but_says_so(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    inner = rig.ops.read_mates
+    calls = []
+
+    def flaky(asm):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("读不到")
+        return inner(asm)
+
+    rig.ops.read_mates = flaky
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok" and rig.part.saved == 1
+    assert result["parent"]["mates"]["status"] == "unavailable"
+    assert any("没能比较配合" in w for w in result["warnings"])
+
+
+def test_baseline_unreadable_with_revert_flag_refuses_before_touching(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.ops.read_mates = lambda asm: (_ for _ in ()).throw(RuntimeError("读不到"))
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "error" and result["stage"] == "mates"
+    assert result["backup_path"] is None and rig.part.calls == [] and result["part_modified_in_memory"] is False
+
+
+def test_after_unreadable_with_revert_flag_reverts(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    inner = rig.ops.read_mates
+    calls = []
+
+    def flaky(asm):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("读不到")
+        return inner(asm)
+
+    rig.ops.read_mates = flaky
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "error" and result["stage"] == "mates"
+    assert result["reverted"] is True and rig.part.saved == 0
+
+
+def test_rebuild_failure_with_broken_mates_is_reported_not_fatal(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.asm.rebuild_ok = False
+    rig.asm.errors_after_rebuild = {"Concentric1": (51, False)}
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok" and result["parent"]["rebuild_ok"] is False
+    assert any("重建返回失败" in w for w in result["warnings"])
+    assert result["parent"]["mates"]["newly_broken_count"] == 1
+
+
+def test_compare_mates_changed_code_and_missing():
+    row = lambda name, code, warning=False: {  # noqa: E731
+        "scope": "A", "name": name, "type": "MateCoincident", "error_code": code, "is_warning": warning}
+    before = {"mates": [row("a", 0), row("b", 3), row("c", 0)], "unreadable": ["x"]}
+    after = {"mates": [row("a", 51), row("b", 9), row("d", 51)], "unreadable": ["x", "y"]}
+    report = rb.compare_mates(before, after)
+    assert [(m["name"], m["error_code_before"]) for m in report["newly_broken"]] == [("a", 0), ("b", 3), ("d", None)]
+    assert report["missing_after"] == ["A 的配合 c"] and report["unreadable"] == ["x", "y"]
+
+
+def test_default_close_and_reload_signatures_use_full_path_and_reload_api():
+    from types import SimpleNamespace
+
+    closed = []
+    sw = SimpleNamespace(CloseDoc=lambda name: closed.append(name))
+    rb._close_doc(sw, SimpleNamespace(GetPathName=lambda: "C:/x/a.step", GetTitle=lambda: "a"), "C:/y/b.step")
+    rb._close_doc(sw, SimpleNamespace(GetPathName=lambda: "", GetTitle=lambda: "a"), "C:/y/b.step")
+    assert closed == ["C:/x/a.step", "C:/y/b.step"]  # 永远不是标题
+    seen = []
+    rb._reload(None, SimpleNamespace(ReloadOrReplace=lambda *a: seen.append(a) or 0), "C:/x/p.SLDPRT")
+    assert seen == [(False, "C:/x/p.SLDPRT", True)]

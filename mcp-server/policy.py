@@ -133,7 +133,7 @@ _NOTES: dict[str, str] = {
     "solidworks_run_fea": "会启动本地求解器进程并写结果文件。",
     "solidworks_run_fea_convergence": "会连续启动多次求解器。",
     "solidworks_delete_feature": "会删除特征树中的一个特征并重建文档。",
-    "solidworks_replace_imported_body": "先备份零件，再原地替换其中唯一的导入实体并覆盖保存零件文件；可选重建父装配体（不保存）。",
+    "solidworks_replace_imported_body": "先备份零件，再原地替换其中唯一的导入实体并覆盖保存零件文件；引用旧实体面/边的配合会断，需重新配合；可选重建父装配体并对比配合（不保存）。",
 }
 
 _EFFECTS: dict[str, Effect] = {

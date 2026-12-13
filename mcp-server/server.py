@@ -1478,7 +1478,13 @@ class SolidWorksReplaceImportedBodyInput(BaseInput):
     )
     parent_assembly_path: Optional[str] = Field(
         default=None, min_length=1,
-        description="Optional full path of an open assembly that uses the part: rebuilt after the replacement, then interference-checked (not saved).",
+        description=("Optional full path of an open assembly that uses the part. Every mate's error code (sub-assemblies included) is read before and after; "
+                     "the assembly is rebuilt, newly broken mates are listed (name, type, error code), then interference-checked (not saved)."),
+    )
+    revert_if_mates_break: bool = Field(
+        default=False,
+        description=("Needs parent_assembly_path. Default false: broken mates are only reported and the part is saved anyway. "
+                     "True: if any mate newly breaks (or mates cannot be read), restore the part from disk and do not save."),
     )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
@@ -4304,21 +4310,28 @@ def solidworks_create_ref_plane(params: SolidWorksRefPlaneInput) -> str:
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_replace_imported_body(params: SolidWorksReplaceImportedBodyInput) -> str:
-    """Replace the single imported solid of a part with a new STEP body in place, keeping the part's internal IDs so mates and drawings stay attached.
+    """Replace the single imported solid of a part with a new STEP body in place, keeping the part file and its internal IDs (components in assemblies stay, no "ID mismatch").
+
+    Mates and dimensions that reference faces/edges of the old imported body WILL break (error code 51)
+    and must be re-mated afterwards; only the part file and component identity are preserved. With
+    parent_assembly_path every mate's error code is read before and after and the newly broken mates are
+    listed; broken mates do not fail the call unless revert_if_mates_break=true.
 
     Backs the part file up first, refuses (touching nothing) unless the feature tree holds exactly one
     imported feature and no other modelling feature, swaps the body via CreateFeatureFromBody3, reads
-    back volume, face count and bounding box against the STEP body, optionally rebuilds a parent
-    assembly and runs interference, then saves the part. On any failure after the backup it reports
-    the failing stage, the backup path and whether the part was changed, undoes in-memory changes
-    when it can, and never saves a half-replaced part.
+    back volume, face count and bounding box against the STEP body, optionally rebuilds the parent
+    assembly, compares mates and runs interference, then saves the part. On any failure after the backup
+    it reports the failing stage, the backup path and whether the part was changed, restores the part by
+    reloading it from disk (discarding in-memory changes, read back and verified) and never saves a
+    half-replaced part.
     """
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
         return sw_replace_body.replace_imported_body(
             sw, params.step_path, part_path=params.part_path,
-            backup_dir=params.backup_dir, parent_path=params.parent_assembly_path)
+            backup_dir=params.backup_dir, parent_path=params.parent_assembly_path,
+            revert_if_mates_break=params.revert_if_mates_break)
 
     return _run_locked(op, params.response_format)
 
