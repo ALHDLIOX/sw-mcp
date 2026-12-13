@@ -23,6 +23,10 @@ try:
     from .sw_process import solidworks_processes
 except ImportError:
     from sw_process import solidworks_processes
+try:
+    from .sw_probe import probe_instance, probe_timeout_seconds
+except ImportError:
+    from sw_probe import probe_instance, probe_timeout_seconds
 
 
 DOC_TYPE_MAP = {
@@ -281,6 +285,24 @@ def _attach_existing_with_pid_check(before, requested_version):
     return candidate
 
 
+def ensure_instance_responsive(prog_id):
+    """
+    连接前探活：已注册的实例对 COM 调用没有响应时快速失败，而不是无限阻塞（issue #56）。
+
+    探活在后台线程里取实例并读 RevisionNumber，超时（SW_MCP_PROBE_TIMEOUT，默认 12 秒）就抛
+    SW_INSTANCE_NOT_RESPONDING。没取到实例或调用本身报错不算卡死，照原有流程继续（启动、
+    SW_INSTANCE_NOT_READY 等）。每次连接检查都探，缓存的连接也不例外。
+    """
+    result = probe_instance(prog_id, get_active_object=lambda name: win32com_client.GetActiveObject(name))
+    if result.status != "timeout":
+        return
+    raise SolidWorksConnectionError(
+        "SW_INSTANCE_NOT_RESPONDING", "probe",
+        f"SolidWorks 已注册但 {probe_timeout_seconds():.0f} 秒内没有响应（探活已卡住 {result.stuck_seconds:.0f} 秒）。"
+        "可能在忙（重建、打开大文件、有弹框）或已卡死；请稍后重试，仍无响应时确认没有未存盘文档后调用 solidworks_restart。",
+    )
+
+
 def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metadata=False):
     """
     连接到 SolidWorks 实例。
@@ -298,6 +320,7 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
     """
     ensure_solidworks_installed()
     prog_id = _prog_id_for_version(version)
+    ensure_instance_responsive(prog_id)
     sw = None
     launched_here = False
     dispatched = False

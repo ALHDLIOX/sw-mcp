@@ -11,6 +11,10 @@ MCP 服务本身跑在 Windows 登录会话里，直接从服务进程用
 自动重启（``auto_restart``）要拿到“确实卡死”的证据才杀：同会话、COM 持续不可达，且主窗口
 持续无响应（IsHungAppWindow），或进程已过加载保护期仍没有主窗口。其余情况照旧报
 SW_INSTANCE_NOT_READY 并写明为什么没重启。
+
+已注册进 ROT 的实例卡死（GetActiveObject 能取到、调用却不返回）时，连接前的探活超时会报
+SW_INSTANCE_NOT_RESPONDING（见 sw_probe）；自动重启对它走同一套卡死证据，只是“COM 是否可达”
+改看探活是否恢复，读文档清单也放进探活线程带超时，不会在卡死的实例上再卡一次。
 """
 from __future__ import annotations
 
@@ -24,6 +28,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
+
+try:
+    from .sw_probe import REPROBE_TIMEOUT_SECONDS, ProbeResult, probe_instance, probe_timeout_seconds, shared_probe
+except ImportError:
+    from sw_probe import REPROBE_TIMEOUT_SECONDS, ProbeResult, probe_instance, probe_timeout_seconds, shared_probe
 
 logger = logging.getLogger("sw_mcp.restart")
 
@@ -39,6 +48,17 @@ AUTO_PROBE_SECONDS = 15.0
 AUTO_PROBE_INTERVAL_SECONDS = 1.0
 # 探测期内 CPU 时间增长超过这个值就算“在干活”（重建、打开大文件），不是卡死。
 AUTO_BUSY_CPU_SECONDS = 1.0
+# 已注册但无响应（探活超时）和进程在但取不到实例，是两种不同的“连不上”，错误码分开。
+NOT_READY_CODE = "SW_INSTANCE_NOT_READY"
+NOT_RESPONDING_CODE = "SW_INSTANCE_NOT_RESPONDING"
+AUTO_RECONNECT_CODES = (NOT_READY_CODE, NOT_RESPONDING_CODE)
+# 无响应路径下：每秒复核一次卡住的探活有没有恢复（只想知道恢复没有，不再傻等一个完整超时）；
+# 重启前读文档清单的最长等待（实例若真卡死，探活线程仍卡着，会立刻读不到）。
+AUTO_REPROBE_SECONDS = REPROBE_TIMEOUT_SECONDS
+AUTO_SNAPSHOT_SECONDS = 5.0
+# 已注册（ROT 里能看到）的实例卡死：不立即杀，卡死证据要在多次检查里连续满足这么久才自动重启。
+HUNG_RESTART_ENV = "SW_MCP_HUNG_RESTART_SECONDS"
+DEFAULT_HUNG_RESTART_SECONDS = 300.0
 LAUNCH_TASK_ENV = "SW_MCP_RESTART_TASK"
 RESTART_LOG_ENV = "SW_MCP_RESTART_LOG"
 KILL_WAIT_SECONDS = 30.0
@@ -308,21 +328,41 @@ def _append_log(path: str | None, message: str) -> None:
         logger.warning("重启日志写入 %s 失败: %s", path, exc)
 
 
-def _snapshot_documents(plat: Platform, pids: list[int]) -> dict[str, Any]:
-    """@brief 重启前尽量读文档清单；COM 不可达就写“读不到”。``com_reachable`` 表示 GetActiveObject 是否成功。"""
+def _read_instance(sw: Any) -> dict[str, Any]:
+    """@brief 读已取到实例的进程号和文档清单。"""
+    try:
+        process_id = int(_member(sw, "GetProcessID")) or None
+    except Exception:
+        process_id = None
+    return {**read_documents(sw), "com_reachable": True, "process_id": process_id}
+
+
+def _probe(plat: Platform, fn: Callable[[Any], Any] | None, timeout: float) -> ProbeResult:
+    """@brief 经共享探活线程（带超时）对实例执行 fn；取实例用 ``plat.get_active_object``，测试可替换。"""
+    return probe_instance(PROG_ID, fn, timeout, get_active_object=plat.get_active_object)
+
+
+def _snapshot_documents(plat: Platform, pids: list[int], timed: bool = False) -> dict[str, Any]:
+    """@brief 重启前尽量读文档清单；COM 不可达就写“读不到”。``com_reachable`` 表示 GetActiveObject 是否成功。
+
+    ``timed``：实例已注册但无响应时，读取放进带超时的探活线程，卡死的实例不会让这里再卡一次；
+    读不到按“读不到”处理，能读到说明实例已恢复响应（com_reachable=True）。
+    """
     if not pids:
         return {"readable": False, "com_reachable": False, "documents": [], "error": "没有运行中的 SolidWorks 进程"}
+    if timed:
+        result = _probe(plat, _read_instance, AUTO_SNAPSHOT_SECONDS)
+        if result.status == "ok":
+            return result.value
+        why = "SolidWorks 无响应" if result.status == "timeout" else f"COM 不可达（{result.error}）"
+        return {"readable": False, "com_reachable": False, "documents": [], "error": f"读不到：{why}"}
     sw = None
     try:
         sw = plat.get_active_object(PROG_ID)
     except Exception as exc:
         return {"readable": False, "com_reachable": False, "documents": [], "error": f"读不到：COM 不可达（{exc}）"}
     try:
-        try:
-            process_id = int(_member(sw, "GetProcessID")) or None
-        except Exception:
-            process_id = None
-        return {**read_documents(sw), "com_reachable": True, "process_id": process_id}
+        return _read_instance(sw)
     finally:
         del sw
         gc.collect()  # 杀进程前尽量释放 COM 代理
@@ -343,7 +383,7 @@ def _timeout_seconds(value: float | None, environ: Mapping[str, str] | None = No
 
 def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: str = "手动调用",
                        auto: bool = False, timeout_seconds: float | None = None,
-                       only_pids: list[int] | None = None,
+                       only_pids: list[int] | None = None, unresponsive: bool = False,
                        platform: Platform | None = None,
                        environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     """@brief 重启 SolidWorks，返回结果字典（status 为 ok / blocked / error），预期内的失败不抛异常。
@@ -352,6 +392,9 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     ``confirm`` 必须为 True；有进程但读不到文档、或有未存盘（含读不出是否未存盘）的文档时，没有 ``force`` 一律拒绝。
     ``only_pids`` 只杀这些进程（自动路径用来限定同会话的卡死进程）。
     自动路径（``auto``）若这时 COM 其实可达则不杀，返回 blocked。
+    ``unresponsive``：目标是“已注册但无响应”的实例。读文档清单在探活开着（SW_MCP_PROBE_TIMEOUT 大于 0）时
+    一律走带超时的探活线程，手动重启也一样：实例卡死时读不到清单，按“读不到”处理，需要 ``force``
+    才杀；不会在本线程上无限阻塞并一直占着全局锁。探活关闭时回到旧的直接读取。
     """
     plat = platform or Platform()
     log: list[str] = []
@@ -386,12 +429,12 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     if untouched:
         note(logging.WARNING, f"另有 SLDWORKS 进程 {untouched} 不在本服务所在会话（或会话读不到），不会被重启")
 
-    documents = _snapshot_documents(plat, pids)
+    documents = _snapshot_documents(plat, pids, timed=unresponsive or probe_timeout_seconds(environ) > 0)
     docs = documents["documents"]
     dirty = [d for d in docs if d["dirty"]]
     unknown = [d for d in docs if d["dirty"] is None]
     if auto and documents.get("com_reachable"):
-        return blocked("SW_INSTANCE_NOT_READY",
+        return blocked(NOT_RESPONDING_CODE if unresponsive else NOT_READY_CODE,
                        "重启前复核时 COM 可达（已能取到 SolidWorks 实例），不是卡死，未重启；请直接重试连接。",
                        documents_before=documents)
     if documents["readable"]:
@@ -442,6 +485,8 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         return failed("SW_RESTART_KILL_FAILED", f"进程 {remaining} 在 {KILL_WAIT_SECONDS:.0f} 秒内没有退出，未启动新实例。",
                       killed_pids=[p for p in pids if p not in remaining], documents_before=documents)
     note(logging.INFO, f"已结束进程 {pids}，启动新实例")
+    if shared_probe().abandon():  # 卡在旧实例上的探活线程不再有意义，换新线程服务新实例
+        note(logging.INFO, "已丢弃卡在旧实例上的探活线程")
 
     try:
         plat.launch(executable)
@@ -524,6 +569,43 @@ class AutoRestartLimiter:
 _limiter = AutoRestartLimiter()
 
 
+def hung_restart_seconds(environ: Mapping[str, str] | None = None) -> float:
+    """@brief 已注册实例卡死多久才自动重启；SW_MCP_HUNG_RESTART_SECONDS 可改，默认 300 秒，0 表示首次判定就重启。"""
+    raw = str((environ if environ is not None else os.environ).get(HUNG_RESTART_ENV, "")).strip()
+    try:
+        return max(0.0, float(raw)) if raw else DEFAULT_HUNG_RESTART_SECONDS
+    except ValueError:
+        return DEFAULT_HUNG_RESTART_SECONDS
+
+
+class HangTracker:
+    """已注册实例“持续卡死”的计时器，只在有工具调用进来、跑到 ``auto_restart`` 时才推进，没有后台定时器。
+
+    第一次判定卡死时记下时刻；之后每次检查若仍满足卡死证据就继续计时，``reset`` 清零。进程集合变了
+    （换了实例）或期间有过成功探活（``ok_count`` 变了）也清零：说明中途恢复过。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._since: float | None = None
+        self._pids: tuple[int, ...] = ()
+        self._ok_count: int | None = None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._since, self._pids, self._ok_count = None, (), None
+
+    def mark(self, pids: tuple[int, ...], ok_count: int, now: float) -> float:
+        """@brief 登记一次“仍满足卡死证据”的检查，返回从第一次判定起已持续的秒数。"""
+        with self._lock:
+            if self._since is None or self._pids != pids or self._ok_count != ok_count:
+                self._since, self._pids, self._ok_count = now, pids, ok_count
+            return now - self._since
+
+
+_hang_tracker = HangTracker()
+
+
 def _stuck_evidence(states: list[str | None], age: float | None,
                     cpu: list[float | None] | None = None) -> tuple[str | None, str]:
     """@brief 由探测期间的主窗口状态和 CPU 时间判断单个进程：返回 (卡死证据或 None, 不满足时的说明)。
@@ -553,27 +635,53 @@ def _stuck_evidence(states: list[str | None], age: float | None,
 
 def auto_restart(original: BaseException, *, platform: Platform | None = None,
                  limiter: AutoRestartLimiter | None = None,
-                 environ: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """@brief 进程在、COM 不可达（SW_INSTANCE_NOT_READY）时，仅在有卡死证据时自动重启。
+                 environ: Mapping[str, str] | None = None,
+                 hang_tracker: HangTracker | None = None) -> dict[str, Any]:
+    """@brief 进程在、COM 不可达（SW_INSTANCE_NOT_READY）或已注册但无响应（SW_INSTANCE_NOT_RESPONDING）时，
+    仅在有卡死证据时自动重启。
 
     条件（全部满足才杀）：
     1. 只考虑和本服务进程同会话的 SLDWORKS.exe，其它会话的一律不碰；
-    2. 探测 ``AUTO_PROBE_SECONDS`` 秒内 GetActiveObject 始终取不到（取到就说明 COM 可达，报错不杀）；
+    2. 探测 ``AUTO_PROBE_SECONDS`` 秒内 COM 始终不可用：NOT_READY 看 GetActiveObject 始终取不到，
+       NOT_RESPONDING 看探活线程始终没恢复（取到或恢复就说明没卡死，报错不杀）；
     3. 每个同会话进程都有卡死证据：过了加载保护期，且主窗口持续 IsHungAppWindow 或始终没有主窗口，
        并且探测期内 CPU 时间几乎不增长（增长说明在重建/打开文件，不是卡死）。
-    不满足时抛 code=SW_INSTANCE_NOT_READY 的 RestartError，信息里写明为什么没重启，不占频率额度。
+    不满足时抛与触发错误同码的 RestartError，信息里写明为什么没重启，不占频率额度。
+    无响应路径（实例在 ROT 里、用户可能正在用）要更谨慎：证据满足也先只报错，从第一次判定起要在后续检查里
+    连续满足 ``SW_MCP_HUNG_RESTART_SECONDS``（默认 300 秒）才重启；期间任何一次探活成功、窗口有响应、
+    CPU 在涨、没取到进程都清零。计时只在工具调用进来时推进，不会有后台定时器去杀进程。
+    无响应路径读不到未存盘列表（实例卡着读不了）时同样照旧重启；读得到说明实例已恢复，不杀。
     读不到未存盘列表照 12-08 的决定仍重启，日志里写明。真机待验证：同会话/窗口判定在 318 上的表现。
     """
     plat = platform or Platform()
     log_path = plat.log_file()
+    unresponsive = getattr(original, "code", None) == NOT_RESPONDING_CODE
+    code = NOT_RESPONDING_CODE if unresponsive else NOT_READY_CODE
+    tracker = hang_tracker or _hang_tracker
 
     def refuse(reasons: list[str]) -> RestartError:
+        if unresponsive:
+            tracker.reset()  # 没有（持续的）卡死证据：计时清零
         text = "；".join(reasons)
-        message = (f"未自动重启（没有卡死证据）：{text}。可能原因：服务与 SolidWorks 权限级别或会话不同导致 ROT 看不见、"
-                   f"SolidWorks 仍在加载、有弹框；可稍后重试或先调用 solidworks_recover。原错误: {original}")
+        if unresponsive:
+            hint = ("SolidWorks 可能只是在忙（重建、打开大文件）或有弹框；请稍后重试或先调用 solidworks_recover，"
+                    "确认已卡死且没有未存盘文档后可手动调用 solidworks_restart")
+        else:
+            hint = ("可能原因：服务与 SolidWorks 权限级别或会话不同导致 ROT 看不见、SolidWorks 仍在加载、有弹框；"
+                    "可稍后重试或先调用 solidworks_recover")
+        message = f"未自动重启（没有卡死证据）：{text}。{hint}。原错误: {original}"
         logger.warning(message)
         _append_log(log_path, message)
-        return RestartError("SW_INSTANCE_NOT_READY", message, {"reasons": reasons})
+        return RestartError(code, message, {"reasons": reasons})
+
+    def com_reachable() -> bool:
+        if unresponsive:  # 不在本线程碰卡死的实例：只问探活线程那次卡住的调用恢复了没有
+            return _probe(plat, None, AUTO_REPROBE_SECONDS).status == "ok"
+        try:
+            plat.get_active_object(PROG_ID)
+        except Exception:
+            return False
+        return True
 
     pids = plat.list_pids()
     if pids is None:
@@ -587,11 +695,7 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
     cpu: dict[int, list[float | None]] = {pid: [] for pid in same}
     end = plat.clock() + AUTO_PROBE_SECONDS
     while True:
-        try:
-            plat.get_active_object(PROG_ID)
-        except Exception:
-            pass
-        else:
+        if com_reachable():
             raise refuse(["探测期间 COM 已可达（能取到 SolidWorks 实例），不是卡死，请直接重试连接"])
         for pid in same:
             states[pid].append(plat.window_state(pid))
@@ -611,13 +715,28 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
     if reasons:
         raise refuse(reasons)
 
+    if unresponsive:
+        required = hung_restart_seconds(environ)
+        hung_for = tracker.mark(tuple(sorted(same)), shared_probe().ok_count, plat.clock())
+        if hung_for < required:
+            message = (f"SolidWorks 已注册但无响应，卡死证据已持续 {hung_for:.0f} 秒，需连续 {required:.0f} 秒才自动重启"
+                       f"（只在工具调用时检查，没有后台定时器；期间探活成功、窗口有响应或 CPU 在涨都会清零）。"
+                       f"可稍后重试、先调用 solidworks_recover，或确认没有未存盘文档后手动调用 solidworks_restart。原错误: {original}")
+            logger.warning(message)
+            _append_log(log_path, message)
+            raise RestartError(code, message, {"reasons": [], "hung_seconds": round(hung_for, 1),
+                                               "required_seconds": required})
+
     wait = (limiter or _limiter).acquire()
     if wait is not None:
         raise RestartError("SW_RESTART_RATE_LIMITED",
                            f"{AUTO_RESTART_WINDOW_SECONDS:.0f} 秒内已自动重启过一次，{wait:.0f} 秒后才可再次自动重启；"
                            f"不再重复以防循环。原错误: {original}")
     result = restart_solidworks(confirm=True, force=True, auto=True, only_pids=same, platform=plat, environ=environ,
-                                reason=f"connect 遇到 SW_INSTANCE_NOT_READY，卡死证据 {evidence}: {original}")
+                                unresponsive=unresponsive,
+                                reason=f"connect 遇到 {code}，卡死证据 {evidence}: {original}")
+    if unresponsive:
+        tracker.reset()  # 已经处理过这次卡死，下一次从头计时
     if result["status"] == "blocked":
         (limiter or _limiter).refund()  # 复核时没有杀进程，不占额度
     if result["status"] != "ok":
@@ -627,17 +746,18 @@ def auto_restart(original: BaseException, *, platform: Platform | None = None,
 
 def connect_with_auto_restart(connect: Callable[[], Any], *, platform: Platform | None = None,
                               limiter: AutoRestartLimiter | None = None,
-                              environ: Mapping[str, str] | None = None) -> tuple[Any, dict[str, Any] | None]:
-    """@brief 调 connect；遇 SW_INSTANCE_NOT_READY 且未关闭自动重启时重启后再连一次。
+                              environ: Mapping[str, str] | None = None,
+                              hang_tracker: HangTracker | None = None) -> tuple[Any, dict[str, Any] | None]:
+    """@brief 调 connect；遇 SW_INSTANCE_NOT_READY / SW_INSTANCE_NOT_RESPONDING 且未关闭自动重启时重启后再连一次。
 
     返回 (connect 的结果, 自动重启信息或 None)。进程不存在时 connect 自己会启动，不走这里。
     """
     try:
         return connect(), None
     except Exception as exc:
-        if getattr(exc, "code", None) != "SW_INSTANCE_NOT_READY" or not auto_restart_enabled(environ):
+        if getattr(exc, "code", None) not in AUTO_RECONNECT_CODES or not auto_restart_enabled(environ):
             raise
-        info = auto_restart(exc, platform=platform, limiter=limiter, environ=environ)
+        info = auto_restart(exc, platform=platform, limiter=limiter, environ=environ, hang_tracker=hang_tracker)
     try:
         return connect(), info
     except Exception as exc:
