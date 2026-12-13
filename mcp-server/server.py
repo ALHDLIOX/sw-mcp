@@ -656,7 +656,7 @@ class SolidWorksSketchOnPlaneInput(BaseInput):
     )
     center_x_mm: float = Field(default=0.0, description="Profile center X in sketch coordinates (the sketch's own X axis), mm.")
     center_y_mm: float = Field(default=0.0, description="Profile center Y in sketch coordinates (the sketch's own Y axis), mm.")
-    radius_mm: Optional[float] = Field(default=None, gt=0.0, le=2500.0, description="Circle radius, mm.")
+    radius_mm: Optional[float] = Field(default=None, gt=0.0, le=2500.0, description="Circle radius, mm; for shape='slot' the slot half-width (slot width = 2 * radius_mm).")
     width_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Rectangle width, mm.")
     height_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Rectangle height, mm.")
     corner_x2_mm: Optional[float] = Field(default=None, description="Corner rectangle second corner X, mm.")
