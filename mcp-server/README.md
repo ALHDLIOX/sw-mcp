@@ -8,6 +8,8 @@
 
 SolidWorks 是 Windows 桌面 COM 应用，不适合远程多客户端并发；因此本 server 默认使用 `stdio`，并在内部用全局锁串行执行所有 SolidWorks 操作。
 
+同步工具都在专用线程池里执行（SW 工具池 16 线程；`solidworks_recover` 和 `solidworks_health_check` 另用 2 线程的诊断池），事件循环不会被一个卡住的工具占住。SolidWorks 操作仍靠全局锁串行：锁被占时后来的工具最多等 300 秒，然后返回 `SolidWorksBusyTimeout`；`solidworks_recover` 不拿锁读锁状态、枚举并可关闭对话框，只在 COM 探活那一步用 `probe_timeout_seconds` 试锁，被占时返回 `status=locked`（带 `holder` 和 `dialogs`）；`solidworks_health_check` 的依赖和注册检查不拿锁，`start_solidworks=true` 时用 `lock_timeout_seconds`（默认 3 秒）试锁，被占时跳过在线检查并报告占用者。每个线程拿到锁后各自 CoInitialize（STA），只用本线程的连接缓存和草图选择缓存。
+
 除 `stdio` 外，还可用 `--transport streamable-http` 把同一套工具以 HTTP 方式暴露，供**不在同一台机器上**的 MCP 客户端连接（例如 Linux 上的 agent 远程驱动 Windows 上的 SolidWorks）。此时全局串行锁依然生效，请仍然只接一个客户端。
 
 ## 环境要求
@@ -476,7 +478,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 
 - 不开放任意 Python/VBA 执行工具，避免 MCP 客户端直接执行不受控脚本。
 - CAD Studio 无头/门禁工具使用 `cadstudio_` 前缀，SolidWorks 原生工具使用 `solidworks_` 前缀，避免与其他 MCP server 冲突。
-- 所有 COM 操作串行执行，降低 SolidWorks 桌面会话崩溃概率。
+- 所有 COM 操作串行执行（全局锁，工具在线程池里排队等锁），降低 SolidWorks 桌面会话崩溃概率。
 - 错误返回包含建议动作，方便 LLM 自行纠错。
 
 ## 已知限制

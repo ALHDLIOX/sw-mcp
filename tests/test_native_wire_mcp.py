@@ -1,6 +1,7 @@
 """@brief 原生路径工具的宿主启动、延迟连接和执行结果回归。"""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import subprocess
@@ -72,7 +73,7 @@ def test_connection_is_resolved_after_loader_under_host_lock(monkeypatch, tmp_pa
     monkeypatch.setattr(server, "_artifact_access", lambda: type("Artifacts", (), {"publish": lambda self, payload: []})())
     monkeypatch.setattr(native, "invoke_native", inspect)
     params = native.Target(expected_document_path=str(tmp_path / "target.sldprt"))
-    result = json.loads(server.mcp._tool_manager._tools["solidworks_inspect_native_geometry"].fn(params))
+    result = json.loads(asyncio.run(server.mcp._tool_manager._tools["solidworks_inspect_native_geometry"].fn(params)))
     assert result["status"] == "ok"
     assert calls == ["load", "connect", "inspect"]
 
@@ -110,7 +111,7 @@ def test_native_results_preserve_success_and_save_facts(operation, monkeypatch, 
     monkeypatch.setattr(server, "_artifact_access", lambda: SimpleNamespace(publish=lambda payload: []))
     monkeypatch.setattr(native, "invoke_native", invoke)
     tool_name, params = requests[operation]
-    result = json.loads(server.mcp._tool_manager._tools[tool_name].fn(params))
+    result = json.loads(asyncio.run(server.mcp._tool_manager._tools[tool_name].fn(params)))
     assert result == backend_result
     assert calls == [{"dry_run": "build"}.get(operation, operation)]
 
