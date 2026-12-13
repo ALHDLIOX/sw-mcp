@@ -1,6 +1,9 @@
 """读 STEP 的共用部分（sw_step_bodies）与两个工具共用后的一致性：假 COM，不连 SolidWorks。"""
 from __future__ import annotations
 
+import contextlib
+import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,8 +21,9 @@ from scripts import sw_step_bodies as sb  # noqa: E402
 from tests.test_sw_replace_body import FakeStepDoc, Rig  # noqa: E402
 
 
-def fake_option_ops(prefs, state_path):
+def fake_option_ops(prefs, state_path, lock=None):
     return sb.OptionOps(
+        lock=lock or contextlib.nullcontext,
         resolve_option=lambda name, fallback: {"swMultiCAD_Enable3DInterconnect": 691,
                                                "swImportMultBodyAsPartData": 220,
                                                "swImportNeutralAssemblyStructureMapping": 579}.get(name, fallback),
@@ -142,3 +146,76 @@ def test_close_and_verify_reports_collateral_closes():
 
     ok, note = sb.close_and_verify(sw, temp, close_two, lambda: True)
     assert ok is False and "多关了别的文档" in note and "Other" in note
+
+
+# ---- 跨进程锁、状态文件时效、遗留恢复失败 ------------------------------------
+
+def test_import_lock_blocks_a_second_holder_and_releases(tmp_path):
+    path = str(tmp_path / "lock")
+    with sb.ImportLock(path=path, timeout=0.2):
+        with pytest.raises(sb.StepBodiesError, match="另一个导入正在进行"):
+            with sb.ImportLock(path=path, timeout=0.2):
+                pass
+    with sb.ImportLock(path=path, timeout=0.2):  # 释放后可以再拿
+        pass
+    assert not os.path.exists(path)
+
+
+def test_import_lock_clears_a_stale_lock_from_a_dead_process(tmp_path):
+    path = tmp_path / "lock"
+    path.write_text("999999999")  # 不存在的进程号
+    with sb.ImportLock(path=str(path), timeout=0.2):
+        assert path.read_text() == str(os.getpid())
+
+
+def test_busy_lock_leaves_options_and_state_untouched(tmp_path):
+    prefs = {691: True, 220: False, 579: 7}
+    state = tmp_path / "state.json"
+    path = str(tmp_path / "lock")
+    ops = fake_option_ops(prefs, state, lock=lambda: sb.ImportLock(path=path, timeout=0.1))
+    loaded = []
+    with sb.ImportLock(path=path, timeout=0.1):  # 另一个进程正在导入
+        with pytest.raises(sb.StepBodiesError, match="另一个导入正在进行"):
+            sb.load_step_with_options(None, "x.step", ops, False, {}, load=lambda sw, p: loaded.append(p))
+    assert loaded == [] and prefs == {691: True, 220: False, 579: 7} and not state.exists()
+
+
+def test_lock_is_held_across_the_whole_load(tmp_path):
+    events = []
+
+    class Recording:
+        def __enter__(self):
+            events.append("lock")
+
+        def __exit__(self, *_):
+            events.append("unlock")
+
+    prefs = {691: True, 220: False, 579: 7}
+    ops = fake_option_ops(prefs, tmp_path / "state.json", lock=Recording)
+    sb.load_step_with_options(None, "x.step", ops, False, {}, load=lambda sw, p: events.append("load") or object())
+    assert events == ["lock", "load", "unlock"]
+
+
+def test_stale_state_file_is_not_applied_automatically(tmp_path):
+    prefs = {691: False, 220: True, 579: 2}
+    state = tmp_path / "state.json"
+    ops = fake_option_ops(prefs, state)
+    ops.now = lambda: 10 * 24 * 3600.0
+    state.write_text(json.dumps({"written_at": 1.0, "saved": [
+        {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False}]}), encoding="utf-8")
+    report = sb.recover_leftover_options(None, ops)
+    assert report["restored"] == [] and "超过" in report["failed"][0] and prefs[691] is False and state.exists()
+
+
+def test_failed_leftover_recovery_stops_the_import(tmp_path):
+    prefs = {691: False, 220: True, 579: 2}
+    state = tmp_path / "state.json"
+    ops = fake_option_ops(prefs, state)
+    state.write_text(json.dumps({"written_at": ops.now(), "saved": [
+        {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False}]}), encoding="utf-8")
+    ops.set_toggle = lambda sw, i, v: None  # 写不回去
+    loaded, report = [], {}
+    with pytest.raises(sb.StepBodiesError, match="没能恢复"):
+        sb.load_step_with_options(None, "x.step", ops, False, report, load=lambda sw, p: loaded.append(p))
+    assert loaded == [] and report["leftover"]["failed"] and state.exists()  # 没在错的“原值”上再改一轮，旧记录还在
+    assert json.loads(state.read_text(encoding="utf-8"))["saved"][0]["original"] is True

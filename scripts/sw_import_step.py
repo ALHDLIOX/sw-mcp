@@ -86,9 +86,17 @@ def merge_pieces(pieces: List[Any], fuse: Callable[[Any, Any], Tuple[List[Any], 
     return blocks
 
 
-def _boxes_touch(a: Any, b: Any) -> bool:
-    """两个实体的包围盒是否相交或贴合（容差 1e-3 mm）。"""
-    first, second = read_body_metrics(a), read_body_metrics(b)
+def _boxes_touch(a: Any, b: Any, cache: Optional[Dict[int, Dict[str, Any]]] = None) -> bool:
+    """两个实体的包围盒是否相交或贴合（容差 1e-3 mm）；每个实体的包围盒只读一次（``cache``）。
+    读不出来就当“可能相交”，让真正的布尔去判断。"""
+    cache = cache if cache is not None else {}
+    try:
+        for body in (a, b):
+            if id(body) not in cache:
+                cache[id(body)] = read_body_metrics(body)
+    except Exception:
+        return True
+    first, second = cache[id(a)], cache[id(b)]
     return all(first["bbox_min_mm"][k] <= second["bbox_max_mm"][k] + 1e-3
                and second["bbox_min_mm"][k] <= first["bbox_max_mm"][k] + 1e-3 for k in range(3))
 
@@ -150,8 +158,11 @@ def _fuse(main: Any, tool: Any) -> Tuple[List[Any], int]:
     import pythoncom  # noqa: PLC0415
     from win32com.client import VARIANT  # noqa: PLC0415
     error = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-    result = list(main.Operations2(SW_BODY_ADD, tool, error) or ())
-    return result, int(getattr(error, "value", 0) or 0)
+    result = main.Operations2(SW_BODY_ADD, tool, error)
+    code = int(getattr(error, "value", 0) or 0)
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], int):
+        result, code = result  # makepy 前期绑定可能把 [out] errorCode 并进返回值：(实体数组, code)
+    return list(result or ()), code
 
 
 def _rollback_at_end(model: Any) -> Optional[bool]:
@@ -303,7 +314,8 @@ def _prepare_pieces(bodies: List[Any], step_metrics: Dict[str, Any], merge: bool
     info: Dict[str, Any] = {"effective": False, "fallback_reason": None}
     pieces = copies
     if merge:
-        merged = merge_pieces(copies, ops.fuse, ops.copy_body, _boxes_touch)
+        box_cache: Dict[int, Dict[str, Any]] = {}
+        merged = merge_pieces(copies, ops.fuse, ops.copy_body, lambda a, b: _boxes_touch(a, b, box_cache))
         merged_metrics = aggregate_metrics([read_body_metrics(p) for p in merged])
         volumes = [read_body_metrics(b)["volume_mm3"] for b in bodies]
         problems = check_merge(step_metrics, volumes, merged_metrics)
@@ -396,6 +408,20 @@ def _run(sw, active, step_path, merge, use_3d, output_dir, part_name, insert, op
     step_metrics = aggregate_metrics([read_body_metrics(b) for b in bodies])
     pieces, expected, merge_info = _prepare_pieces(bodies, step_metrics, merge, ops)
 
+    if assembly and ctx["temp"] is not None:
+        # 实体副本已取完：趁还没有同名文档，先关掉临时文档。默认新零件名就是 STEP 文件名，而临时文档标题是
+        # “<STEP 名>.SLDPRT”，等新零件另存之后再关就会因同名关不掉。真机待验证：关掉后副本仍可用于建特征。
+        state["stage"] = "close_temp"
+        closed, note = close_step_document(sw, ops, ctx["temp"], text, active)
+        ctx["temp_closed"] = closed
+        if closed:
+            ctx["temp"] = None
+        else:
+            ctx["notes"].append(note)
+            if sb.doc_stem(str(_g(temp, "GetTitle") or "")) == sb.doc_stem(new_file):
+                raise ImportStepError("close_temp", "STEP 临时文档没关掉，且与要存的新零件同名（SolidWorks 不允许同名文档并存）；"
+                                      "请换 part_name，或先手动关闭这个临时文档")
+
     if assembly:
         state["stage"] = "new_part"
         target = ctx["target"] = ops.new_part(sw)
@@ -403,9 +429,10 @@ def _run(sw, active, step_path, merge, use_3d, output_dir, part_name, insert, op
             raise ImportStepError("new_part", "新建零件失败")
         if os.path.exists(new_file):  # 离 resolve 检查隔了整段 LoadFile4，另存会静默覆盖，所以再查一次
             raise ImportStepError("new_part", f"目标零件文件已存在，不覆盖: {new_file}")
-        if not ops.save_as(target, new_file) or not _path_of(target):
+        saved_ok = ops.save_as(target, new_file)
+        state["new_file_created"] = os.path.exists(new_file)  # 上面刚确认过不存在：现在有了就是本次写出的，失败也要能清理
+        if not saved_ok or not _path_of(target):
             raise ImportStepError("new_part", f"新零件另存失败: {new_file}")
-        state["new_file_created"] = True
     else:
         target = ctx["target"] = active
     state["names_before"] = ops.feature_names(target)
@@ -445,12 +472,14 @@ def _run(sw, active, step_path, merge, use_3d, output_dir, part_name, insert, op
         result["component"] = insert(new_file)
 
     state["stage"] = "close_temp"
+    if "temp_closed" in ctx:
+        result["temp_document_closed"] = ctx["temp_closed"]  # 装配体分支已经提前关过
     if ctx["temp"] is not None:
-        closed, note = close_step_document(sw, ops, ctx["temp"], ctx["step"], target)
+        closed, note = close_step_document(sw, ops, ctx["temp"], ctx["step"], active if assembly else target)
         result["temp_document_closed"] = closed
         if closed:
             ctx["temp"] = None
-        if note:
+        if note and note not in result["warnings"]:
             result["warnings"].append(note)
     if not assembly:
         result["document_note"] = "已加入当前零件，未保存"
@@ -528,9 +557,9 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], ctx: Dict[str, Any]
     rolled_back: Optional[bool] = None
     if not assembly and state["created"] and target is not None and state["names_before"] is not None:
         rolled_back = _rollback(target, state["created"], ops, state["names_before"])
-    temp_closed: Optional[bool] = None
+    temp_closed: Optional[bool] = ctx.get("temp_closed")  # 装配体分支提前关过的结果
     if ctx["temp"] is not None:
-        temp_closed = close_step_document(sw, ops, ctx["temp"], ctx["step"], target)[0]
+        temp_closed = close_step_document(sw, ops, ctx["temp"], ctx["step"], active if assembly else target)[0]
     payload: Dict[str, Any] = {
         "status": "error", "error_type": type(exc).__name__, "stage": stage, "message": str(exc),
         "rolled_back": rolled_back, "temp_document_closed": temp_closed, "options": ctx["options"],

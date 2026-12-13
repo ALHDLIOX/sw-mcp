@@ -1,6 +1,7 @@
 """把 STEP 导入当前零件或装配体（issue #44）的离线测试：假 COM 对象，不连 SolidWorks。"""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import tempfile
@@ -77,7 +78,7 @@ class Rig:
     def __init__(self, sw, step_bodies, *, temp_path="", fuse=None, resolve=None, reuse=False,
                  create_fails_at=None, create_scale=1.0, load_error=None, close_removes_all=False,
                  temp_type=1, state_path=None, at_end=True, save_as_fails=False, save_fails=False,
-                 keep_active=False):
+                 keep_active=False, partial_file=False):
         self.sw, self.step_bodies = sw, step_bodies
         self.temp_path, self.reuse, self.temp_type = temp_path, reuse, temp_type
         self.create_fails_at, self.create_scale, self.load_error = create_fails_at, create_scale, load_error
@@ -88,6 +89,7 @@ class Rig:
         self.removed_dirs, self.removed_files = [], []
         self.new_part_doc = None
         self.save_as_fails, self.save_fails, self.keep_active = save_as_fails, save_fails, keep_active
+        self.partial_file = partial_file
         self.state_path = state_path or str(Path(tempfile.mkdtemp()) / "state.json")
         self.state_during_load = None
         ids = {"swMultiCAD_Enable3DInterconnect": 691, "swImportMultBodyAsPartData": 900,
@@ -99,6 +101,7 @@ class Rig:
             save=self._save, close_by_name=self._close,
             activate=self._activate, active_doc=lambda sw: sw.ActiveDoc,
             rollback_at_end=lambda m: at_end, state_path=lambda: self.state_path,
+            lock=contextlib.nullcontext,
             copy_body=lambda b: b.Copy(),
             fuse=fuse or (lambda a, b: ([], 1)), create_feature=self._create, rebuild=self._rebuild,
             delete_feature=self._delete, feature_names=lambda m: [f.Name for f in m.features],
@@ -127,7 +130,8 @@ class Rig:
         if self.reuse:
             self.temp = sw.GetDocuments[0]
             return self.temp
-        self.temp = FakeDoc("P117", self.temp_path, self.temp_type, self.step_bodies)
+        # 318 实测：LoadFile4 读进来的 STEP 文档标题是“<STEP 文件名>.SLDPRT”
+        self.temp = FakeDoc(f"{Path(path).stem}.SLDPRT", self.temp_path, self.temp_type, self.step_bodies)
         sw.GetDocuments.append(self.temp)
         return self.temp
 
@@ -137,8 +141,15 @@ class Rig:
         return self.new_part_doc
 
     def _save_as(self, model, path):
-        if self.save_as_fails:
+        # 和真机一样：SolidWorks 不允许内存里同时有两个同名文档
+        stem = Path(path).stem.lower()
+        if any(d is not model and Path(d.title).stem.lower() == stem for d in self.sw.GetDocuments):
             return False
+        if self.save_as_fails:
+            if self.partial_file:
+                Path(path).write_text("半截")
+            return False
+        Path(path).write_text("sldprt")
         model.path = path
         model.title = Path(path).stem
         self.saved_as.append(path)
@@ -220,17 +231,17 @@ def test_unsaved_part_is_fine_and_pathless_temp_closed_by_unique_title(tmp_path)
     result = run(rig, part, step_file(tmp_path))
     assert result["status"] == "ok" and result["temp_document_closed"] is True
     # 318 实测：LoadFile4 的 STEP 文档没有路径、按路径关不掉；标题唯一且与目标不同名才按标题关
-    assert sw.closed_by == ["P117"] and sw.GetDocuments == [part]
+    assert sw.closed_by == ["model.SLDPRT"] and sw.GetDocuments == [part]
     assert rig.saved_as == []  # 不再为了拿路径把临时文档另存
 
 
-def test_same_title_step_and_part_never_closed_by_title(tmp_path):
-    part = FakeDoc("P117", r"C:\w\P117.SLDPRT", 1, [])
+def test_same_name_step_and_part_never_closed_by_title(tmp_path):
+    part = FakeDoc("model", r"C:\w\model.SLDPRT", 1, [])  # 零件和 STEP 同名：临时文档标题是 model.SLDPRT
     sw = FakeSw([part])
-    rig = Rig(sw, two_bodies())  # STEP 文档没有路径，标题也是 P117
+    rig = Rig(sw, two_bodies())
     result = run(rig, part, step_file(tmp_path))
     assert result["status"] == "ok" and result["temp_document_closed"] is False
-    assert "P117" not in sw.closed_by and sw.closed_by == [str(tmp_path / "model.step")]  # 只试 STEP 路径，关不掉
+    assert "model.SLDPRT" not in sw.closed_by and sw.closed_by == [str(tmp_path / "model.step")]  # 只试 STEP 路径，关不掉
     assert part in sw.GetDocuments  # 零件没被关
     assert any("没有关掉" in w for w in result["warnings"])
 
@@ -718,7 +729,8 @@ def test_leftover_restore_leaves_values_the_user_changed_since(tmp_path):
     Path(rig.state_path).write_text(json.dumps({"saved": [
         {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False},
         {"label": "中性装配结构映射", "id": 901, "kind": "int", "original": 3, "set": 2},
-    ]}), encoding="utf-8")
+    ], "written_at": 1000.0}), encoding="utf-8")
+    rig.ops.now = lambda: 1060.0
     report = imp.recover_leftover_options(sw, rig.ops)
     assert report == {"restored": [], "failed": []} and sw.prefs[901] == 7  # 用户现在的 7 不是导入时的 2：不动
 
@@ -749,6 +761,79 @@ def test_failure_path_reports_options_that_did_not_come_back(tmp_path):
     assert result["status"] == "error" and result["stage"] == "load_step"
     assert any("3D Interconnect" in w and "原值 True" in w for w in result["warnings"])
     assert "原值 True" in result["recovery"] and Path(rig.state_path).exists()
+
+
+def test_assembly_default_name_closes_temp_document_before_the_new_part_is_saved(tmp_path):
+    # 默认新零件名 = STEP 文件名，与临时文档标题“<STEP 名>.SLDPRT”同名：必须在新零件另存之前关掉临时文档
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    order = []
+    real_close, real_save_as = rig.ops.close_by_name, rig.ops.save_as
+    rig.ops.close_by_name = lambda s_, n: order.append(("close", n)) or real_close(s_, n)
+    rig.ops.save_as = lambda m, p: order.append(("save_as", Path(p).name)) or real_save_as(m, p)
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: {"component": {}})
+    assert result["status"] == "ok" and result["temp_document_closed"] is True
+    assert order == [("close", "model.SLDPRT"), ("save_as", "model.SLDPRT")]
+    assert result["warnings"] == [] and result["part_path"].endswith("model.SLDPRT")
+    assert sw.GetDocuments == [asm, rig.new_part_doc]  # 没有留下同名的未保存临时文档
+
+
+def test_assembly_stops_when_temp_document_cannot_be_closed_and_names_clash(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    sw.GetDocuments.append(FakeDoc("model.SLDASM", r"C:\x\model.SLDASM", 2))  # 标题（去扩展名）不唯一：不敢按标题关
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
+    assert result["status"] == "error" and result["stage"] == "close_temp" and "同名" in result["message"]
+    assert rig.new_part_doc is None and rig.saved_as == []  # 新零件还没建，更没另存
+    assert "没有被改动" in result["recovery"]
+
+
+def test_assembly_with_other_part_name_tolerates_a_temp_document_that_cannot_be_closed(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    sw.GetDocuments.append(FakeDoc("model.SLDASM", r"C:\x\model.SLDASM", 2))
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), part_name="bracket", insert=lambda p: {})
+    assert result["status"] == "ok" and result["temp_document_closed"] is False
+    assert any("没有关掉" in w for w in result["warnings"])
+
+
+def test_save_as_that_fails_after_writing_a_file_still_cleans_it_up(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path, save_as_fails=True, partial_file=True)
+    new_path = str(out_dir / "model.SLDPRT")
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
+    assert result["status"] == "error" and result["stage"] == "new_part"
+    assert result["new_part_removed"] is True and rig.removed_files == [new_path]  # SW 写出了半截文件：本次创建的，要清
+
+
+def test_fuse_tuple_return_from_early_bound_proxy_is_understood(monkeypatch):
+    import types
+
+    fake_pythoncom = types.SimpleNamespace(VT_BYREF=0x4000, VT_I4=3)
+    fake_client = types.SimpleNamespace(VARIANT=lambda *a: types.SimpleNamespace(value=0))
+    monkeypatch.setitem(sys.modules, "pythoncom", fake_pythoncom)
+    monkeypatch.setitem(sys.modules, "win32com", types.SimpleNamespace(client=fake_client))
+    monkeypatch.setitem(sys.modules, "win32com.client", fake_client)
+    body = FakeBody()
+    main = types.SimpleNamespace(Operations2=lambda op, tool, err: ((body,), 0))
+    assert imp._fuse(main, body) == ([body], 0)
+    main2 = types.SimpleNamespace(Operations2=lambda op, tool, err: [body, body])  # 长度 2 的实体数组不能被当成元组
+    assert imp._fuse(main2, body) == ([body, body], 0)
+
+
+def test_box_reads_are_cached_and_unreadable_box_means_maybe_touching():
+    reads = []
+
+    class Counting(FakeBody):
+        def GetBodyBox(self):
+            reads.append(1)
+            return super().GetBodyBox()
+
+    a, b, c = Counting(), Counting(), Counting()
+    cache = {}
+    imp._boxes_touch(a, b, cache)
+    imp._boxes_touch(a, c, cache)
+    imp._boxes_touch(b, c, cache)
+    assert len(reads) == 3  # 每个实体只读一次
+    broken = FakeBody()
+    broken.GetMassProperties = lambda d: []
+    assert imp._boxes_touch(broken, a, {}) is True
 
 
 # ---- 小函数 -----------------------------------------------------------------

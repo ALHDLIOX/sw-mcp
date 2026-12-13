@@ -19,6 +19,7 @@ import json
 import math
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -35,6 +36,10 @@ VOLUME_ABS_TOL_MM3 = 1e-3
 BBOX_TOL_MM = 1e-4
 # 错误信息里最多列出的条目数
 LISTING_LIMIT = 10
+# 状态文件超过这个年龄就不自动恢复（用户可能后来有意把选项设成了同一个值），只在 warnings 里提醒
+STATE_MAX_AGE_SECONDS = 24 * 3600
+# 等其它进程里的导入结束的最长时间
+LOCK_WAIT_SECONDS = 20.0
 
 # swCreateFeatureBodyOpts_e.swCreateFeatureBodyCheck
 SW_CREATE_FEATURE_BODY_CHECK = 1
@@ -192,6 +197,78 @@ def default_state_path() -> str:
     return os.path.join(base, "sw-mcp", "import_options_state.json")
 
 
+class ImportLock:
+    """跨进程互斥：同一台机器上同一时间只有一个进程在改导入选项。
+
+    Windows 用命名 Mutex（做法同 sw_connect._LaunchGuard），其它平台用带进程号的独占锁文件（过期锁自动清理）。
+    拿不到锁就抛 ``StepBodiesError``，不并发改选项。Mutex 绑定线程：加锁和解锁必须在同一个线程里（MCP 的
+    操作锁保证了这点）。真机待验证：318 上两个 MCP 进程同时导入。
+    """
+
+    def __init__(self, name: str = "Local\\sw-mcp-import-options", path: Optional[str] = None,
+                 timeout: float = LOCK_WAIT_SECONDS):
+        self.name, self.timeout = name, timeout
+        self.path = path or os.path.join(tempfile.gettempdir(), "sw-mcp-import-options.lock")
+        self.handle = None
+        self._owns_file = False
+
+    def _busy(self) -> StepBodiesError:
+        return StepBodiesError("load_step", "另一个导入正在进行（别的 MCP 进程在改导入选项），稍后再试；这次没有改任何选项")
+
+    def __enter__(self) -> "ImportLock":
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateMutexW.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            self.handle = kernel32.CreateMutexW(None, False, self.name)
+            if not self.handle:
+                raise StepBodiesError("load_step", "无法创建导入选项互斥锁")
+            if kernel32.WaitForSingleObject(self.handle, int(self.timeout * 1000)) not in (0, 0x80):  # 0x80：前任异常退出
+                kernel32.CloseHandle(self.handle)
+                self.handle = None
+                raise self._busy()
+            return self
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode("ascii"))
+                os.close(fd)
+                self._owns_file = True
+                return self
+            except FileExistsError:
+                try:
+                    os.kill(int(open(self.path, encoding="ascii").read().strip()), 0)
+                except (ProcessLookupError, ValueError):
+                    try:
+                        os.remove(self.path)  # 持锁进程已经不在：清掉过期锁重试
+                    except FileNotFoundError:
+                        pass
+                    continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise self._busy()
+                time.sleep(0.05)
+
+    def __exit__(self, *_: Any) -> None:
+        if os.name == "nt" and self.handle:
+            import ctypes
+            ctypes.windll.kernel32.ReleaseMutex(self.handle)
+            ctypes.windll.kernel32.CloseHandle(self.handle)
+            self.handle = None
+        elif self._owns_file:
+            try:
+                os.remove(self.path)
+            except FileNotFoundError:
+                pass
+            self._owns_file = False
+
+
 @dataclass
 class OptionOps:
     """读写系统选项的调用；默认是真机路径，测试里整体替换。"""
@@ -202,6 +279,8 @@ class OptionOps:
     get_int: Callable[[Any, int], int] = _get_int
     set_int: Callable[[Any, int, int], None] = _set_int
     state_path: Callable[[], str] = default_state_path
+    lock: Callable[[], Any] = ImportLock  # 返回上下文管理器；包住“改选项 → LoadFile4 → 恢复选项”整段
+    now: Callable[[], float] = time.time
 
 
 def _write_state(ops: OptionOps, saved: List[Dict[str, Any]]) -> None:
@@ -209,7 +288,7 @@ def _write_state(ops: OptionOps, saved: List[Dict[str, Any]]) -> None:
     path = ops.state_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump({"saved": saved}, handle, ensure_ascii=False)
+        json.dump({"saved": saved, "written_at": ops.now()}, handle, ensure_ascii=False)
 
 
 def _clear_state(ops: OptionOps) -> None:
@@ -280,9 +359,14 @@ def recover_leftover_options(sw: Any, ops: OptionOps) -> Optional[Dict[str, Any]
         return None
     try:
         with open(path, encoding="utf-8") as handle:
-            saved = list(json.load(handle)["saved"])
+            data = json.load(handle)
+        saved = list(data["saved"])
+        age = ops.now() - float(data["written_at"]) if data.get("written_at") else 0.0
     except (OSError, ValueError, KeyError, TypeError):
         return {"restored": [], "failed": [f"状态文件读不出来，请检查或删除: {path}"]}
+    if age > STATE_MAX_AGE_SECONDS:  # 太久了：用户可能后来有意设成同一个值，不自动改，只提醒
+        return {"restored": [], "failed": [f"状态文件已超过 {STATE_MAX_AGE_SECONDS // 3600} 小时，没有自动恢复；"
+                                           "核对选项后手动处理，并删除 " + path]}
     restored: List[str] = []
     failed: List[str] = []
     for item in reversed(saved):
@@ -338,15 +422,22 @@ def load_step_raw(sw: Any, path: str) -> Any:
 
 def load_step_with_options(sw: Any, path: str, ops: OptionOps, use_3d_interconnect: bool,
                            report: Dict[str, Any], load: Optional[Callable[[Any, str], Any]] = None) -> Any:
-    """在“不弹框”的导入选项下读 STEP；选项无论成败都恢复，结果写进 ``report``。返回读出的文档。"""
-    leftover = recover_leftover_options(sw, ops)
-    if leftover:
-        report["leftover"] = leftover
-    record = apply_import_options(sw, ops, use_3d_interconnect)
-    try:
-        return (load or load_step_raw)(sw, path)
-    finally:
-        report.update(restore_import_options(sw, ops, record))
+    """在“不弹框”的导入选项下读 STEP；选项无论成败都恢复，结果写进 ``report``。返回读出的文档。
+
+    整段在跨进程锁里做，另一个进程在导入时直接报忙；上次遗留的选项没能恢复时停止，不在错误的“原值”上再改一轮。
+    """
+    with ops.lock():
+        leftover = recover_leftover_options(sw, ops)
+        if leftover:
+            report["leftover"] = leftover
+            if leftover.get("failed"):
+                raise StepBodiesError("load_step", "上次导入遗留的系统选项没能恢复，已停止（这次没有改任何选项）: "
+                                      + short_list(leftover["failed"]))
+        record = apply_import_options(sw, ops, use_3d_interconnect)
+        try:
+            return (load or load_step_raw)(sw, path)
+        finally:
+            report.update(restore_import_options(sw, ops, record))
 
 
 def doc_counts(sw: Any) -> Dict[Tuple[str, str], int]:
@@ -364,6 +455,11 @@ def opened_new_document(before: Dict[Tuple[str, str], int], after: Dict[Tuple[st
 
 
 # ---- 关 STEP 临时文档 --------------------------------------------------------
+
+def doc_stem(name: str) -> str:
+    """标题或文件名去掉 SolidWorks 文档扩展名、转小写，用来比较“是不是同名文档”。"""
+    return _stem(name)
+
 
 def _stem(name: str) -> str:
     """标题或文件名去掉 SolidWorks 文档扩展名、转小写（标题可能带也可能不带扩展名）。"""
