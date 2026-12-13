@@ -166,15 +166,17 @@ def _activate(sw: Any, path: str) -> None:
 
 
 def _delete_feature(model: Any, feature: Any, name: str) -> None:
-    """选中并删除特征。真机待验证：导入特征 Select2 / SelectByID2('BODYFEATURE') 与 EditDelete。"""
+    """选中并删除特征。
+
+    318 实测（SW 2024）：MBimport 特征 Select2 能选中；``EditDelete`` 是无返回值的方法（返回 None），
+    删没删只能回读特征树判断，由调用方做。
+    """
     model.ClearSelection2(True)
     if not bool(feature.Select2(False, 0)):
         if not bool(model.Extension.SelectByID2(name, "BODYFEATURE", 0, 0, 0, False, 0, _empty_dispatch(), 0)):
             raise RuntimeError(f"无法选中特征: {name}")
-    ok = bool(model.EditDelete())
+    model.EditDelete()
     model.ClearSelection2(True)
-    if not ok:
-        raise RuntimeError(f"删除特征失败: {name}")
 
 
 def _create_feature(model: Any, body: Any) -> Any:
@@ -402,7 +404,10 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         state["modified"] = True
         state["undo_steps"] = 1
         if inspect_feature_tree(model)["imported"]:
-            raise ReplaceBodyError("replace", "删除后特征树里仍有导入特征")
+            # 没删掉就没有可撤的改动；这时再 EditUndo2 会撤掉用户之前的操作
+            state["modified"] = False
+            state["undo_steps"] = 0
+            raise ReplaceBodyError("replace", f"删除导入特征 {old_name} 没有生效，未改动任何东西")
         new_feature = ops.create_feature(model, body_copy)
         if new_feature is None:
             raise ReplaceBodyError("replace", "CreateFeatureFromBody3 没有返回特征")

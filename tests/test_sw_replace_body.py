@@ -68,6 +68,7 @@ class FakePart:
         self.saved = 0
         self.unlock_ok = True
         self.calls = []
+        self.delete_works = True
 
     # 文档信息
     def SetReadOnlyState(self, state):
@@ -108,11 +109,14 @@ class FakePart:
         pass
 
     def EditDelete(self):
+        """与真机一样是无返回值的方法（318 实测返回 None）。"""
         self.calls.append("EditDelete")
+        if not self.delete_works:
+            return None
         self.history.append((list(self.features), list(self.bodies)))
         self.features = [f for f in self.features if not getattr(f, "selected", False)]
         self.bodies = []
-        return True
+        return None
 
     def CreateFeatureFromBody3(self, body, simplify, options):
         self.calls.append(("CreateFeatureFromBody3", simplify, options))
@@ -287,6 +291,17 @@ def test_step_import_feature_type_mbimport_is_accepted(tmp_path):
     result = Rig(tmp_path, features=features).run()
     assert result["status"] == "ok"
     assert result["replaced_feature"] == "p58_v1.step<1>"
+
+
+def test_delete_without_effect_errors_without_undo(tmp_path):
+    # EditDelete 没有返回值；删没删看特征树。没删掉时不能 EditUndo2，否则会撤掉用户之前的操作
+    rig = Rig(tmp_path)
+    rig.part.delete_works = False
+    result = rig.run()
+    assert result["status"] == "error" and result["stage"] == "replace"
+    assert result["part_modified_in_memory"] is False and result["reverted"] is None
+    assert not any(isinstance(c, tuple) and c[0] == "EditUndo2" for c in rig.part.calls)
+    assert rig.part.saved == 0
 
 
 def test_custom_backup_dir_and_existing_backup_not_overwritten(tmp_path):
