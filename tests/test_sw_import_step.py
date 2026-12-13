@@ -1,7 +1,9 @@
 """把 STEP 导入当前零件或装配体（issue #44）的离线测试：假 COM 对象，不连 SolidWorks。"""
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -63,6 +65,7 @@ class FakeDoc:
 class FakeSw:
     def __init__(self, docs=()):
         self.GetDocuments = list(docs)
+        self.ActiveDoc = docs[0] if docs else None
         self.prefs = {691: True, 900: False, 901: 7}  # 3D Interconnect 开、按零件导入关、中性装配映射 7
         self.closed_by = []
         self.pref_log = []
@@ -73,7 +76,8 @@ class Rig:
 
     def __init__(self, sw, step_bodies, *, temp_path="", fuse=None, resolve=None, reuse=False,
                  create_fails_at=None, create_scale=1.0, load_error=None, close_removes_all=False,
-                 temp_type=1):
+                 temp_type=1, state_path=None, at_end=True, save_as_fails=False, save_fails=False,
+                 remove_dir_error=None, keep_active=False):
         self.sw, self.step_bodies = sw, step_bodies
         self.temp_path, self.reuse, self.temp_type = temp_path, reuse, temp_type
         self.create_fails_at, self.create_scale, self.load_error = create_fails_at, create_scale, load_error
@@ -83,19 +87,43 @@ class Rig:
         self.temp = None
         self.removed_dirs, self.removed_files = [], []
         self.new_part_doc = None
+        self.save_as_fails, self.save_fails, self.keep_active = save_as_fails, save_fails, keep_active
+        self.state_path = state_path or str(Path(tempfile.mkdtemp()) / "state.json")
+        self.state_during_load = None
         ids = {"swMultiCAD_Enable3DInterconnect": 691, "swImportMultBodyAsPartData": 900,
                "swImportNeutralAssemblyStructureMapping": 901}
         self.ops = imp.ImportOps(
             resolve_option=resolve or (lambda name, fb: ids.get(name, fb)),
             get_toggle=lambda sw, i: sw.prefs[i], set_toggle=self._set, get_int=lambda sw, i: sw.prefs[i],
             set_int=self._set, load_step=self._load, new_part=self._new_part, save_as=self._save_as,
-            save=lambda m: self.saved.append(m) or True, close_by_path=self._close,
-            activate=lambda sw, m: self.activated.append(m), copy_body=lambda b: b.Copy(),
-            fuse=fuse or (lambda a, b: []), create_feature=self._create, rebuild=self._rebuild,
+            save=self._save, close_by_path=self._close,
+            activate=self._activate, active_doc=lambda sw: sw.ActiveDoc, close_by_title=self._close_title,
+            rollback_at_end=lambda m: at_end, state_path=lambda: self.state_path,
+            copy_body=lambda b: b.Copy(),
+            fuse=fuse or (lambda a, b: ([], 1)), create_feature=self._create, rebuild=self._rebuild,
             delete_feature=self._delete, feature_names=lambda m: [f.Name for f in m.features],
-            make_scratch_dir=lambda: "/scratch/x", remove_dir=self.removed_dirs.append,
+            make_scratch_dir=lambda: "/scratch/x", remove_dir=self._remove_dir,
             remove_file=self.removed_files.append,
         )
+        self.remove_dir_error = remove_dir_error
+
+    def _remove_dir(self, path):
+        if self.remove_dir_error:
+            raise self.remove_dir_error
+        self.removed_dirs.append(path)
+
+    def _activate(self, sw, model):
+        self.activated.append(model)
+        if not self.keep_active:
+            sw.ActiveDoc = model
+
+    def _save(self, model):
+        self.saved.append(model)
+        return not self.save_fails
+
+    def _close_title(self, sw, title):
+        sw.closed_by.append("title:" + title)
+        sw.GetDocuments[:] = [d for d in sw.GetDocuments if d.title != title]
 
     def _set(self, sw, option_id, value):
         sw.pref_log.append((option_id, value))
@@ -103,6 +131,8 @@ class Rig:
 
     def _load(self, sw, path):
         self.during_load = dict(sw.prefs)
+        if Path(self.state_path).exists():
+            self.state_during_load = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
         if self.load_error:
             raise self.load_error
         if self.reuse:
@@ -118,6 +148,8 @@ class Rig:
         return self.new_part_doc
 
     def _save_as(self, model, path):
+        if self.save_as_fails and "step_" not in Path(path).name:
+            return False
         model.path = path
         model.title = Path(path).stem
         self.saved_as.append(path)
@@ -151,7 +183,7 @@ class Rig:
 
 
 def two_bodies():
-    return [FakeBody(1000, 6, (0, 0, 0, 10, 10, 10)), FakeBody(500, 8, (20, 0, 0, 25, 10, 10))]
+    return [FakeBody(1000, 6, (0, 0, 0, 10, 10, 10)), FakeBody(500, 8, (10, 0, 0, 25, 10, 10))]
 
 
 def step_file(tmp_path):
@@ -167,6 +199,7 @@ def part_with_body():
 
 
 def run(rig, active, step, **kw):
+    rig.sw.ActiveDoc = active
     return imp.import_step_into_active(rig.sw, active, step, ops=rig.ops, **kw)
 
 
@@ -232,10 +265,11 @@ def test_merge_fuses_touching_bodies(tmp_path):
     sw = FakeSw([part])
     # 两个实体并成一个：体积 1400（重叠 100），包围盒是两者的并集
     fused = FakeBody(1400, 10, (0, 0, 0, 25, 10, 10))
-    rig = Rig(sw, two_bodies(), fuse=lambda a, b: [fused])
+    rig = Rig(sw, two_bodies(), fuse=lambda a, b: ([fused], 0))
     result = run(rig, part, step_file(tmp_path), merge=True)
     assert result["status"] == "ok"
-    assert result["merge"] == {"requested": True, "pieces_before": 2, "pieces_after": 1, "volume_lost_to_overlap_mm3": 100.0}
+    assert result["merge"] == {"requested": True, "pieces_before": 2, "pieces_after": 1, "fallback_reason": None,
+                               "volume_lost_to_overlap_mm3": 100.0}
     assert result["imported"]["body_count"] == 1 and result["imported"]["volume_mm3"] == 1400.0
     assert result["step"]["volume_mm3"] == 1500.0  # STEP 本身的数字照样返回
     assert result["part_body_count"] == {"before": 1, "after": 2}
@@ -245,18 +279,81 @@ def test_merge_keeps_disjoint_bodies_separate(tmp_path):
     part = part_with_body()
     sw = FakeSw([part])
     a, b = two_bodies()
-    rig = Rig(sw, [a, b], fuse=lambda x, y: [x, y])  # 不相连：结果还是两个
+    rig = Rig(sw, [a, b], fuse=lambda x, y: ([x, y], 0))  # 不相连：结果还是两个
     result = run(rig, part, step_file(tmp_path), merge=True)
     assert result["status"] == "ok" and result["merge"]["pieces_after"] == 2
     assert result["imported"]["body_count"] == 2
 
 
+def cells(*names):
+    return frozenset(names)
+
+
+def union_fuse(x, y):
+    """假的布尔并：有共同格子才算相连，相连返回并集一个块，不相连返回两个。"""
+    return ([x | y], 0) if x & y else ([x, y], 0)
+
+
 def test_merge_pieces_unit():
     a, b, c = "a", "b", "c"
-    assert imp.merge_pieces([a], lambda x, y: ["boom"]) == ["a"]
-    assert imp.merge_pieces([a, b, c], lambda x, y: [x + y]) == ["abc"]
-    assert imp.merge_pieces([a, b, c], lambda x, y: []) == ["a", "b", "c"]  # 融合失败：保持独立
-    assert imp.merge_pieces([a, b, c], lambda x, y: [x, y]) == ["a", "b", "c"]
+    copy = lambda x: x  # noqa: E731
+    assert imp.merge_pieces([a], lambda x, y: (["boom"], 0), copy) == ["a"]
+    assert imp.merge_pieces([a, b, c], lambda x, y: ([x + y], 0), copy) == ["abc"]
+    assert imp.merge_pieces([a, b, c], lambda x, y: ([], 0), copy) == ["a", "b", "c"]  # 没结果：保持独立
+    assert imp.merge_pieces([a, b, c], lambda x, y: ([x, y], 0), copy) == ["a", "b", "c"]  # 不相连：保持独立
+    assert imp.merge_pieces([a, b], lambda x, y: ([x + y], 5), copy) == ["a", "b"]  # errorCode 非 0：当失败
+    assert imp.merge_pieces([a, b], lambda x, y: 1 / 0, copy) == ["a", "b"]  # 抛异常：当失败
+
+
+def test_merge_pieces_is_independent_of_order():
+    A, B, C = cells(1), cells(2, 3), cells(3, 4)  # A 孤立，B 与 C 相连
+    for order in ([A, B, C], [A, C, B], [B, A, C], [C, B, A]):
+        blocks = imp.merge_pieces(order, union_fuse, lambda x: x)
+        assert sorted(map(sorted, blocks)) == [[1], [2, 3, 4]]
+
+
+def test_merge_pieces_chains_through_a_bridge():
+    # 先来的两块不相连，后来的一块把它们连起来：要一路并成一个
+    blocks = imp.merge_pieces([cells(1), cells(3), cells(1, 2, 3)], union_fuse, lambda x: x)
+    assert [sorted(b) for b in blocks] == [[1, 2, 3]]
+
+
+def test_merge_pieces_attempts_on_copies_and_skips_far_pairs():
+    seen = []
+
+    def fuse(x, y):
+        seen.append((x, y))
+        return ([x | y], 0)
+
+    copies = []
+
+    def copy(x):
+        copies.append(x)
+        return x
+
+    imp.merge_pieces([cells(1), cells(2)], fuse, copy, may_touch=lambda a, b: False)
+    assert seen == [] and copies == []  # 包围盒不相交：不做布尔
+    imp.merge_pieces([cells(1), cells(2)], fuse, copy)
+    assert seen and len(copies) == 2  # 布尔只在副本上做
+
+
+def test_merge_check_failure_falls_back_to_unmerged(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    wrong = FakeBody(1400, 10, (0, 0, 0, 30, 10, 10))  # 合并后总包围盒比 STEP 的大
+    rig = Rig(sw, two_bodies(), fuse=lambda a, b: ([wrong], 0))
+    result = run(rig, part, step_file(tmp_path), merge=True)
+    assert result["status"] == "ok" and result["merge"]["pieces_after"] == 2
+    assert "包围盒" in result["merge"]["fallback_reason"] and result["imported"]["body_count"] == 2
+    assert result["imported"]["volume_mm3"] == 1500.0
+
+
+def test_merge_check_rejects_volume_outside_bounds():
+    step = imp.aggregate_metrics([imp.read_body_metrics(b) for b in two_bodies()])
+    ok = {**step, "volume_mm3": 1400.0}
+    assert imp.check_merge(step, [1000.0, 500.0], ok) == []
+    assert any("更大" in p or "还大" in p for p in imp.check_merge(step, [1000.0, 500.0], {**step, "volume_mm3": 1600.0}))
+    assert any("最大的单个" in p for p in imp.check_merge(step, [1000.0, 500.0], {**step, "volume_mm3": 900.0}))
 
 
 def test_create_failure_rolls_back_created_features(tmp_path):
@@ -358,7 +455,7 @@ def test_options_restored_when_setting_fails_halfway(tmp_path):
 def test_unresolved_option_is_skipped_and_reported(tmp_path):
     part = part_with_body()
     sw = FakeSw([part])
-    rig = Rig(sw, two_bodies(), resolve=lambda name, fb: fb)  # 只剩 3D Interconnect 的已知编号
+    rig = Rig(sw, two_bodies(), resolve=lambda name, fb: fb if name == "swMultiCAD_Enable3DInterconnect" else None)
     result = run(rig, part, step_file(tmp_path))
     assert result["status"] == "ok" and rig.during_load == {691: False, 900: False, 901: 7}
     assert result["options"]["unresolved"] == ["swImportMultBodyAsPartData", "swImportNeutralAssemblyStructureMapping"]
@@ -380,8 +477,9 @@ def test_restore_failure_is_reported_not_hidden(tmp_path):
 
     rig.ops.set_toggle = sticky
     result = run(rig, part, step_file(tmp_path))
-    assert result["status"] == "ok" and result["options"]["failed"] == ["3D Interconnect"]
-    assert any("没恢复" in w for w in result["warnings"])
+    assert result["status"] == "ok" and result["options"]["failed"] == ["3D Interconnect（原值 True，现在 False）"]
+    assert any("没恢复" in w and "原值 True" in w for w in result["warnings"])
+    assert Path(rig.state_path).exists()  # 没恢复干净：状态文件留着，下次调用再试
 
 
 # ---- 装配体分支 -------------------------------------------------------------
@@ -462,6 +560,210 @@ def test_assembly_insert_failure_keeps_the_saved_part(tmp_path):
     assert result["status"] == "error" and result["stage"] == "insert"
     assert result["new_part_path"].endswith("model.SLDPRT") and rig.removed_files == []
     assert result["temp_document_closed"] is True
+    # 新零件已存好、内容与磁盘一致：不回滚，特征还在，也没关
+    assert result["rolled_back"] is None and rig.deleted == []
+    assert len(rig.new_part_doc.features) == 2 and len(rig.new_part_doc.bodies) == 2
+    assert rig.new_part_doc in sw.GetDocuments and "完好" in result["recovery"] and "组件" in result["recovery"]
+
+
+def assembly_rig(tmp_path, **kw):
+    asm = FakeDoc("Asm1", "", 2)
+    sw = FakeSw([asm])
+    rig = Rig(sw, two_bodies(), **kw)
+    out_dir = tmp_path / "o"
+    out_dir.mkdir()
+    return asm, sw, rig, out_dir
+
+
+def test_assembly_save_failure_discards_the_empty_shell_file(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path, save_fails=True)
+    new_path = str(out_dir / "model.SLDPRT")
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
+    assert result["status"] == "error" and result["stage"] == "save"
+    assert result["new_part_removed"] is True and rig.removed_files == [new_path]
+    assert sw.GetDocuments == [asm] and "new_part_path" not in result and "没有被改动" in result["recovery"]
+
+
+def test_assembly_save_as_failure_closes_the_untitled_new_part(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path, save_as_fails=True)
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
+    assert result["status"] == "error" and result["stage"] == "new_part"
+    assert result["new_part_removed"] is True and sw.GetDocuments == [asm]
+    assert "title:Part1" in sw.closed_by  # 没路径的新零件才按（唯一的）标题关
+    assert rig.removed_files == []  # 没存出过文件，也就不删任何文件
+
+
+def test_assembly_save_as_failure_with_ambiguous_title_says_so(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path, save_as_fails=True)
+    sw.GetDocuments.append(FakeDoc("Part1", r"C:\other\Part1.SLDPRT"))  # 已有同标题文档：不敢按标题关
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
+    assert result["status"] == "error" and result["new_part_removed"] is False
+    assert "Part1" in result["recovery"] and "手动关闭" in result["recovery"]
+    assert not any(c.startswith("title:") for c in sw.closed_by)
+
+
+def test_assembly_refuses_name_of_an_already_open_document(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    sw.GetDocuments.append(FakeDoc("model", r"D:\elsewhere\MODEL.sldprt"))
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: {})
+    assert result["status"] == "error" and result["stage"] == "resolve" and "part_name" in result["message"]
+    assert rig.during_load is None
+
+
+def test_assembly_rechecks_existing_file_right_before_save_as(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    target = out_dir / "model.SLDPRT"
+    real = rig.ops.new_part
+
+    def new_part_then_file_appears(s):
+        doc = real(s)
+        target.write_text("别人刚存的")  # LoadFile4 期间文件冒出来
+        return doc
+
+    rig.ops.new_part = new_part_then_file_appears
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: {})
+    assert result["status"] == "error" and result["stage"] == "new_part" and "不覆盖" in result["message"]
+    assert target.read_text() == "别人刚存的" and rig.removed_files == []  # 不是自己存的，绝不删
+    assert all("step_" in p for p in rig.saved_as)  # 没往目标路径另存
+
+
+def test_assembly_returns_to_assembly_before_insert_and_at_the_end(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    seen = []
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir),
+                 insert=lambda p: seen.append(sw.ActiveDoc) or {"component": {}})
+    assert seen == [asm] and sw.ActiveDoc is asm  # 插入时活动文档是装配体，结束时也是
+    assert result["active_document"] == {"title": "Asm1", "is_target": True}
+
+
+def test_assembly_insert_is_blocked_when_assembly_cannot_be_activated(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    real_new = rig.ops.new_part
+
+    def new_part_becomes_active(s):
+        doc = real_new(s)
+        s.ActiveDoc = doc
+        return doc
+
+    rig.ops.new_part = new_part_becomes_active
+    rig.ops.activate = lambda s, m: None  # 切不回去
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
+    assert result["status"] == "error" and result["stage"] == "insert" and "前台" in result["message"]
+    assert result["new_part_path"].endswith("model.SLDPRT") and rig.deleted == []
+
+
+def test_part_branch_checks_active_document_at_the_end(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    rig = Rig(sw, two_bodies())
+    assert run(rig, part, step_file(tmp_path))["active_document"]["is_target"] is True
+    target = part_with_body()
+    other = FakeDoc("Other", r"C:\x\Other.SLDPRT")
+    sw2 = FakeSw([target, other])
+    rig2 = Rig(sw2, two_bodies(), keep_active=True)
+    sw2.ActiveDoc = other
+    result = imp.import_step_into_active(sw2, target, step_file(tmp_path), ops=rig2.ops)
+    assert result["status"] == "ok" and result["active_document"]["is_target"] is False
+    assert any("活动文档不是目标" in w for w in result["warnings"])
+
+
+def test_reused_document_that_is_the_target_is_refused(tmp_path):
+    imported_part = FakeDoc("model", r"C:\w\model.SLDPRT", 1, two_bodies())  # 用户先把 STEP 打开成了零件
+    sw = FakeSw([imported_part])
+    rig = Rig(sw, [], reuse=True)
+    result = run(rig, imported_part, step_file(tmp_path))
+    assert result["status"] == "error" and result["stage"] == "load_step" and "自己" in result["message"]
+    assert imported_part.features == [] and len(imported_part.bodies) == 2
+
+
+def test_rollback_bar_not_at_end_is_refused_and_unknown_is_noted(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    rig = Rig(sw, two_bodies(), at_end=False)
+    result = run(rig, part, step_file(tmp_path))
+    assert result["status"] == "error" and result["stage"] == "resolve" and "回退控制棒" in result["message"]
+    assert rig.during_load is None and part.features[0].Name == "Boss1"
+    rig2 = Rig(FakeSw([part]), two_bodies(), at_end=None)
+    ok = run(rig2, part, step_file(tmp_path))
+    assert ok["status"] == "ok" and any("回退控制棒" in w for w in ok["warnings"])
+
+
+def test_scratch_dir_removal_failure_is_a_warning(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    rig = Rig(sw, two_bodies(), remove_dir_error=PermissionError("被占用"))
+    result = run(rig, part, step_file(tmp_path))
+    assert result["status"] == "ok" and any("/scratch/x" in w and "被占用" in w for w in result["warnings"])
+
+
+# ---- 选项状态文件和失败路径报告 -----------------------------------------------
+
+def test_original_values_are_written_before_changing_and_removed_after(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    rig = Rig(sw, two_bodies())
+    assert run(rig, part, step_file(tmp_path))["status"] == "ok"
+    saved = {i["label"]: i["original"] for i in rig.state_during_load["saved"]}
+    assert saved == {"3D Interconnect": True, "按零件导入多实体": False, "中性装配结构映射": 7}
+    assert not Path(rig.state_path).exists()
+
+
+def test_leftover_state_from_a_killed_run_is_restored_first(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    sw.prefs.update({691: False, 900: True, 901: 2})  # 上次崩在导入中间：选项停在导入时的值
+    rig = Rig(sw, two_bodies())
+    Path(rig.state_path).write_text(json.dumps({"saved": [
+        {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False},
+        {"label": "按零件导入多实体", "id": 900, "kind": "toggle", "original": False, "set": True},
+        {"label": "中性装配结构映射", "id": 901, "kind": "int", "original": 7, "set": 2},
+    ]}), encoding="utf-8")
+    result = run(rig, part, step_file(tmp_path))
+    assert result["status"] == "ok"
+    assert set(result["options"]["leftover"]["restored"]) == {"3D Interconnect", "按零件导入多实体", "中性装配结构映射"}
+    # 这次导入读到的“原值”已经是恢复后的用户值，结束后也是它
+    assert sw.prefs == {691: True, 900: False, 901: 7} and not Path(rig.state_path).exists()
+    assert any("已按状态文件恢复" in w for w in result["warnings"])
+
+
+def test_leftover_restore_leaves_values_the_user_changed_since(tmp_path):
+    sw = FakeSw([part_with_body()])
+    sw.prefs.update({691: True, 900: True, 901: 7})
+    rig = Rig(sw, two_bodies())
+    Path(rig.state_path).write_text(json.dumps({"saved": [
+        {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False},
+        {"label": "中性装配结构映射", "id": 901, "kind": "int", "original": 3, "set": 2},
+    ]}), encoding="utf-8")
+    report = imp.recover_leftover_options(sw, rig.ops)
+    assert report == {"restored": [], "failed": []} and sw.prefs[901] == 7  # 用户现在的 7 不是导入时的 2：不动
+
+
+def test_unreadable_state_file_is_reported_and_kept(tmp_path):
+    sw = FakeSw([part_with_body()])
+    rig = Rig(sw, two_bodies())
+    Path(rig.state_path).write_text("not json", encoding="utf-8")
+    report = imp.recover_leftover_options(sw, rig.ops)
+    assert report["failed"] and Path(rig.state_path).exists()
+
+
+def test_failure_path_reports_options_that_did_not_come_back(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    rig = Rig(sw, two_bodies(), load_error=RuntimeError("LoadFile4 挂了"))
+    real = rig.ops.set_toggle
+    calls = {"n": 0}
+
+    def sticky(s, option_id, value):
+        calls["n"] += 1
+        if option_id == 691 and calls["n"] > 2:
+            return
+        real(s, option_id, value)
+
+    rig.ops.set_toggle = sticky
+    result = run(rig, part, step_file(tmp_path))
+    assert result["status"] == "error" and result["stage"] == "load_step"
+    assert any("3D Interconnect" in w and "原值 True" in w for w in result["warnings"])
+    assert "原值 True" in result["recovery"] and Path(rig.state_path).exists()
 
 
 # ---- 小函数 -----------------------------------------------------------------
