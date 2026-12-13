@@ -57,7 +57,7 @@ LISTING_LIMIT = 10
 def _short_listing(items: List[str], limit: int = LISTING_LIMIT) -> str:
     """列出前 limit 项并注明总数。"""
     if not items:
-        return "（无）"
+        return "无"
     shown = ", ".join(items[:limit])
     if len(items) > limit:
         return f"共 {len(items)} 个，前 {limit} 个: {shown}"
@@ -102,6 +102,27 @@ def read_save_flag(model) -> bool:
 def read_read_only(model) -> bool:
     """文档是否只读。真机待验证：``IsOpenedReadOnly`` 的属性/方法形态。"""
     return bool(get_com_member(model, "IsOpenedReadOnly", False))
+
+
+def read_component_paths(model) -> Optional[set]:
+    """装配体各层组件的文件路径（``normalize_path`` 规范化）；读不到返回 None。
+
+    ``GetComponents(False)`` 返回所有层级的组件。只用来判断“哪些已打开文档属于这个装配体”，
+    读不到时调用方退回旧判定（所有非顶层文档都算候选）。
+    """
+    try:
+        components = model.GetComponents(False)
+    except Exception:
+        return None
+    paths = set()
+    for component in components or ():
+        try:
+            path = normalize_path(get_com_member(component, "GetPathName"))
+        except Exception:
+            return None
+        if path:
+            paths.add(path)
+    return paths
 
 
 def read_top_level_paths(sw) -> set:
@@ -182,23 +203,15 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
     if not target:
         raise ValueError("path 不能为空")
     models = documents(sw)
-    if is_bare_file_name(path):
-        hits = [m for m in models if _file_name(m) == target]
-        if len(hits) > 1:
-            paths = [str(get_com_member(m, "GetPathName") or "") for m in hits]
-            raise AmbiguousDocumentError(
-                f"文件名 {path} 匹配到多个已打开文档，请给完整路径。匹配项（{_short_listing(paths)}）")
-        if hits:
-            target = normalize_path(get_com_member(hits[0], "GetPathName"))
-        elif open_if_needed:
-            raise DocumentNotOpenError(f"文档未打开: {path}。只给文件名时无法打开，请给完整路径。")
-    found = _find(models, target)
+    found = find_open_document(models, path)
+    if found is not None:
+        target = normalize_path(get_com_member(found, "GetPathName"))
+    elif is_bare_file_name(path) and open_if_needed:
+        raise DocumentNotOpenError(f"文档未打开: {path}。只给文件名时无法打开，请给完整路径。")
     opened = False
     if found is None:
         if not open_if_needed:
-            names = [_file_name_or_title(m) for m in models]
-            raise DocumentNotOpenError(
-                f"文档未打开: {path}。已打开文档（{_short_listing(names)}）；完整路径用 solidworks_list_documents 查。")
+            raise not_open_error(models, path)
         if open_fn is None:
             raise ValueError("open_if_needed 需要提供 open_fn")
         open_fn(sw, path)
@@ -243,3 +256,231 @@ def _find(models: List[Any], target: str) -> Optional[Any]:
         if normalize_path(get_com_member(model, "GetPathName")) == target:
             return model
     return None
+
+
+def find_open_document(models: List[Any], target: Any) -> Optional[Any]:
+    """按完整路径或文件名在已打开文档里找唯一一个（activate / close 共用）。
+
+    - 只给文件名（无目录）：按文件名比较，不分大小写；多个匹配抛 AmbiguousDocumentError，只列匹配项。
+    - 给了路径：按规范化后的完整路径比较。
+    - 没找到返回 None；调用方用 ``not_open_error`` 生成统一的提示。
+    """
+    norm = normalize_path(target)
+    if not norm:
+        raise ValueError("path 不能为空")
+    if not is_bare_file_name(target):
+        return _find(models, norm)
+    hits = [m for m in models if _file_name(m) == norm]
+    if len(hits) > 1:
+        paths = [str(get_com_member(m, "GetPathName") or "") for m in hits]
+        raise AmbiguousDocumentError(
+            f"文件名 {target} 匹配到多个已打开文档，请给完整路径。匹配项（{_short_listing(paths)}）")
+    return hits[0] if hits else None
+
+
+def not_open_error(models: List[Any], target: Any) -> DocumentNotOpenError:
+    """目标未打开的统一错误：只列前 10 个已打开文档的文件名加总数。"""
+    names = [_file_name_or_title(m) for m in models]
+    return DocumentNotOpenError(
+        f"文档未打开: {target}。已打开文档（{_short_listing(names)}）；完整路径用 solidworks_list_documents 查。")
+
+
+# ---- 按路径/文件名关闭指定文档 ----------------------------------------------
+
+class CloseTargetError(RuntimeError):
+    """关闭目标无法唯一确定（未打开或匹配到多个），此时一个文档都不关。"""
+
+
+def close_by_name(sw, name: str) -> Any:
+    """按名称关闭文档，不保存。调用方传完整路径（有路径时），避免隐藏扩展名下同名文档关错。
+
+    真机待验证：``CloseDoc`` 是否接受完整路径、返回值（可能为 None）。
+    """
+    return sw.CloseDoc(name)
+
+
+def _doc_key(model) -> str:
+    path = normalize_path(get_com_member(model, "GetPathName"))
+    return path or "title:" + str(get_com_member(model, "GetTitle") or "")
+
+
+class CloseMismatchError(RuntimeError):
+    """关闭后回读发现多关了别的文档；调用方应停止并把已关情况报告出去。"""
+
+
+def _snapshot(models: List[Any]) -> Dict[str, Dict[str, str]]:
+    return {_doc_key(m): {"title": str(get_com_member(m, "GetTitle") or ""),
+                          "path": str(get_com_member(m, "GetPathName") or "")} for m in models}
+
+
+def _component_candidates(sw, model, info, key, open_models, top_level,
+                          components: Optional[Callable[[Any], Optional[set]]] = read_component_paths
+                          ) -> Dict[str, Dict[str, Any]]:
+    """装配体目标关闭时可能随之卸载的组件文档：key -> {title, path, discarded_changes}。
+
+    只对装配体（GetType == 2）且提供了 ``top_level`` 时计算；非顶层、有路径、并且是这个装配体
+    自己的组件（``components`` 读出的路径集合）的文档才算候选，别的装配体的组件不算。
+    ``components`` 读不到（None）时退回旧判定：所有非顶层文档都算。discarded_changes 取保存之后的未保存标志。
+    """
+    if top_level is None or info["type"] != 2:
+        return {}
+    top_paths = top_level(sw)
+    owned = components(model) if components is not None else None
+    result = {}
+    for k, m in open_models.items():
+        path = str(get_com_member(m, "GetPathName") or "")
+        if k == key or not path or normalize_path(path) in top_paths:
+            continue
+        if owned is not None and normalize_path(path) not in owned:
+            continue
+        result[k] = {"title": str(get_com_member(m, "GetTitle") or ""), "path": path,
+                     "discarded_changes": read_save_flag(m)}
+    return result
+
+
+def needs_save_before_close(sw, model, *, top_level: Optional[Callable[[Any], set]] = None,
+                            components: Optional[Callable[[Any], Optional[set]]] = read_component_paths,
+                            documents: Callable = read_open_documents) -> bool:
+    """关闭前要不要保存：文档自己有未保存修改，或（装配体时）属于它、会随它卸载的组件有未保存修改。
+
+    与按路径关闭（close_documents）同一套判定；不带 paths 关活动文档时用，避免装配体没改、
+    只改了组件时组件修改随 CloseDoc 被丢掉。
+    """
+    info = _describe(model)
+    if info["dirty"]:
+        return True
+    open_models = {_doc_key(m): m for m in documents(sw)}
+    candidates = _component_candidates(sw, model, info, _doc_key(model), open_models, top_level, components)
+    return any(c["discarded_changes"] for c in candidates.values())
+
+
+def close_documents(sw, targets: List[str], *, save_changes: bool = False,
+                    save: Optional[Callable[[Any], bool]] = None,
+                    close: Callable = close_by_name,
+                    documents: Callable = read_open_documents,
+                    active: Callable = read_active_document,
+                    activate: Callable = activate_by_name,
+                    on_closed: Optional[Callable[[Any], None]] = None,
+                    top_level: Optional[Callable[[Any], set]] = None,
+                    components: Optional[Callable[[Any], Optional[set]]] = read_component_paths) -> Dict[str, Any]:
+    """只关指定文档（路径或文件名），不先激活，也不动其他文档。
+
+    - 先全部解析（与 activate_document 共用 find_open_document）：任一目标未打开或文件名匹配多个
+      就抛 CloseTargetError，一个都不关。
+    - 关闭时传完整路径（无路径的新文档才用标题），关前核对目标仍开着，关后按路径回读：
+      目标之外的文档少了就停止并报错（``error``，``unexpectedly_closed`` 列出多关的），不再关后面的。
+    - ``save_changes`` 为真且文档有未保存修改时先保存，保存失败则不关；为假则丢弃修改。
+      装配体目标只要它或候选组件有未保存修改就调 ``save``；``save`` 回调应对装配体连同引用文档
+      一起保存（真机 12-12：只 Save3(1) 时组件修改会随装配体关闭被丢弃）。
+    - 关前记下活动文档；关完后若它还开着但前台变了，切回去并回读；它自己被关掉则不切。
+    - 目标是装配体时，随它卸载的组件文档（``top_level`` 判定不是顶层、且 ``components`` 读出属于它的）不算多关，
+      列在该条 closed 的 ``unloaded_components`` 里；不传 ``top_level`` 则一律按多关处理。
+    - 目标关后仍开着的（例如还被已打开装配体引用）记入 ``still_open``，不带 discarded_changes。
+    - 中途抛异常时不丢进度：返回已关掉的 ``closed`` 加 ``error``，状态 ``partial``。
+    """
+    if not targets:
+        raise ValueError("targets 不能为空")
+    if save_changes and save is None:
+        raise ValueError("save_changes 需要提供 save")
+    models = documents(sw)
+    resolved: List[Any] = []
+    problems: List[str] = []
+    not_open: List[str] = []
+    for target in targets:
+        try:
+            hit = find_open_document(models, target)
+        except AmbiguousDocumentError as exc:
+            problems.append(str(exc))
+            continue
+        if hit is None:
+            not_open.append(str(target))
+        elif all(_doc_key(hit) != _doc_key(r) for r in resolved):
+            resolved.append(hit)
+    if not_open:  # 已打开文档清单只列一次
+        problems.insert(0, str(not_open_error(models, ", ".join(not_open))))
+    if problems:
+        raise CloseTargetError("; ".join(problems))
+
+    before = active(sw)
+    before_key = _doc_key(before) if before is not None else None
+    before_path = str(get_com_member(before, "GetPathName") or "") if before is not None else ""
+    before_title = str(get_com_member(before, "GetTitle") or "") if before is not None else ""
+
+    closed: List[Dict[str, Any]] = []
+    still_open: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    unexpected: List[Dict[str, str]] = []
+    error: Optional[str] = None
+    try:
+        for model in resolved:
+            info = _describe(model)
+            entry = {"title": info["title"], "path": info["path"]}
+            key = _doc_key(model)
+            open_models = {_doc_key(m): m for m in documents(sw)}
+            snap = _snapshot(list(open_models.values()))
+            if key not in snap:
+                raise CloseMismatchError(f"关闭前目标已不在已打开文档中: {info['path'] or info['title']}")
+            saved = False
+            unloadable = _component_candidates(sw, model, info, key, open_models, top_level, components)
+            # 装配体本身没改、只有组件改了也要保存（save 回调对装配体连同引用文档一起存）
+            if save_changes and (info["dirty"] or any(c["discarded_changes"] for c in unloadable.values())):
+                if not save(model):
+                    failed.append({**entry, "reason": "保存失败，未关闭"})
+                    continue
+                saved = True
+                unloadable = _component_candidates(sw, model, info, key, open_models, top_level, components)
+            close(sw, info["path"] or info["title"])
+            if on_closed is not None:
+                on_closed(model)
+            after = _snapshot(documents(sw))
+            vanished = [(k, v) for k, v in snap.items() if k != key and k not in after]
+            unloaded = [unloadable[k] for k, _v in vanished if k in unloadable]
+            unexpected = [v for k, v in vanished if k not in unloadable]
+            closed_entry = {**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved}
+            if unloaded:
+                closed_entry["unloaded_components"] = unloaded
+            if unexpected:
+                if key not in after:
+                    closed.append(closed_entry)
+                raise CloseMismatchError("关闭后发现多关了别的文档，已停止: "
+                                         + ", ".join(u["path"] or u["title"] for u in unexpected))
+            if key in after:
+                still_open.append({**entry, "saved": saved,
+                                   "reason": "关闭后仍在已打开文档中（可能被其他已打开文档引用）"})
+            else:
+                closed.append(closed_entry)
+    except Exception as exc:  # 含 COM 异常：保住已关闭的进度，不让调用方以为一个都没关
+        error = f"{type(exc).__name__}: {exc}"
+
+    restored = False
+    now = None
+    restore_error: Optional[str] = None
+    try:
+        remaining = {_doc_key(m) for m in documents(sw)}
+        now = active(sw)
+        if before is not None and before_key in remaining and (now is None or _doc_key(now) != before_key):
+            activate(sw, before_title or before_path)
+            now = active(sw)
+            if now is None or _doc_key(now) != before_key:
+                activate(sw, before_path)
+                now = active(sw)
+            restored = now is not None and _doc_key(now) == before_key
+    except Exception as exc:
+        restore_error = f"{type(exc).__name__}: {exc}"
+    result: Dict[str, Any] = {
+        "status": "ok" if not (failed or still_open or error or restore_error) else "partial",
+        "closed": closed,
+        "active_path": str(get_com_member(now, "GetPathName") or "") if now is not None else None,
+        "active_restored": restored,
+    }
+    if failed:
+        result["failed"] = failed
+    if still_open:
+        result["still_open"] = still_open
+    if unexpected:
+        result["unexpectedly_closed"] = unexpected
+    if error:
+        result["error"] = error
+    if restore_error:
+        result["restore_error"] = restore_error
+    return result

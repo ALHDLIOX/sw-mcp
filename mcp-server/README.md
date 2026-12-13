@@ -331,7 +331,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_list_components` | 列出装配体组件的名称、路径、配置、压缩/隐藏/固定状态和位置（mm、3x3 旋转） | 否 |
 | `solidworks_set_component_state` | 按精确名字改组件显隐、压缩或位置（改位置时 Unfix → 设变换 → 回读核对 → 恢复 Fixed），返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
 | `solidworks_save_document` | 保存或另存为活动文档 | 是 |
-| `solidworks_close_documents` | 关闭活动文档或全部文档 | 是，可能丢弃未保存修改 |
+| `solidworks_close_documents` | 按 `paths`（路径或文件名）只关指定文档并切回原活动文档；不给目标时只关活动文档，`close_all` 关全部；`save_changes` 先保存再关 | 是，可能丢弃未保存修改 |
 | `solidworks_add_coincident_mate` | 在两个组件的指定基准面/特征之间添加重合 Mate | 是 |
 | `solidworks_add_distance_mate` | 在两个组件的指定基准面/特征之间添加距离 Mate | 是 |
 | `solidworks_add_concentric_mate` | 按圆柱面半径范围添加同心 Mate，可选择是否锁转 | 是 |
