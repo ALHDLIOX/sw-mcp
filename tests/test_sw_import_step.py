@@ -63,6 +63,14 @@ class FakeDoc:
         return list(self.bodies)
 
 
+class RetitleDoc(FakeDoc):
+    """支持 SetTitle2 的临时文档（318 实测：从没保存过的文档能改标题）。"""
+
+    def SetTitle2(self, title):
+        self.title = title
+        return True
+
+
 class FakeSw:
     def __init__(self, docs=()):
         self.GetDocuments = list(docs)
@@ -78,7 +86,7 @@ class Rig:
     def __init__(self, sw, step_bodies, *, temp_path="", fuse=None, resolve=None, reuse=False,
                  create_fails_at=None, create_scale=1.0, load_error=None, close_removes_all=False,
                  temp_type=1, state_path=None, at_end=True, save_as_fails=False, save_fails=False,
-                 keep_active=False, partial_file=False):
+                 keep_active=False, partial_file=False, retitle=False):
         self.sw, self.step_bodies = sw, step_bodies
         self.temp_path, self.reuse, self.temp_type = temp_path, reuse, temp_type
         self.create_fails_at, self.create_scale, self.load_error = create_fails_at, create_scale, load_error
@@ -90,6 +98,7 @@ class Rig:
         self.new_part_doc = None
         self.save_as_fails, self.save_fails, self.keep_active = save_as_fails, save_fails, keep_active
         self.partial_file = partial_file
+        self.retitle = retitle
         self.state_path = state_path or str(Path(tempfile.mkdtemp()) / "state.json")
         self.state_during_load = None
         ids = {"swMultiCAD_Enable3DInterconnect": 691, "swImportMultBodyAsPartData": 900,
@@ -131,7 +140,8 @@ class Rig:
             self.temp = sw.GetDocuments[0]
             return self.temp
         # 318 实测：LoadFile4 读进来的 STEP 文档标题是“<STEP 文件名>.SLDPRT”
-        self.temp = FakeDoc(f"{Path(path).stem}.SLDPRT", self.temp_path, self.temp_type, self.step_bodies)
+        cls = RetitleDoc if self.retitle else FakeDoc
+        self.temp = cls(f"{Path(path).stem}.SLDPRT", self.temp_path, self.temp_type, self.step_bodies)
         sw.GetDocuments.append(self.temp)
         return self.temp
 
@@ -274,7 +284,7 @@ def test_merge_fuses_touching_bodies(tmp_path):
     result = run(rig, part, step_file(tmp_path), merge=True)
     assert result["status"] == "ok"
     assert result["merge"] == {"requested": True, "pieces_before": 2, "pieces_after": 1, "fallback_reason": None,
-                               "volume_lost_to_overlap_mm3": 100.0}
+                               "fuse_errors": 0, "volume_lost_to_overlap_mm3": 100.0}
     assert result["imported"]["body_count"] == 1 and result["imported"]["volume_mm3"] == 1400.0
     assert result["step"]["volume_mm3"] == 1500.0  # STEP 本身的数字照样返回
     assert result["part_body_count"] == {"before": 1, "after": 2}
@@ -802,19 +812,75 @@ def test_save_as_that_fails_after_writing_a_file_still_cleans_it_up(tmp_path):
     assert result["new_part_removed"] is True and rig.removed_files == [new_path]  # SW 写出了半截文件：本次创建的，要清
 
 
-def test_fuse_tuple_return_from_early_bound_proxy_is_understood(monkeypatch):
+def test_fuse_passes_plain_zero_and_unpacks_the_tuple():
+    # 318 实测：传 VARIANT 会在 InvokeTypes 里 TypeError；要传 0，返回 (实体元组, errorCode)
     import types
 
-    fake_pythoncom = types.SimpleNamespace(VT_BYREF=0x4000, VT_I4=3)
-    fake_client = types.SimpleNamespace(VARIANT=lambda *a: types.SimpleNamespace(value=0))
-    monkeypatch.setitem(sys.modules, "pythoncom", fake_pythoncom)
+    body = FakeBody()
+    calls = []
+
+    def ops2(op, tool, err):
+        calls.append((op, err))
+        return ((body,), 0)
+
+    assert imp._fuse(types.SimpleNamespace(Operations2=ops2), body) == ([body], 0)
+    assert calls == [(imp.SW_BODY_ADD, 0)]
+    apart = types.SimpleNamespace(Operations2=lambda op, tool, err: ((body, body), 0))  # 不相连：2 个实体
+    assert imp._fuse(apart, body) == ([body, body], 0)
+    failed = types.SimpleNamespace(Operations2=lambda op, tool, err: (None, 3))
+    assert imp._fuse(failed, body) == ([], 3)
+    plain = types.SimpleNamespace(Operations2=lambda op, tool, err: [body, body])  # 长度 2 的实体数组不能被当成元组
+    assert imp._fuse(plain, body) == ([body, body], 0)
+
+
+def test_fuse_wraps_bare_dispatch_results(monkeypatch):
+    import types
+
+    class PyIDispatch:  # 动态绑定下结果里是裸 PyIDispatch
+        pass
+
+    raw = PyIDispatch()
+    fake_client = types.SimpleNamespace(Dispatch=lambda o: ("wrapped", o))
     monkeypatch.setitem(sys.modules, "win32com", types.SimpleNamespace(client=fake_client))
     monkeypatch.setitem(sys.modules, "win32com.client", fake_client)
-    body = FakeBody()
-    main = types.SimpleNamespace(Operations2=lambda op, tool, err: ((body,), 0))
-    assert imp._fuse(main, body) == ([body], 0)
-    main2 = types.SimpleNamespace(Operations2=lambda op, tool, err: [body, body])  # 长度 2 的实体数组不能被当成元组
-    assert imp._fuse(main2, body) == ([body, body], 0)
+    main = types.SimpleNamespace(Operations2=lambda op, tool, err: ((raw,), 0))
+    assert imp._fuse(main, raw) == ([("wrapped", raw)], 0)
+
+
+def test_fuse_errors_are_reported_not_silently_ignored(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+
+    def broken(a, b):
+        raise TypeError("int() argument must be ... not 'VARIANT'")
+
+    rig = Rig(sw, two_bodies(), fuse=broken)
+    result = run(rig, part, step_file(tmp_path), merge=True)
+    assert result["status"] == "ok" and result["merge"]["pieces_after"] == 2
+    assert result["merge"]["fuse_errors"] == 1
+    assert any("布尔运算出错" in w and "VARIANT" in w for w in result["warnings"])
+
+
+def test_same_title_temp_is_retitled_and_closed(tmp_path):
+    # 318 实测（#63）：没路径的临时文档 SetTitle2 改成唯一标题后能按它关掉；与零件同名也不会关错
+    part = FakeDoc("model", r"C:\w\model.SLDPRT", 1, [])
+    sw = FakeSw([part])
+    rig = Rig(sw, two_bodies(), retitle=True)
+    result = run(rig, part, step_file(tmp_path))
+    assert result["status"] == "ok" and result["temp_document_closed"] is True
+    assert sw.GetDocuments == [part] and len(sw.closed_by) == 1
+    assert sw.closed_by[0].startswith("swmcp_step_")
+    assert not any("没有关掉" in w for w in result["warnings"])
+
+
+def test_assembly_with_same_named_component_open_closes_retitled_temp(tmp_path):
+    # 装配体里已有上次导入的 model.SLDPRT，再用别的 part_name 导入同一份 STEP：临时文档标题不唯一
+    asm, sw, rig, out_dir = assembly_rig(tmp_path, retitle=True)
+    sw.GetDocuments.append(FakeDoc("model.SLDPRT", r"C:\w\model.SLDPRT", 1, []))
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), part_name="model_b",
+                 insert=lambda p: {"name": "model_b-1"})
+    assert result["status"] == "ok" and result["temp_document_closed"] is True
+    assert sum(1 for d in sw.GetDocuments if d.title == "model.SLDPRT") == 1  # 留下的只有原来那个组件
 
 
 def test_box_reads_are_cached_and_unreadable_box_means_maybe_touching():
@@ -939,3 +1005,11 @@ def test_tool_passes_options_and_inserts_with_identity_rotation(monkeypatch, tmp
     assert placed["path"] == "C:/x/new.SLDPRT" and placed["xyz"] == pytest.approx((0.005, 0, 0))
     assert placed["rot"] == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] and placed["fix"] is True
     assert out["status"] == "ok" and out["component"]["fixed"] is True and out["document"] == {"title": "Asm1"}
+
+
+def test_assembly_refused_at_resolve_says_the_assembly_is_untouched(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    (out_dir / "model.SLDPRT").write_text("old")
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
+    assert result["status"] == "error" and result["stage"] == "resolve"
+    assert result["recovery"] == "装配体没有被改动。"

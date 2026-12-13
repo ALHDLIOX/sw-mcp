@@ -20,6 +20,7 @@ import math
 import os
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -480,22 +481,48 @@ def title_close_is_safe(sw: Any, title: str, protect_name: str) -> bool:
     return same == 1
 
 
+TEMP_TITLE_PREFIX = "swmcp_step_"
+
+
+def retitle_unique(sw: Any, model: Any, protect_name: str) -> Optional[str]:
+    """给没有路径的 STEP 临时文档换一个一次性的唯一标题，返回新标题；换不了返回 None。
+
+    318 实测（SW 2024，#63）：``IModelDoc2.SetTitle2`` 对 ``LoadFile4`` 读进来、从没保存过的文档有效，
+    返回 True，``GetTitle`` 回读即新标题，随后 ``CloseDoc(新标题)`` 能关掉它，已打开的同名真文档不受影响。
+    没有该成员、返回 False、回读不是新标题、或新标题不唯一时都返回 None，由调用方退回旧规则。
+    """
+    wanted = f"{TEMP_TITLE_PREFIX}{uuid.uuid4().hex[:12]}"
+    try:
+        if not bool(model.SetTitle2(wanted)):
+            return None
+        now = str(com_member(model, "GetTitle") or "")
+    except Exception:
+        return None
+    if _stem(now) != wanted.lower() or not title_close_is_safe(sw, now, protect_name):
+        return None
+    return now
+
+
 def close_temp_document(sw: Any, model: Any, step_path: str, protect_name: str,
                         close_by_name: Callable[[Any, str], Any] = docs.close_by_name) -> None:
     """关闭自己读进来的 STEP 文档（不保存），绝不关到要保护的文档（目标零件，没保存时用它的标题）。
 
     318 实测（SW 2024 SP5）：``LoadFile4`` 读进来的 STEP 文档 ``GetPathName`` 为空，标题是
     “<STEP 文件名>.SLDPRT”；``CloseDoc(STEP 完整路径)`` 关不掉它，``CloseDoc(标题)`` 能关掉。
-    同名时（P117.step / P117.SLDPRT）按标题关会关掉零件。所以：文档有路径就按路径关；没有路径时，
-    只有标题在已打开文档里唯一、且与目标不同名才按标题关，否则只试 STEP 完整路径（多半关不掉），
-    由 ``close_and_verify`` 回读发现、如实报“没关掉”，让人手动关。
+    标题可能和别的文档重名：STEP 与目标零件同名（P117.step / P117.SLDPRT，#58），装配体里已有上次导入的
+    同名组件，或同一份 STEP 已经作为文档打开（LoadFile4 会再开一份同标题的，#63 实测）。按原标题关会关错。
 
-    两个工具统一用这一种：它是 318 上唯一实测能关掉没路径 STEP 文档的办法；另存到一次性目录再按路径关
-    没实测过，而且多一次写盘。代价是同名时关不掉、只能如实报告。
+    所以：文档有路径就按路径关；没有路径就先用 ``retitle_unique`` 换成一次性唯一标题再按它关（#63 实测可行）；
+    换不了才退回旧规则：原标题唯一且与目标不同名才按标题关，否则只试 STEP 完整路径（多半关不掉），
+    由 ``close_and_verify`` 回读发现、如实报“没关掉”，让人手动关。
     """
     path = path_of(model)
     if path:
         close_by_name(sw, path)
+        return
+    unique = retitle_unique(sw, model, protect_name)
+    if unique:
+        close_by_name(sw, unique)
         return
     title = str(com_member(model, "GetTitle") or "")
     if title_close_is_safe(sw, title, protect_name):
@@ -519,8 +546,11 @@ def close_and_verify(sw: Any, model: Any, close: Callable[[], None],
         return False, f"关闭 STEP 临时文档出错: {exc}"
     if not target_open():
         return False, "关闭 STEP 临时文档时目标零件也被关掉了，请检查（零件文件已按流程处理，必要时从备份恢复）"
-    if after.get(key, 0) >= before.get(key, 0):
-        return False, "STEP 临时文档没有关掉（它没有路径，且标题与目标零件同名或不唯一，为防关错零件不按标题关），请手动关闭（不保存）"
+    appeared = [k for k, v in after.items() if v > before.get(k, 0)]  # 换了标题却没关掉：新标题会多出来
+    if after.get(key, 0) >= before.get(key, 0) or appeared:
+        left = (appeared[0][0] if appeared else key[0]) or "STEP 临时文档"
+        return False, (f"STEP 临时文档没有关掉（它没有路径，按标题关有关错文档的风险，或关闭没生效），"
+                       f"请手动关闭标题为 {left} 的文档（不保存）")
     lost = [k for k, v in before.items() if k != key and after.get(k, 0) < v]
     if lost:
         return False, "关闭 STEP 临时文档时还多关了别的文档，请检查: " + short_list([k[0] for k in lost])

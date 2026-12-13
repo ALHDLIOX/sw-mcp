@@ -3,7 +3,7 @@
 流程：关掉会弹框的导入选项（读原值写状态文件，结束时恢复）→ ``LoadFile4`` 把 STEP 读成一个临时文档 →
 取实体副本（可选先合并）→ ``CreateFeatureFromBody3`` 放进目标零件 → 回读实体数、体积、包围盒（mm）
 并与 STEP 本身对比 → 关临时文档。读 STEP、指标比较、关临时文档的规则和 ``sw_replace_body`` 共用
-（``sw_step_bodies``）：LoadFile4 出来的文档没有路径，只有标题唯一且与目标不同名才按标题关，
+（``sw_step_bodies``）：LoadFile4 出来的文档没有路径，先改成一次性唯一标题再按它关；改不了时只有标题唯一且与目标不同名才按标题关，
 否则如实报“没关掉”，绝不关到目标（STEP 与零件同名时按标题会关错，#58 真机踩过）。
 
 - 零件分支：不保存、不要求当前文档已保存；对比不符或建特征失败时删掉本次建的特征。
@@ -33,7 +33,7 @@ VOLUME_REL_TOL, VOLUME_ABS_TOL_MM3, BBOX_TOL_MM = sb.VOLUME_REL_TOL, sb.VOLUME_A
 LISTING_LIMIT = sb.LISTING_LIMIT
 IMPORT_OPTIONS = sb.IMPORT_OPTIONS
 
-# swBodyOperationType_e.swBodyAdd；真机待验证
+# swBodyOperationType_e.swBodyAdd；318 实测（#63）
 SW_BODY_ADD = 15903
 
 _g = sb.com_member
@@ -57,11 +57,13 @@ class ImportStepError(sb.StepBodiesError):
 # ---- 合并实体 ---------------------------------------------------------------
 
 def merge_pieces(pieces: List[Any], fuse: Callable[[Any, Any], Tuple[List[Any], int]],
-                 copy: Callable[[Any], Any], may_touch: Callable[[Any, Any], bool] = lambda a, b: True) -> List[Any]:
+                 copy: Callable[[Any], Any], may_touch: Callable[[Any, Any], bool] = lambda a, b: True,
+                 errors: Optional[List[str]] = None) -> List[Any]:
     """反复尝试把每个实体并入已有的各块，直到不能再并，与实体顺序无关。
 
     每次尝试都在副本上做：结果恰好 1 个实体且 errorCode 为 0 才算并成，原块原样保留；
     多于 1 个（不相连）、errorCode 非 0、异常都当作没并成。``may_touch`` 先排除包围盒不相交的组合。
+    异常的信息追加进 ``errors``（给了的话），让调用方能报告“布尔出错”而不是悄悄不合并。
     """
     blocks: List[Any] = []
     for piece in pieces:
@@ -76,7 +78,9 @@ def merge_pieces(pieces: List[Any], fuse: Callable[[Any, Any], Tuple[List[Any], 
                     if left is None or right is None:
                         continue
                     result, code = fuse(left, right)
-                except Exception:
+                except Exception as exc:
+                    if errors is not None:
+                        errors.append(f"{type(exc).__name__}: {exc}"[:200])
                     continue
                 if code == 0 and len(result) == 1:
                     blocks.pop(index)
@@ -153,16 +157,32 @@ def _copy_body(body: Any) -> Any:
     return body.Copy()
 
 
+def _as_dispatch(obj: Any) -> Any:
+    """动态绑定下 Operations2 结果里是裸 PyIDispatch，包一层 Dispatch 才能继续调用成员。"""
+    if type(obj).__name__ == "PyIDispatch":
+        import win32com.client  # noqa: PLC0415
+        return win32com.client.Dispatch(obj)
+    return obj
+
+
 def _fuse(main: Any, tool: Any) -> Tuple[List[Any], int]:
-    """IBody2.Operations2(swBodyAdd, tool, errorCode)：返回 (结果实体列表, errorCode)。真机待验证。"""
-    import pythoncom  # noqa: PLC0415
-    from win32com.client import VARIANT  # noqa: PLC0415
-    error = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-    result = main.Operations2(SW_BODY_ADD, tool, error)
-    code = int(getattr(error, "value", 0) or 0)
+    """IBody2.Operations2(swBodyAdd, tool, errorCode)：返回 (结果实体列表, errorCode)。
+
+    318 实测（SW 2024，#63）：errorCode 是 [out] 参数，传 ``VARIANT(VT_BYREF | VT_I4)`` 会在 pywin32 的
+    InvokeTypes 里抛 TypeError（前期、动态绑定都一样），合并因此从不生效；要传普通的 0，返回值是
+    (实体元组, errorCode)。相连的两块返回 1 个实体，不相连的返回 2 个，errorCode 都是 0。
+    """
+    result = main.Operations2(SW_BODY_ADD, tool, 0)
+    code: Any = 0
     if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], int):
-        result, code = result  # makepy 前期绑定可能把 [out] errorCode 并进返回值：(实体数组, code)
-    return list(result or ()), code
+        result, code = result
+    if result is None:
+        items: List[Any] = []
+    elif isinstance(result, (tuple, list)):
+        items = list(result)
+    else:
+        items = [result]
+    return [_as_dispatch(b) for b in items if b is not None], int(code or 0)
 
 
 def _rollback_at_end(model: Any) -> Optional[bool]:
@@ -311,11 +331,12 @@ def _prepare_pieces(bodies: List[Any], step_metrics: Dict[str, Any], merge: bool
         if copy is None:
             raise ImportStepError("load_step", "STEP 实体 Copy 失败")
         copies.append(copy)
-    info: Dict[str, Any] = {"effective": False, "fallback_reason": None}
+    info: Dict[str, Any] = {"effective": False, "fallback_reason": None, "fuse_errors": []}
     pieces = copies
     if merge:
         box_cache: Dict[int, Dict[str, Any]] = {}
-        merged = merge_pieces(copies, ops.fuse, ops.copy_body, lambda a, b: _boxes_touch(a, b, box_cache))
+        merged = merge_pieces(copies, ops.fuse, ops.copy_body, lambda a, b: _boxes_touch(a, b, box_cache),
+                              errors=info["fuse_errors"])
         merged_metrics = aggregate_metrics([read_body_metrics(p) for p in merged])
         volumes = [read_body_metrics(b)["volume_mm3"] for b in bodies]
         problems = check_merge(step_metrics, volumes, merged_metrics)
@@ -454,12 +475,15 @@ def _run(sw, active, step_path, merge, use_3d, output_dir, part_name, insert, op
         "imported": {**imported["new"], "feature_names": imported["feature_names"]},
         "readback": {k: diff[k] for k in ("volume_diff_mm3", "bbox_max_diff_mm", "body_count_match", "face_count_match")},
         "merge": {"requested": bool(merge), "pieces_before": len(bodies), "pieces_after": len(pieces),
-                  "fallback_reason": merge_info["fallback_reason"],
+                  "fallback_reason": merge_info["fallback_reason"], "fuse_errors": len(merge_info["fuse_errors"]),
                   "volume_lost_to_overlap_mm3": round(step_metrics["volume_mm3"] - expected["volume_mm3"], 6)},
         "part_body_count": {"before": imported["before_count"], "after": imported["after_count"]},
         "options": ctx["options"],
         "warnings": list(ctx["notes"]),
     }
+    if merge_info["fuse_errors"]:
+        result["warnings"].append(f"合并时有 {len(merge_info['fuse_errors'])} 次布尔运算出错，出错的组合按没并成处理"
+                                  f"（第一个: {merge_info['fuse_errors'][0]}）")
     if assembly:
         state["stage"] = "save"
         if not ops.save(target):
@@ -577,7 +601,11 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], ctx: Dict[str, Any]
     elif assembly:
         payload["recovery"] = "装配体没有被改动。"
     elif not state["created"]:
-        payload["recovery"] = "当前零件没有被改动。"
+        try:  # resolve 阶段在装配体里就失败时还没有 new_file，按活动文档类型说
+            is_asm = int(_g(active, "GetType")) == 2
+        except Exception:
+            is_asm = False
+        payload["recovery"] = "装配体没有被改动。" if is_asm else "当前零件没有被改动。"
     elif rolled_back:
         payload["recovery"] = "本次建的特征已删除（未保存）。"
     else:

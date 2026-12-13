@@ -135,6 +135,54 @@ def test_close_temp_document_with_path_uses_the_path():
     assert closed == ["C:/t/a.SLDPRT"]
 
 
+class RetitleDoc:
+    """没路径的临时文档：SetTitle2 能改标题（318 实测），``accept=False`` 模拟改不了。"""
+
+    def __init__(self, title, accept=True, readback=None):
+        self.title, self.accept, self.readback = title, accept, readback
+
+    def GetTitle(self):
+        return self.title
+
+    def GetPathName(self):
+        return ""
+
+    def SetTitle2(self, title):
+        if not self.accept:
+            return False
+        self.title = self.readback or title
+        return True
+
+
+def test_pathless_temp_same_name_as_target_is_retitled_then_closed():
+    # #58 的同名情况（P117.step / P117.SLDPRT）：换成唯一标题后按它关，不再只能报“没关掉”
+    target, temp = doc("P117", "C:/w/P117.SLDPRT"), RetitleDoc("P117.SLDPRT")
+    sw, closed = make_sw([target, temp])
+    ok, note = sb.close_and_verify(
+        sw, temp, lambda: sb.close_temp_document(sw, temp, "C:/s/P117.step", "C:/w/P117.SLDPRT"),
+        lambda: target in sw.GetDocuments())
+    assert ok is True and note is None
+    assert len(closed) == 1 and closed[0].startswith(sb.TEMP_TITLE_PREFIX)
+    assert sw.GetDocuments() == [target]
+
+
+@pytest.mark.parametrize("temp", [RetitleDoc("P117.SLDPRT", accept=False), RetitleDoc("P117.SLDPRT", readback="P117.SLDPRT")])
+def test_retitle_refused_or_not_read_back_falls_back_to_the_old_rule(temp):
+    target = doc("P117", "C:/w/P117.SLDPRT")
+    sw, closed = make_sw([target, temp])
+    sb.close_temp_document(sw, temp, "C:/s/P117.step", "C:/w/P117.SLDPRT")
+    assert closed == ["C:/s/P117.step"]  # 同名：仍不按标题关
+
+
+def test_retitled_but_not_closed_is_reported_with_the_new_title():
+    target, temp = doc("P117", "C:/w/P117.SLDPRT"), RetitleDoc("P117.SLDPRT")
+    docs_ = [target, temp]
+    sw = SimpleNamespace(CloseDoc=lambda name: None, GetDocuments=lambda: list(docs_))  # 关闭没生效
+    ok, note = sb.close_and_verify(
+        sw, temp, lambda: sb.close_temp_document(sw, temp, "C:/s/P117.step", "C:/w/P117.SLDPRT"), lambda: True)
+    assert ok is False and "没有关掉" in note and sb.TEMP_TITLE_PREFIX in note
+
+
 def test_close_and_verify_reports_collateral_closes():
     target, temp, bystander = doc("P117", "C:/w/P117.SLDPRT"), doc("m"), doc("Other", "C:/o/Other.SLDPRT")
     docs_ = [target, temp, bystander]
