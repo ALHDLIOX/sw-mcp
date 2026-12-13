@@ -103,7 +103,8 @@ class ComProbe:
         self._queue: "queue.Queue[_Request]" = queue.Queue()
         self._thread: threading.Thread | None = None
         self._generation = 0
-        # 累计的成功探活次数：自动重启的“持续卡死”计时靠它发现中途恢复过，不依赖时钟。
+        # 累计的成功探活次数（工作线程里计，调用方没在等的迟到成功也算）：
+        # 自动重启的“持续卡死”计时靠它发现中途恢复过，不依赖时钟。
         self.ok_count = 0
 
     # ------------------------------------------------------------ 工作线程
@@ -146,6 +147,10 @@ class ComProbe:
                 with self._lock:
                     if self._current is request:
                         self._current = None
+                    # 在工作线程里计数：卡住的探活事后自己返回 ok（实例恢复过）时没有调用方在等，也要算；
+                    # 已被 abandon 的旧线程对应的是被杀的旧实例，不算。
+                    if request.status == "ok" and generation == self._generation:
+                        self.ok_count += 1
                 request.done.set()
             if generation != self._generation:
                 return
@@ -183,8 +188,6 @@ class ComProbe:
         request.done.wait(max(0.0, deadline - self._clock()))
         if not request.done.is_set():
             return ProbeResult("timeout", stuck_seconds=self._clock() - request.started)
-        if request.status == "ok":
-            self.ok_count += 1
         return ProbeResult(request.status, value=request.value, error=request.error)
 
 

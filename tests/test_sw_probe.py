@@ -513,6 +513,36 @@ def test_hung_successful_probe_in_between_resets_the_timer(hung, release):
         second.set()
 
 
+def test_hung_late_recovery_of_stuck_probe_resets_the_timer(hung, release):
+    """两次检查之间没有任何调用，卡住的探活自己返回 ok（实例恢复过），之后又卡死：计时要清零。"""
+    tracker = HangTracker()
+    with pytest.raises(RestartError):
+        check(hung, tracker)
+    before = sw_probe.shared_probe().ok_count
+    release.set()                       # 实例恢复，卡住的探活迟到地返回 ok，期间没有人调用 run
+    deadline = time.monotonic() + 2
+    while sw_probe.shared_probe().ok_count == before and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sw_probe.shared_probe().ok_count == before + 1
+    second = threading.Event()
+    try:
+        hung.release = second           # PID 不变，又卡死
+        with pytest.raises(RestartError) as caught:
+            check(hung, tracker, advance=400)
+        assert caught.value.details["hung_seconds"] == 0 and hung.killed == []
+    finally:
+        second.set()
+
+
+def test_abandoned_threads_late_ok_is_not_counted(release):
+    probe = ComProbe(grace_seconds=0)
+    assert probe.run(PROG, None, 0.05, get_active_object=lambda p: HungSW(release)).status == "timeout"
+    assert probe.abandon() is True
+    release.set()
+    time.sleep(0.1)
+    assert probe.ok_count == 0
+
+
 def test_hung_duration_is_configurable(hung):
     tracker = HangTracker()
     env = {"SW_MCP_HUNG_RESTART_SECONDS": "60"}
