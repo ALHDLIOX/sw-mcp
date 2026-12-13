@@ -602,6 +602,31 @@ def test_components_listed_before_assembly_close_normally():
     assert all("status" not in c for c in result["closed"])
 
 
+def test_components_kept_by_assembly_then_unloaded_with_it_are_ok():
+    # 真机 12-13（PR #70）：先关组件时它们还被装配体引用、关后仍开着，随后随装配体一起卸载
+    asm = FakeDoc("asm.SLDASM", r"C:\W\asm.SLDASM", doc_type=2)
+    a = FakeDoc("a.SLDPRT", r"C:\W\a.SLDPRT")
+    b = FakeDoc("b.SLDPRT", r"C:\W\b.SLDPRT", dirty=True)
+    _with_components(asm, a, b)
+    top = lambda _sw: {docs.normalize_path(r"C:\W\asm.SLDASM")}
+    sw = CloseSW([a, b, asm], active=a, keep_open={"a.SLDPRT", "b.SLDPRT"},
+                 unload_with={"asm.SLDASM": [a, b]})
+    result = docs.close_documents(sw, ["b.SLDPRT", "a.SLDPRT", r"C:\W\asm.SLDASM"], top_level=top)
+    assert result["status"] == "ok" and "still_open" not in result and sw.documents == []
+    assert [c["title"] for c in result["closed"]] == ["asm.SLDASM", "b.SLDPRT", "a.SLDPRT"]
+    assert result["closed"][1] == {"title": "b.SLDPRT", "path": r"C:\W\b.SLDPRT", "saved": False,
+                                   "status": "unloaded_with_assembly",
+                                   "assembly": r"C:\W\asm.SLDASM", "discarded_changes": True}
+
+
+def test_component_kept_open_by_unrelated_reference_stays_still_open():
+    sw, top = _asm_a_b()
+    sw.keep_open = {"a.SLDPRT"}
+    sw.unload_with = {}
+    result = docs.close_documents(sw, ["a.SLDPRT"], top_level=top)
+    assert result["status"] == "partial" and result["still_open"][0]["title"] == "a.SLDPRT"
+
+
 def test_real_close_failure_after_assembly_is_still_partial():
     sw, top = _asm_a_b()
     sw.fail_on = r"C:\W\a.SLDPRT"

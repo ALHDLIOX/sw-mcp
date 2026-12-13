@@ -377,7 +377,8 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
       列在该条 closed 的 ``unloaded_components`` 里；不传 ``top_level`` 则一律按多关处理。
     - 轮到某个目标时它已随前面的装配体卸载（按关前记下的路径判断，不再读它的 COM 对象），不算出错：
       closed 里记 ``status: "unloaded_with_assembly"`` 和所属 ``assembly``。
-    - 目标关后仍开着的（例如还被已打开装配体引用）记入 ``still_open``，不带 discarded_changes。
+    - 目标关后仍开着的（例如还被已打开装配体引用）记入 ``still_open``，不带 discarded_changes；
+      全部关完再复核，后来随本次关掉的装配体一起卸载的移进 closed，记 ``unloaded_with_assembly``。
     - 中途抛异常时不丢进度：返回已关掉的 ``closed`` 加 ``error``，状态 ``partial``。
     """
     if not targets:
@@ -415,6 +416,7 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
 
     closed: List[Dict[str, Any]] = []
     still_open: List[Dict[str, Any]] = []
+    still_open_keys: List[str] = []
     failed: List[Dict[str, Any]] = []
     unexpected: List[Dict[str, str]] = []
     error: Optional[str] = None
@@ -462,10 +464,27 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
             if key in after:
                 still_open.append({**entry, "saved": saved,
                                    "reason": "关闭后仍在已打开文档中（可能被其他已打开文档引用）"})
+                still_open_keys.append(key)
             else:
                 closed.append(closed_entry)
     except Exception as exc:  # 含 COM 异常：保住已关闭的进度，不让调用方以为一个都没关
         error = f"{type(exc).__name__}: {exc}"
+
+    # 先关组件、后关装配体时，组件轮到时还被装配体引用而进了 still_open，随后随装配体一起卸载：
+    # 复核一遍，已不在已打开文档中、且属于本次关掉的装配体的，改记为 unloaded_with_assembly
+    if still_open:
+        try:
+            remaining_keys = {_doc_key(m) for m in documents(sw)}
+            kept = []
+            for entry, key in zip(still_open, still_open_keys):
+                if key not in remaining_keys and key in with_assembly:
+                    closed.append({"title": entry["title"], "path": entry["path"], "saved": entry["saved"],
+                                   "status": "unloaded_with_assembly", **with_assembly[key]})
+                else:
+                    kept.append(entry)
+            still_open = kept
+        except Exception as exc:
+            error = error or f"{type(exc).__name__}: {exc}"
 
     restored = False
     now = None
