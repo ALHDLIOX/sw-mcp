@@ -93,6 +93,7 @@ REQUIRED_TOOLS = {
     "solidworks_review_active",
     "solidworks_create_hole_feature",
     "solidworks_create_ref_plane",
+    "solidworks_replace_imported_body",
     "solidworks_inspect_hole_features",
     "solidworks_add_rotary_motor",
     "solidworks_inspect_motion_studies",
