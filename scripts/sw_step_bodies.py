@@ -216,6 +216,15 @@ class ImportLock:
     def _busy(self) -> StepBodiesError:
         return StepBodiesError("load_step", "另一个导入正在进行（别的 MCP 进程在改导入选项），稍后再试；这次没有改任何选项")
 
+    def wait_error(self, wait_result: int) -> Optional[StepBodiesError]:
+        """WaitForSingleObject 的返回值 → 错误：0 拿到，0x80 前任异常退出（也算拿到），0x102 超时＝别人在导入，
+        其余（如 0xFFFFFFFF WAIT_FAILED）是等待本身出错，不能报成“忙”。"""
+        if wait_result in (0, 0x80):
+            return None
+        if wait_result == 0x102:
+            return self._busy()
+        return StepBodiesError("load_step", f"等待导入选项互斥锁出错（WaitForSingleObject 返回 {wait_result:#x}）；这次没有改任何选项")
+
     def __enter__(self) -> "ImportLock":
         if os.name == "nt":
             import ctypes
@@ -224,14 +233,16 @@ class ImportLock:
             kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
             kernel32.CreateMutexW.restype = wintypes.HANDLE
             kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             self.handle = kernel32.CreateMutexW(None, False, self.name)
             if not self.handle:
                 raise StepBodiesError("load_step", "无法创建导入选项互斥锁")
-            if kernel32.WaitForSingleObject(self.handle, int(self.timeout * 1000)) not in (0, 0x80):  # 0x80：前任异常退出
+            error = self.wait_error(kernel32.WaitForSingleObject(self.handle, int(self.timeout * 1000)))
+            if error is not None:
                 kernel32.CloseHandle(self.handle)
                 self.handle = None
-                raise self._busy()
+                raise error
             return self
         deadline = time.monotonic() + self.timeout
         while True:
@@ -350,6 +361,17 @@ def restore_import_options(sw: Any, ops: OptionOps, record: Dict[str, Any]) -> D
     return {"restored": restored, "unresolved": record["unresolved"], "failed": failed}
 
 
+def _shelve_state(ops: OptionOps, path: str, lines: List[str]) -> Dict[str, Any]:
+    """状态文件不能自动用（太旧或读不出来）：改名备份，让本次调用继续，由 ``option_warnings`` 把内容告诉用户。
+    改名失败就留在原处（本次调用会覆盖它），备份路径记为原路径。"""
+    backup = f"{path}.stale-{int(ops.now())}"
+    try:
+        os.replace(path, backup)
+    except OSError:
+        backup = path
+    return {"restored": [], "failed": [], "stale": lines, "stale_backup": backup}
+
+
 def recover_leftover_options(sw: Any, ops: OptionOps) -> Optional[Dict[str, Any]]:
     """上次调用没来得及恢复（进程被杀、SW 崩溃）时按状态文件恢复并回读。
 
@@ -364,10 +386,26 @@ def recover_leftover_options(sw: Any, ops: OptionOps) -> Optional[Dict[str, Any]
         saved = list(data["saved"])
         age = ops.now() - float(data["written_at"]) if data.get("written_at") else 0.0
     except (OSError, ValueError, KeyError, TypeError):
-        return {"restored": [], "failed": [f"状态文件读不出来，请检查或删除: {path}"]}
-    if age > STATE_MAX_AGE_SECONDS:  # 太久了：用户可能后来有意设成同一个值，不自动改，只提醒
-        return {"restored": [], "failed": [f"状态文件已超过 {STATE_MAX_AGE_SECONDS // 3600} 小时，没有自动恢复；"
-                                           "核对选项后手动处理，并删除 " + path]}
+        return _shelve_state(ops, path, ["状态文件读不出来，无法知道原值"])
+    if age > STATE_MAX_AGE_SECONDS:
+        # 太久了：用户可能后来有意设成同一个值，不自动改。也不能因此一直拒绝执行：没有哪一项还停在导入值就直接清掉；
+        # 有的话把这些项（名称、原值、导入时的值）列出来，状态文件改名备份后继续。
+        lines: List[str] = []
+        for item in reversed(saved):
+            try:
+                getter, _ = _option_io(ops, item["kind"])
+                now = getter(sw, item["id"])
+                if now == item["set"] and now != item["original"]:
+                    lines.append(f"{item['label']}：原值 {item['original']}，导入时设 {item['set']}，现在 {now}")
+            except Exception as exc:
+                lines.append(f"{item.get('label')}：原值 {item.get('original')}，现在读不到（{exc}）")
+        if not lines:
+            try:
+                _clear_state(ops)
+            except OSError:
+                pass
+            return {"restored": [], "failed": []}
+        return _shelve_state(ops, path, lines)
     restored: List[str] = []
     failed: List[str] = []
     for item in reversed(saved):
@@ -398,6 +436,9 @@ def option_warnings(options: Dict[str, Any]) -> List[str]:
         notes.append("上次导入遗留的系统选项已按状态文件恢复: " + short_list(leftover["restored"]))
     if leftover.get("failed"):
         notes.append("上次导入遗留的系统选项没恢复成原值，请到选项里手动改回: " + short_list(leftover["failed"]))
+    if leftover.get("stale"):
+        notes.append(f"上次导入遗留的状态文件太旧或读不出来，没有自动恢复，已改名备份到 {leftover.get('stale_backup')}。"
+                     "请核对 SolidWorks 导入选项，需要的话手动改回，确认后删除备份: " + short_list(leftover["stale"]))
     if options.get("failed"):
         notes.append("这些导入选项没恢复成原值，请手动改回（原值见括号）: " + short_list(options["failed"]))
     if options.get("unresolved"):

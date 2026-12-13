@@ -274,15 +274,54 @@ def test_lock_is_held_across_the_whole_load(tmp_path):
     assert events == ["lock", "load", "unlock"]
 
 
-def test_stale_state_file_is_not_applied_automatically(tmp_path):
+def test_stale_state_file_does_not_block_and_lists_the_original_values(tmp_path):
     prefs = {691: False, 220: True, 579: 2}
     state = tmp_path / "state.json"
     ops = fake_option_ops(prefs, state)
     ops.now = lambda: 10 * 24 * 3600.0
     state.write_text(json.dumps({"written_at": 1.0, "saved": [
+        {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False},
+        {"label": "按零件导入多实体", "id": 220, "kind": "toggle", "original": False, "set": True}]}), encoding="utf-8")
+    report = {}
+    loaded = []
+    sb.load_step_with_options(None, "x.step", ops, False, report, load=lambda sw, p: loaded.append(p) or object())
+    assert loaded == ["x.step"]  # 不再拒绝执行
+    leftover = report["leftover"]
+    assert leftover["restored"] == [] and leftover["failed"] == []
+    assert any("3D Interconnect：原值 True，导入时设 False，现在 False" in line for line in leftover["stale"])
+    backup = leftover["stale_backup"]
+    assert backup.startswith(str(state)) and Path(backup).exists() and not state.exists()  # 改名备份，不再拦下一次
+    notes = sb.option_warnings(report)
+    assert any("没有自动恢复" in n and backup in n and "原值 True" in n for n in notes)
+    assert prefs == {691: False, 220: True, 579: 2}  # 旧记录的原值不被自动改回；本次导入把当时的值原样恢复
+
+
+def test_stale_state_file_with_nothing_left_at_import_values_is_just_cleared(tmp_path):
+    prefs = {691: True, 220: False, 579: 7}  # 用户已经改回去了，没有需要人判断的东西
+    state = tmp_path / "state.json"
+    ops = fake_option_ops(prefs, state)
+    ops.now = lambda: 10 * 24 * 3600.0
+    state.write_text(json.dumps({"written_at": 1.0, "saved": [
         {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False}]}), encoding="utf-8")
+    assert sb.recover_leftover_options(None, ops) == {"restored": [], "failed": []}
+    assert not state.exists() and list(tmp_path.glob("state.json.stale-*")) == []
+
+
+def test_unreadable_state_file_is_shelved_and_does_not_block(tmp_path):
+    state = tmp_path / "state.json"
+    ops = fake_option_ops({691: True, 220: False, 579: 7}, state)
+    state.write_text("not json", encoding="utf-8")
     report = sb.recover_leftover_options(None, ops)
-    assert report["restored"] == [] and "超过" in report["failed"][0] and prefs[691] is False and state.exists()
+    assert report["stale"] and Path(report["stale_backup"]).read_text(encoding="utf-8") == "not json"
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("code,expected", [(0, None), (0x80, None), (0x102, "另一个导入正在进行"), (0xFFFFFFFF, "等待导入选项互斥锁出错")])
+def test_wait_result_is_classified(code, expected):
+    error = sb.ImportLock(path="x").wait_error(code)
+    assert (error is None) if expected is None else (expected in str(error))
+    if code == 0xFFFFFFFF:
+        assert "另一个导入正在进行" not in str(error)  # WAIT_FAILED 不能报成“忙”
 
 
 def test_failed_leftover_recovery_stops_the_import(tmp_path):

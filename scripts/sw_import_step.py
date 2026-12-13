@@ -431,7 +431,7 @@ def _run(sw, active, step_path, merge, use_3d, output_dir, part_name, insert, op
 
     if assembly and ctx["temp"] is not None:
         # 实体副本已取完：趁还没有同名文档，先关掉临时文档。默认新零件名就是 STEP 文件名，而临时文档标题是
-        # “<STEP 名>.SLDPRT”，等新零件另存之后再关就会因同名关不掉。真机待验证：关掉后副本仍可用于建特征。
+        # “<STEP 名>.SLDPRT”，等新零件另存之后再关就会因同名关不掉。318 实测（#63）：关掉后副本仍可用于建特征。
         state["stage"] = "close_temp"
         closed, note = close_step_document(sw, ops, ctx["temp"], text, active)
         ctx["temp_closed"] = closed
@@ -439,6 +439,7 @@ def _run(sw, active, step_path, merge, use_3d, output_dir, part_name, insert, op
             ctx["temp"] = None
         else:
             ctx["notes"].append(note)
+            ctx["early_note"] = note
             if sb.doc_stem(str(_g(temp, "GetTitle") or "")) == sb.doc_stem(new_file):
                 raise ImportStepError("close_temp", "STEP 临时文档没关掉，且与要存的新零件同名（SolidWorks 不允许同名文档并存）；"
                                       "请换 part_name，或先手动关闭这个临时文档")
@@ -503,6 +504,9 @@ def _run(sw, active, step_path, merge, use_3d, output_dir, part_name, insert, op
         result["temp_document_closed"] = closed
         if closed:
             ctx["temp"] = None
+            if ctx.get("early_note") in result["warnings"]:  # 提前关失败、这次关成了：别留着矛盾的提醒
+                result["warnings"].remove(ctx["early_note"])
+                result["warnings"].append("STEP 临时文档提前关闭失败，结束时已关掉")
         if note and note not in result["warnings"]:
             result["warnings"].append(note)
     if not assembly:

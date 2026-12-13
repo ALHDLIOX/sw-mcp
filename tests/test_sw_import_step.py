@@ -745,12 +745,43 @@ def test_leftover_restore_leaves_values_the_user_changed_since(tmp_path):
     assert report == {"restored": [], "failed": []} and sw.prefs[901] == 7  # 用户现在的 7 不是导入时的 2：不动
 
 
-def test_unreadable_state_file_is_reported_and_kept(tmp_path):
+def test_unreadable_state_file_is_reported_and_shelved(tmp_path):
     sw = FakeSw([part_with_body()])
     rig = Rig(sw, two_bodies())
     Path(rig.state_path).write_text("not json", encoding="utf-8")
     report = imp.recover_leftover_options(sw, rig.ops)
-    assert report["failed"] and Path(rig.state_path).exists()
+    assert report["stale"] and Path(report["stale_backup"]).exists() and not Path(rig.state_path).exists()
+
+
+def test_stale_leftover_does_not_block_an_import_and_is_reported(tmp_path):
+    part = part_with_body()
+    sw = FakeSw([part])
+    sw.prefs.update({691: False, 900: False, 901: 7})
+    rig = Rig(sw, two_bodies())
+    rig.ops.now = lambda: 10 * 24 * 3600.0
+    Path(rig.state_path).write_text(json.dumps({"written_at": 1.0, "saved": [
+        {"label": "3D Interconnect", "id": 691, "kind": "toggle", "original": True, "set": False}]}), encoding="utf-8")
+    result = run(rig, part, step_file(tmp_path))
+    assert result["status"] == "ok"
+    assert any("没有自动恢复" in w and "原值 True" in w and ".stale-" in w for w in result["warnings"])
+
+
+def test_early_close_failure_then_final_success_leaves_no_contradicting_warning(tmp_path):
+    asm, sw, rig, out_dir = assembly_rig(tmp_path)
+    other = FakeDoc("model.SLDASM", r"C:\x\model.SLDASM", 2)  # 提前关时标题不唯一
+    sw.GetDocuments.append(other)
+    real_save = rig.ops.save
+
+    def save_then_other_goes_away(model):  # 提前关失败之后、最后关之前，占标题的文档没了
+        if other in sw.GetDocuments:
+            sw.GetDocuments.remove(other)
+        return real_save(model)
+
+    rig.ops.save = save_then_other_goes_away
+    result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), part_name="bracket", insert=lambda p: {})
+    assert result["status"] == "ok" and result["temp_document_closed"] is True
+    assert not any("没有关掉" in w for w in result["warnings"])
+    assert any("提前关闭失败，结束时已关掉" in w for w in result["warnings"])
 
 
 def test_failure_path_reports_options_that_did_not_come_back(tmp_path):
