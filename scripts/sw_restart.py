@@ -7,6 +7,7 @@ MCP 服务本身跑在 Windows 登录会话里，直接从服务进程用
 所有碰系统的动作（枚举进程、杀进程、启动、GetActiveObject、读内存/进程年龄）都收在
 ``Platform`` 里，可整体替换，离线测试不触碰真实进程。真机待验证的点在各函数 docstring 标注。
 本模块不删除任何文件（包括 SolidWorks 的 ``~$`` 锁文件）。
+``launch_solidworks`` 是不杀进程的那一半：连接时没有进程就用它启动并等 ROT 注册（issue #61）。
 
 自动重启（``auto_restart``）要拿到“确实卡死”的证据才杀：同会话、COM 持续不可达，且主窗口
 持续无响应（IsHungAppWindow），或进程已过加载保护期仍没有主窗口。其余情况照旧报
@@ -70,6 +71,7 @@ class RestartError(RuntimeError):
 
     def __init__(self, code: str, message: str, details: Mapping[str, Any] | None = None):
         self.code = code
+        self.message = message
         self.details = dict(details or {})
         super().__init__(f"[{code}] {message}")
 
@@ -368,7 +370,7 @@ def _snapshot_documents(plat: Platform, pids: list[int], timed: bool = False) ->
         gc.collect()  # 杀进程前尽量释放 COM 代理
 
 
-def _timeout_seconds(value: float | None, environ: Mapping[str, str] | None = None) -> float:
+def _timeout_seconds(value: float | None = None, environ: Mapping[str, str] | None = None) -> float:
     if value is not None:
         return float(value)
     raw = (environ if environ is not None else os.environ).get(START_TIMEOUT_ENV)
@@ -377,6 +379,50 @@ def _timeout_seconds(value: float | None, environ: Mapping[str, str] | None = No
     except ValueError:
         parsed = DEFAULT_START_TIMEOUT_SECONDS
     return parsed if parsed > 0 else DEFAULT_START_TIMEOUT_SECONDS
+
+
+start_timeout_seconds = _timeout_seconds  # 公开别名：连接时拉起实例沿用同一个启动超时（SW_MCP_RESTART_TIMEOUT，默认 120 秒）
+
+
+def _wait_for_active_object(plat: Platform, prog_id: str, timeout: float) -> tuple[Any, str | None]:
+    """@brief 启动后轮询 ROT 直到 GetActiveObject 取到实例；超时返回 (None, 最后一次错误)。重启和连接时拉起共用。"""
+    launched_at = plat.clock()
+    last_error = None
+    while True:
+        try:
+            return plat.get_active_object(prog_id), None
+        except Exception as exc:
+            last_error = str(exc)
+        if plat.clock() - launched_at >= timeout:
+            return None, last_error
+        plat.sleep(POLL_INTERVAL_SECONDS)
+
+
+def launch_solidworks(prog_id: str = PROG_ID, *, timeout_seconds: float | None = None,
+                      platform: Platform | None = None, environ: Mapping[str, str] | None = None) -> Any:
+    """@brief 不杀进程，按可执行文件普通方式启动 SolidWorks 并等它注册进 ROT，返回 GetActiveObject 取到的实例。
+
+    ``connect_solidworks`` 没有进程时用它代替 ``Dispatch``：COM 激活起的实例带 ``-Embedding``，不进 ROT（issue #61）。
+    启动方式、breakaway、专用启动任务（SW_MCP_RESTART_TASK）、超时（SW_MCP_RESTART_TIMEOUT）都和重启一致。
+    失败抛 ``RestartError``：SW_LAUNCH_EXE_NOT_FOUND（找不到 SLDWORKS.exe，什么都没启动）、
+    SW_RESTART_EXE_INVALID / SW_RESTART_BREAKAWAY_DENIED / SW_RESTART_TASK_FAILED（启动动作失败）、
+    SW_LAUNCH_TIMEOUT（已启动但超时仍不在 ROT 里，不杀进程）。真机待验证：318 上无进程时端到端拉起并取到实例。
+    """
+    plat = platform or Platform()
+    executable = plat.executable()
+    if not executable:
+        raise RestartError("SW_LAUNCH_EXE_NOT_FOUND", "找不到 SLDWORKS.exe，无法按可执行文件启动。")
+    if '"' in executable:
+        raise RestartError("SW_RESTART_EXE_INVALID", f"SLDWORKS.exe 路径含引号，拒绝启动: {executable!r}")
+    timeout = _timeout_seconds(timeout_seconds, environ)
+    plat.launch(executable)
+    sw, last_error = _wait_for_active_object(plat, prog_id, timeout)
+    if sw is None:
+        raise RestartError("SW_LAUNCH_TIMEOUT",
+                           f"已启动 {executable}，但 {timeout:.0f} 秒内仍未在 COM 注册表（ROT）里取到 {prog_id}"
+                           f"（最后一次错误: {last_error}）；新进程可能仍在加载，未杀进程，稍后重试连接即可。",
+                           {"executable": executable, "timeout_seconds": timeout})
+    return sw
 
 
 # ---------------------------------------------------------------- 重启主流程
@@ -494,22 +540,13 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         code = exc.code if isinstance(exc, RestartError) else "SW_RESTART_LAUNCH_FAILED"
         return failed(code, f"旧进程 {pids} 已结束，但启动新实例失败: {exc}；需要手动启动 SolidWorks。",
                       killed_pids=pids, documents_before=documents)
-    launched_at = plat.clock()
-    last_error = None
-    sw = None
-    while True:
-        try:
-            sw = plat.get_active_object(PROG_ID)
-            break
-        except Exception as exc:
-            last_error = str(exc)
-        if plat.clock() - launched_at >= timeout:
-            return failed("SW_RESTART_TIMEOUT",
-                          f"启动后 {timeout:.0f} 秒内 SolidWorks 仍未注册到 COM（最后一次错误: {last_error}）；"
-                          "新进程可能仍在加载，未再次杀进程。",
-                          killed_pids=pids, new_pids=plat.list_pids(), timeout_seconds=timeout,
-                          elapsed_seconds=round(plat.clock() - started, 1), documents_before=documents)
-        plat.sleep(POLL_INTERVAL_SECONDS)
+    sw, last_error = _wait_for_active_object(plat, PROG_ID, timeout)
+    if sw is None:
+        return failed("SW_RESTART_TIMEOUT",
+                      f"启动后 {timeout:.0f} 秒内 SolidWorks 仍未注册到 COM（最后一次错误: {last_error}）；"
+                      "新进程可能仍在加载，未再次杀进程。",
+                      killed_pids=pids, new_pids=plat.list_pids(), timeout_seconds=timeout,
+                      elapsed_seconds=round(plat.clock() - started, 1), documents_before=documents)
 
     new_pid = None
     try:

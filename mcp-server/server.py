@@ -69,6 +69,28 @@ pythoncom = None
 _automation_loaded = False
 
 
+LAUNCHING_PREFIX = "正在启动 SolidWorks"
+
+
+_launch_announce: Dict[str, Any] = {"active": False, "saved": None}
+
+
+def _note_solidworks_launch(message: Optional[str]) -> None:
+    """connect_solidworks 冷启动前写锁状态，让 solidworks_recover 看得出这不是卡死、别杀进程。
+
+    传 None 表示冷启动（含就绪等待）结束，恢复启动前的 operation；否则同一次调用接下来在别处被卡住时，
+    recover 还会说“正在冷启动”。
+    """
+    if message is None:
+        if _launch_announce["active"]:
+            _lock_state["operation"] = _launch_announce["saved"]
+            _launch_announce.update(active=False, saved=None)
+        return
+    if not _launch_announce["active"]:
+        _launch_announce.update(active=True, saved=_lock_state["operation"])
+    _lock_state["operation"] = message
+
+
 def _load_automation_modules() -> None:
     """Lazy-load COM modules so the health tool can start without pywin32/comtypes."""
     global pythoncom, _automation_loaded
@@ -78,6 +100,7 @@ def _load_automation_modules() -> None:
     import_com_dependencies(allow_install=False)
 
     connect = importlib.import_module("scripts.sw_connect")
+    connect.launch_notifier = _note_solidworks_launch
     part = importlib.import_module("scripts.sw_part")
     appearance = importlib.import_module("scripts.sw_appearance")
     export = importlib.import_module("scripts.sw_export")
@@ -1796,6 +1819,8 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
             ),
             "holder": dict(_lock_state),
             "suggestion": (
+                "SolidWorks 正在冷启动加载，请等待它启动完成后重试，不要结束进程。"
+                if str(_lock_state.get("operation") or "").startswith(LAUNCHING_PREFIX) else
                 "检查 SolidWorks 主窗口是否有等待确认的对话框（模板选择/许可证/文件覆盖），"
                 "手动关闭后调用 solidworks_recover 复检；必要时重启 SolidWorks。"
             ),
@@ -2259,10 +2284,12 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
     """Connect to a running SolidWorks instance or start one; return the SolidWorks version (revision) and active document status."""
 
     def op():
-        kwargs = {"wait_seconds": params.wait_seconds, "visible": params.visible}
+        kwargs = {"wait_seconds": params.wait_seconds, "visible": params.visible, "return_metadata": True}
         if params.version is not None:
             kwargs["version"] = params.version
-        (sw, model), auto_restart = _connect_with_auto_restart(**kwargs)
+        connected, auto_restart = _connect_with_auto_restart(**kwargs)
+        sw, model, *rest = connected
+        metadata = rest[0] if rest else {}
         try:
             process_id = int(get_com_member(sw, "GetProcessID"))
             if process_id <= 0:
@@ -2281,6 +2308,10 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
             "process_id": process_id,
             "active_document": _model_summary(model) if model else None,
         }
+        if metadata.get("launch_method"):  # 本次调用拉起了新实例：executable 进 ROT；dispatch 兜底不进 ROT
+            payload["launch_method"] = metadata["launch_method"]
+        if metadata.get("warnings"):
+            payload["warnings"] = list(metadata["warnings"])
         if auto_restart:
             payload["auto_restarted"] = True
             payload["message"] = auto_restart["message"]
@@ -2511,6 +2542,7 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                     else None
                 ),
                 "thread": _lock_state["thread"],
+                "operation": _lock_state["operation"],
             },
             "server_alive": True,
         }
@@ -2567,6 +2599,8 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
 
         if com_status == "responsive":
             next_step = "会话正常，可以继续调用建模工具。"
+        elif com_status == "locked" and str(_lock_state.get("operation") or "").startswith(LAUNCHING_PREFIX):
+            next_step = f"{_lock_state['operation']}。请等它启动完成后重试，不要结束进程。"
         elif com_status == "locked":
             next_step = (
                 "会话仍被占用。请切到 SolidWorks 窗口手动关闭对话框；若窗口无响应，"
