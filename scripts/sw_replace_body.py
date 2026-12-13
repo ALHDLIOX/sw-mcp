@@ -153,8 +153,11 @@ def _load_step(sw: Any, path: str) -> Any:
 
 
 def _close_doc(sw: Any, model: Any) -> None:
-    """按标题关闭自己读进来的 STEP 文档（不保存）。真机待验证：CloseDoc 接受标题。"""
-    sw.CloseDoc(str(_g(model, "GetTitle") or ""))
+    """关闭自己读进来的 STEP 文档（不保存）：有路径传完整路径，导入文档没有路径才用标题
+    （写法同 sw_documents.close_by_name）。真机待验证：CloseDoc 接受标题；标题与零件重名时可能关错，
+    所以调用方（``_close_step``）会回读核对。
+    """
+    docs.close_by_name(sw, _path_of(model) or str(_g(model, "GetTitle") or ""))
 
 
 def _activate(sw: Any, path: str) -> None:
@@ -187,9 +190,16 @@ def _undo(model: Any, steps: int) -> None:
     model.EditUndo2(steps)
 
 
-def _set_writable(model: Any) -> None:
-    """真机待验证：IModelDocExtension.SetReadOnlyState(False)。"""
-    model.Extension.SetReadOnlyState(False)
+def _set_writable(model: Any) -> bool:
+    """解除文档的只读状态，返回 SolidWorks 的结果。
+
+    真机待验证：API 文档里 ``SetReadOnlyState`` 在 ``IModelDoc2`` 上（返回 Boolean），所以先调它；
+    该成员不存在（抛异常）时退到 ``Extension``。磁盘文件的只读属性不会被它清掉。
+    """
+    try:
+        return bool(model.SetReadOnlyState(False))
+    except Exception:
+        return bool(model.Extension.SetReadOnlyState(False))
 
 
 def _save(model: Any) -> bool:
@@ -211,7 +221,7 @@ class ReplaceOps:
     create_feature: Callable[[Any, Any], Any] = _create_feature
     rebuild: Callable[[Any], bool] = _rebuild
     undo: Callable[[Any, int], None] = _undo
-    set_writable: Callable[[Any], None] = _set_writable
+    set_writable: Callable[[Any], bool] = _set_writable
     save: Callable[[Any], bool] = _save
     interference: Callable[[Any], Dict[str, Any]] = _interference
 
@@ -249,22 +259,17 @@ def _tree_check(tree: Dict[str, Any]) -> None:
         raise ReplaceBodyError("inspect", f"需要恰好一个导入特征，实际 {len(tree['imported'])} 个，未改动任何东西")
 
 
-def _load_step_body(sw: Any, step_path: str, ops: ReplaceOps) -> Tuple[Any, Any, Dict[str, Any], bool]:
+def _load_step_body(sw: Any, step_path: str, part_file: str,
+                    ops: ReplaceOps) -> Tuple[Any, Any, Dict[str, Any], bool]:
     """读 STEP，返回 (STEP 文档, 实体副本, STEP 实体指标, 是否本次打开)。"""
-    def snapshot() -> Dict[Tuple[str, str], int]:
-        counts: Dict[Tuple[str, str], int] = {}
-        for m in docs.read_open_documents(sw):
-            key = (str(_g(m, "GetTitle") or ""), docs.normalize_path(_path_of(m)))
-            counts[key] = counts.get(key, 0) + 1
-        return counts
-
-    before = snapshot()
+    before = _doc_counts(sw)
     model = ops.load_step(sw, step_path)
     if model is None:
         raise ReplaceBodyError("load_step", f"读取 STEP 失败: {step_path}")
-    after = snapshot()
-    opened_here = any(after[k] > before.get(k, 0) for k in after)  # 只关自己开的
+    opened_here = False
     try:
+        after = _doc_counts(sw)
+        opened_here = any(after[k] > before.get(k, 0) for k in after)  # 只关自己开的
         bodies = solid_bodies(model)
         if len(bodies) != 1:
             raise ReplaceBodyError("load_step", f"STEP 里有 {len(bodies)} 个实体，只支持恰好 1 个")
@@ -274,17 +279,38 @@ def _load_step_body(sw: Any, step_path: str, ops: ReplaceOps) -> Tuple[Any, Any,
             raise ReplaceBodyError("load_step", "STEP 实体 Copy 失败")
     except BaseException:
         if opened_here:
-            _close_quietly(sw, model, ops)
+            _close_step(sw, model, part_file, ops)
         raise
     return model, copy, metrics, opened_here
 
 
-def _close_quietly(sw: Any, model: Any, ops: ReplaceOps) -> bool:
+def _doc_counts(sw: Any) -> Dict[Tuple[str, str], int]:
+    counts: Dict[Tuple[str, str], int] = {}
+    for m in docs.read_open_documents(sw):
+        key = (str(_g(m, "GetTitle") or ""), docs.normalize_path(_path_of(m)))
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _close_step(sw: Any, model: Any, part_file: str, ops: ReplaceOps) -> Tuple[bool, Optional[str]]:
+    """关掉 STEP 临时文档并回读核对：STEP 文档确实少了一个、目标零件还开着才算关对。
+
+    STEP 与零件同名（P117.step 换 P117.SLDPRT）时按标题关可能关到零件，所以必须回读。
+    返回 (是否关对, 说明)。
+    """
+    key = (str(_g(model, "GetTitle") or ""), docs.normalize_path(_path_of(model)))
     try:
+        before = _doc_counts(sw)
         ops.close_doc(sw, model)
-        return True
-    except Exception:
-        return False
+        after = _doc_counts(sw)
+    except Exception as exc:
+        return False, f"关闭 STEP 临时文档出错: {exc}"
+    part_key_open = any(path == docs.normalize_path(part_file) for _, path in after)
+    if not part_key_open:
+        return False, "关闭 STEP 临时文档时目标零件也被关掉了，请检查（零件文件已按流程处理，必要时从备份恢复）"
+    if after.get(key, 0) >= before.get(key, 0):
+        return False, "STEP 临时文档没有关掉，请手动关闭（不保存）"
+    return True, None
 
 
 def _revert(model: Any, ops: ReplaceOps, steps: int, before: Dict[str, Any]) -> Optional[bool]:
@@ -356,16 +382,21 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         state["backup"] = _backup(part_file, backup_dir, stamp)
 
         state["stage"] = "load_step"
-        step_model, body_copy, step_metrics, step_opened = _load_step_body(sw, step_path, ops)
+        step_model, body_copy, step_metrics, step_opened = _load_step_body(sw, step_path, part_file, ops)
         ops.activate(sw, part_file)  # LoadFile4 会把 STEP 文档切成活动文档
 
         state["stage"] = "replace"
         try:
             ops.delete_feature(model, old_feature, old_name)
         except Exception:
-            # 抛错前可能已经删掉：特征树里导入特征没了才算改过，否则撤回会误撤别的操作
-            state["modified"] = not inspect_feature_tree(model)["imported"]
+            # 抛错前可能已经删掉：先按“已改”算（读特征树也失败时宁可撤回再回读核对），
+            # 能确认导入特征还在才算没改，否则撤回会误撤别的操作
+            state["modified"] = True
             state["undo_steps"] = 1
+            try:
+                state["modified"] = not inspect_feature_tree(model)["imported"]
+            except Exception:
+                pass
             raise
         state["modified"] = True
         state["undo_steps"] = 1
@@ -410,17 +441,22 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         state["stage"] = "save"
         read_only = bool(docs.read_read_only(model)) or not os.access(part_file, os.W_OK)
         if read_only:
-            ops.set_writable(model)
+            try:
+                writable = bool(ops.set_writable(model))
+            except Exception:
+                writable = False
+            if not writable:
+                raise ReplaceBodyError("save", "只读解除失败（SetReadOnlyState）；磁盘文件的只读属性需要手动清除")
         if not ops.save(model):
-            raise ReplaceBodyError("save", "保存失败（磁盘上的零件文件没有被改）")
+            raise ReplaceBodyError("save", "保存失败，磁盘上的零件文件状态未知，请对照备份")
 
         warnings: List[str] = []
         closed = None
         if step_opened:
-            closed = _close_quietly(sw, step_model, ops)
+            closed, note = _close_step(sw, step_model, part_file, ops)
             step_opened = False
-            if not closed:
-                warnings.append("STEP 临时文档没有关掉，请手动关闭（不保存）")
+            if note:
+                warnings.append(note)
         return {
             "status": "ok",
             "part": {"path": part_file, "title": str(_g(model, "GetTitle") or "")},
@@ -437,15 +473,19 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         }
     except Exception as exc:
         return _failure(sw, exc, state, model, ops, step_model if step_opened else None,
-                        before=before, parent=parent)
+                        part_file, before=before, parent=parent)
 
 
 def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: ReplaceOps,
-             step_model: Any, *, before: Optional[Dict[str, Any]], parent: Any) -> Dict[str, Any]:
+             step_model: Any, part_file: str, *, before: Optional[Dict[str, Any]], parent: Any) -> Dict[str, Any]:
     """失败收尾：撤回改动（不保存）、关掉自己开的 STEP 文档，说明停在哪、备份在哪、零件改没改。"""
     stage = getattr(exc, "stage", state["stage"])
     reverted: Optional[bool] = None
     if state["modified"] and model is not None and before is not None:
+        try:
+            ops.activate(sw, part_file)  # 撤回要在零件是活动文档时做（parent 阶段活动的是装配体）
+        except Exception:
+            pass  # 切不回也继续撤回，撤不回回读会发现
         reverted = _revert(model, ops, state["undo_steps"], before)
         if parent is not None and stage in {"parent", "save"}:
             try:
@@ -453,7 +493,7 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
             except Exception:
                 pass
     if step_model is not None:
-        _close_quietly(sw, step_model, ops)
+        _close_step(sw, step_model, part_file, ops)
     modified_now = bool(state["modified"]) and reverted is not True
     if not state["modified"]:
         advice = "零件没有被改动。"
@@ -470,7 +510,8 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
         "message": str(exc),
         "part_modified_in_memory": modified_now,
         "reverted": reverted,
-        "disk_file_modified": False,
+        # 保存阶段失败时 Save3 可能写了一半，磁盘状态只能说未知；其他阶段保存没发生过
+        "disk_file_modified": "unknown" if stage == "save" else False,
         "backup_path": state["backup"],
         "recovery": advice,
     }

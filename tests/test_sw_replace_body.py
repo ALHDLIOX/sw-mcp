@@ -52,14 +52,6 @@ class FakeFeature:
         return True
 
 
-class FakeExtension:
-    def __init__(self, part):
-        self.part = part
-
-    def SetReadOnlyState(self, state):
-        self.part.read_only = bool(state)
-
-
 class FakePart:
     """零件：特征链 + 实体；支持删除、CreateFeatureFromBody3、EditUndo2（按快照回退）。"""
 
@@ -74,10 +66,17 @@ class FakePart:
         self.create_returns_feature = True
         self.rebuild_ok = True
         self.saved = 0
-        self.Extension = FakeExtension(self)
+        self.unlock_ok = True
         self.calls = []
 
     # 文档信息
+    def SetReadOnlyState(self, state):
+        """IModelDoc2.SetReadOnlyState：成功返回 True 并解除只读。"""
+        self.calls.append(("SetReadOnlyState", state))
+        if self.unlock_ok:
+            self.read_only = bool(state)
+        return self.unlock_ok
+
     def GetType(self):
         return 1
 
@@ -171,6 +170,7 @@ class FakeAssembly:
     def __init__(self, path, component_paths):
         self.path, self.component_paths = str(path), component_paths
         self.rebuilt = 0
+        self.rebuild_ok = True
 
     def GetType(self):
         return 2
@@ -186,7 +186,7 @@ class FakeAssembly:
 
     def ForceRebuild3(self, top_only):
         self.rebuilt += 1
-        return True
+        return self.rebuild_ok
 
 
 class FakeSW:
@@ -198,9 +198,13 @@ class FakeSW:
     def GetDocuments(self):
         return list(self.docs)
 
-    def CloseDoc(self, title):
-        self.closed.append(title)
-        self.docs = [d for d in self.docs if d.GetTitle() != title]
+    def CloseDoc(self, name):
+        """按标题或完整路径关第一个匹配的文档（与真机一样，重名时可能关到别的文档）。"""
+        self.closed.append(name)
+        for doc in self.docs:
+            if name in (doc.GetTitle(), doc.GetPathName()):
+                self.docs.remove(doc)
+                break
 
 
 class Rig:
@@ -248,8 +252,7 @@ class Rig:
                     "errors": [], "items": [{"index": 0, "volume_mm3": 2.5}]}
 
         self.ops = rb.ReplaceOps(
-            load_step=load_step, close_doc=lambda sw, m: sw.CloseDoc(m.GetTitle()),
-            activate=activate, save=save, interference=interference)
+            load_step=load_step, activate=activate, save=save, interference=interference)
 
     def run(self, **kwargs):
         kwargs.setdefault("part_path", str(self.part_file))
@@ -381,7 +384,7 @@ def test_save_failure_reverts_and_reports_disk_untouched(tmp_path):
     rig.save_ok = False
     result = rig.run()
     assert result["status"] == "error" and result["stage"] == "save"
-    assert result["disk_file_modified"] is False and result["reverted"] is True
+    assert result["disk_file_modified"] == "unknown" and result["reverted"] is True
 
 
 def test_parent_assembly_rebuilt_and_interference_checked(tmp_path):
@@ -482,3 +485,79 @@ def test_error_payload_passes_normalizer_as_error_and_ok_does_not(tmp_path):
     bad = Rig(tmp_path / "..").run(part_path=str(tmp_path / "nope.SLDPRT"))
     assert normalize_tool_payload(bad)["status"] == "error"
     json.dumps(ok, ensure_ascii=False)  # 返回值可序列化
+
+
+def test_read_only_unlock_failure_is_reported_and_reverted(tmp_path):
+    rig = Rig(tmp_path, read_only=True)
+    rig.part.unlock_ok = False
+    result = rig.run()
+    assert result["status"] == "error" and result["stage"] == "save"
+    assert "只读解除失败" in result["message"] and result["reverted"] is True
+    assert rig.part.saved == 0 and ("save", True) not in rig.log
+
+
+def test_set_writable_prefers_model_doc_then_falls_back_to_extension():
+    from types import SimpleNamespace
+
+    model_level = SimpleNamespace(SetReadOnlyState=lambda state: state is False)
+    assert rb._set_writable(model_level) is True
+    calls = []
+
+    def missing(_state):
+        raise AttributeError("SetReadOnlyState")
+
+    legacy = SimpleNamespace(SetReadOnlyState=missing,
+                             Extension=SimpleNamespace(SetReadOnlyState=lambda state: calls.append(state) or True))
+    assert rb._set_writable(legacy) is True and calls == [False]
+
+
+def test_step_document_without_path_is_closed_by_title_and_verified(tmp_path):
+    rig = Rig(tmp_path)
+    result = rig.run()
+    assert rig.sw.closed == ["P117_new"]
+    assert result["step_document_closed"] is True and result["warnings"] == []
+
+
+def test_step_document_with_path_is_closed_by_full_path(tmp_path):
+    step_doc = FakeStepDoc()
+    step_doc.GetPathName = lambda: str(tmp_path / "other" / "P117_new.SLDPRT")
+    rig = Rig(tmp_path, step_doc=step_doc)
+    result = rig.run()
+    assert rig.sw.closed == [str(tmp_path / "other" / "P117_new.SLDPRT")]
+    assert result["step_document_closed"] is True
+
+
+def test_same_name_step_document_close_is_verified_not_assumed(tmp_path):
+    # P117.step 换 P117.SLDPRT：导入文档标题与零件相同，按标题关会关到零件
+    rig = Rig(tmp_path, step_doc=FakeStepDoc(title="P117"))
+    result = rig.run()
+    assert result["status"] == "ok"  # 零件此时已保存
+    assert result["step_document_closed"] is False
+    assert any("零件也被关掉" in w for w in result["warnings"])
+
+
+def test_parent_failure_switches_back_to_part_before_undo(tmp_path):
+    rig = Rig(tmp_path)
+    rig.asm.rebuild_ok = False
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "error" and result["stage"] == "parent"
+    assert result["reverted"] is True and rig.part.saved == 0
+    activations = [entry[1] for entry in rig.log if entry[0] == "activate"]
+    assert activations[-1] == "P117.SLDPRT" and "A024.SLDASM" in activations
+    assert rig.part.calls[-1][0] == "EditUndo2"
+    assert rig.asm.rebuilt == 2  # 撤回后再重建一次装配体
+
+
+def test_delete_that_raises_after_deleting_is_still_reverted(tmp_path):
+    rig = Rig(tmp_path)
+
+    def delete_then_raise(model, feature, name):
+        feature.selected = True
+        model.EditDelete()
+        raise RuntimeError("COM 异常")
+
+    rig.ops.delete_feature = delete_then_raise
+    result = rig.run()
+    assert result["status"] == "error" and result["stage"] == "replace"
+    assert result["reverted"] is True and ("EditUndo2", 1) in rig.part.calls
+    assert [f.Name for f in rig.part.features][-1] == "Imported1"
