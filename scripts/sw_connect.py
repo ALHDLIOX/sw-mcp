@@ -27,6 +27,10 @@ try:
     from .sw_probe import probe_instance, probe_timeout_seconds
 except ImportError:
     from sw_probe import probe_instance, probe_timeout_seconds
+try:
+    from . import sw_restart
+except ImportError:
+    import sw_restart
 
 
 DOC_TYPE_MAP = {
@@ -303,6 +307,50 @@ def ensure_instance_responsive(prog_id):
     )
 
 
+def _executable_for_year(year):
+    """指定年份的 SLDWORKS.exe 路径；没装这一年的返回 None。"""
+    try:
+        from .cad_installation import discover_installations
+    except ImportError:
+        from cad_installation import discover_installations
+    for item in discover_installations("solidworks"):
+        if str(item.get("version")) == str(int(year)) and item.get("executable"):
+            return str(item["executable"])
+    return None
+
+
+def _launch_platform(version):
+    """按可执行文件拉起实例用的系统调用集合（启动方式、超时与 sw_restart 一致）；测试整体替换。"""
+    executable = sw_restart._default_executable if version is None else (lambda: _executable_for_year(version))
+    return sw_restart.Platform(executable=executable,
+                               get_active_object=lambda name: win32com_client.GetActiveObject(name))
+
+
+DISPATCH_FALLBACK_WARNING = (
+    "未找到 SLDWORKS.exe，已改用 COM 激活（Dispatch）拉起 SolidWorks：该实例带 -Embedding 启动，不在 ROT 里，"
+    "其它进程、服务重启后的首次连接和 solidworks_restart 读文档清单都连不上它（issue #61）；"
+    "只有当前服务进程缓存的连接可用。请修好 SolidWorks 安装发现后，用 solidworks_restart(confirm=true) 重新拉起。"
+)
+
+
+def _start_solidworks(prog_id, version, warnings):
+    """
+    没有可连接的实例时拉起 SolidWorks，返回 (sw, 启动方式)。
+
+    默认按可执行文件启动并等它注册进 ROT 后 GetActiveObject 附着（与 sw_restart 一致），
+    这样的实例其它进程也连得上。只有找不到 SLDWORKS.exe（此时什么都没启动，不会重复拉起）才退回
+    Dispatch 兜底，并把“不在 ROT 里”的后果写进 warnings；启动动作失败或等不到 ROT 一律报错，
+    不再用 Dispatch 兜底（进程可能仍在加载，再 Dispatch 会重复拉起）。
+    """
+    try:
+        return sw_restart.launch_solidworks(prog_id, platform=_launch_platform(version)), "executable"
+    except sw_restart.RestartError as exc:
+        if exc.code != "SW_LAUNCH_EXE_NOT_FOUND":
+            raise SolidWorksConnectionError(exc.code, "launch", exc.message) from exc
+    warnings.append(DISPATCH_FALLBACK_WARNING)
+    return win32com_client.Dispatch(prog_id), "dispatch"
+
+
 def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metadata=False):
     """
     连接到 SolidWorks 实例。
@@ -323,7 +371,10 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
     ensure_instance_responsive(prog_id)
     sw = None
     launched_here = False
-    dispatched = False
+    started = False
+    ready_seconds = wait_seconds
+    warnings = []
+    launch_method = None
 
     cached = getattr(_connection_state, "application", None)
     if cached is not None:
@@ -368,8 +419,11 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                         else:
                             raise SolidWorksConnectionError("SW_INSTANCE_NOT_READY", "attach", "已有实例尚不可连接，已阻止重复启动")
                 if sw is None:
-                    sw = win32com_client.Dispatch(prog_id)
-                    dispatched = True
+                    sw, launch_method = _start_solidworks(prog_id, version, warnings)
+                    started = True
+                    if launch_method == "executable":
+                        # 刚按可执行文件启动：ROT 里能取到不等于已加载完，就绪等待沿用启动超时。
+                        ready_seconds = max(float(wait_seconds), sw_restart.start_timeout_seconds())
                     try:
                         pid = int(get_com_member(sw, "GetProcessID"))
                         launched_here = before is not None and pid > 0 and pid not in before
@@ -382,7 +436,7 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                     except Exception:
                         pass
                 print(f"已连接 SolidWorks（ProgID: {prog_id}）")
-                _wait_until_ready(sw, wait_seconds)
+                _wait_until_ready(sw, ready_seconds)
             except SolidWorksConnectionError:
                 close_owned_solidworks(sw, launched_here)
                 raise
@@ -392,8 +446,8 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                     "SW_LAUNCH_FAILED", "launch", f"无法启动 {prog_id}: {launch_error}; attach={attach_error}"
                 ) from launch_error
 
-        _wait_until_ready(sw, wait_seconds)
-        if dispatched and before is not None:
+        _wait_until_ready(sw, ready_seconds)
+        if started and before is not None:
             pid = int(get_com_member(sw, "GetProcessID"))
             launched_here = pid > 0 and pid not in before
         actual = get_sw_version(sw)
@@ -421,6 +475,10 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
         "actual_revision": actual["revision"],
         "process_id": get_com_member(sw, "GetProcessID", default=None),
     }
+    if launch_method:
+        metadata["launch_method"] = launch_method
+    if warnings:
+        metadata["warnings"] = warnings
     _connection_state.application = sw
     return (sw, model, metadata) if return_metadata else (sw, model)
 

@@ -2192,10 +2192,12 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
     """Connect to a running SolidWorks instance or start one; return the SolidWorks version (revision) and active document status."""
 
     def op():
-        kwargs = {"wait_seconds": params.wait_seconds, "visible": params.visible}
+        kwargs = {"wait_seconds": params.wait_seconds, "visible": params.visible, "return_metadata": True}
         if params.version is not None:
             kwargs["version"] = params.version
-        (sw, model), auto_restart = _connect_with_auto_restart(**kwargs)
+        connected, auto_restart = _connect_with_auto_restart(**kwargs)
+        sw, model, *rest = connected
+        metadata = rest[0] if rest else {}
         try:
             process_id = int(get_com_member(sw, "GetProcessID"))
             if process_id <= 0:
@@ -2214,6 +2216,10 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
             "process_id": process_id,
             "active_document": _model_summary(model) if model else None,
         }
+        if metadata.get("launch_method"):  # 本次调用拉起了新实例：executable 进 ROT；dispatch 兜底不进 ROT
+            payload["launch_method"] = metadata["launch_method"]
+        if metadata.get("warnings"):
+            payload["warnings"] = list(metadata["warnings"])
         if auto_restart:
             payload["auto_restarted"] = True
             payload["message"] = auto_restart["message"]

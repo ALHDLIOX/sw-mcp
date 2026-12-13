@@ -42,6 +42,10 @@ def connection_fixture(monkeypatch, app, before):
     monkeypatch.setattr(sw_connect, "solidworks_processes", lambda: before)
     monkeypatch.setattr(sw_connect, "_LaunchGuard", contextlib.nullcontext)
     monkeypatch.delenv("SW_ATTACH_EXISTING_DISPATCH", raising=False)
+    # 本文件测的是 Dispatch 兜底和附着的所有权：不论在哪台机器上跑，都当作找不到 SLDWORKS.exe，
+    # 绝不能真去启动可执行文件（按可执行文件拉起的路径见 test_sw_connect_launch.py）。
+    monkeypatch.setattr(sw_connect, "_launch_platform",
+                        lambda version: sw_connect.sw_restart.Platform(executable=lambda: None))
 
 
 def test_unready_existing_instance_is_not_dispatched_again(monkeypatch):

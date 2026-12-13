@@ -69,6 +69,8 @@ python mcp-server\server.py
 
 `solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值，再强杀 `SLDWORKS.exe`、重新启动（不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档、读不出是否未存盘的文档、或有进程但读不到文档列表（COM 不可达，无法确认有没有未存盘修改）时，没传 `force=true` 一律拒绝。手动重启只处理和服务同会话的 `SLDWORKS.exe`，别的会话里的实例在返回的 `untouched_pids` 里列出、不会被碰；文档清单只覆盖 ROT 里的那一个实例，同会话还有其它实例时，它们按“读不到”处理，同样需要 `force=true`。
 
+没有 SolidWorks 进程时，连接会和 `solidworks_restart` 一样按可执行文件启动并轮询 `GetActiveObject` 直到注册进 ROT（同一套超时 `SW_MCP_RESTART_TIMEOUT`、breakaway 和 `SW_MCP_RESTART_TASK`），不再用 `Dispatch` 经 COM 激活拉起——那样的实例带 `-Embedding`、不在 ROT 里，其它进程、服务重启后的首次连接和 `solidworks_restart` 读文档清单都连不上（#61）。启动失败报 `SW_RESTART_BREAKAWAY_DENIED` / `SW_RESTART_TASK_FAILED` / `SW_LAUNCH_FAILED`，已启动但超时仍不在 ROT 里报 `SW_LAUNCH_TIMEOUT`（不杀进程，稍后重试）；只有找不到 `SLDWORKS.exe`（什么都没启动）才退回 `Dispatch` 兜底，返回的 `launch_method` 为 `dispatch`、`warnings` 写明该实例不在 ROT 里。
+
 `solidworks_connect` 和 `solidworks_health_check(start_solidworks=true)` 遇到 `SW_INSTANCE_NOT_READY` 时，**只有拿到卡死证据才自动重启**，结果里写明“已自动重启”和原因。条件全部满足才杀：
 
 - 只处理和 MCP 服务同一 Windows 会话的 `SLDWORKS.exe`；
