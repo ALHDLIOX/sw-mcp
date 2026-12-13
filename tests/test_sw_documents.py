@@ -247,7 +247,8 @@ class CloseSW(FakeSW):
             return
         self.documents.remove(gone)
         for extra in self.unload_with.get(gone.GetTitle(), ()):
-            self.documents.remove(extra)
+            if extra in self.documents:  # 组件可能已经先单独关掉了
+                self.documents.remove(extra)
         if self.documents and self.active is not None:
             self.active = self.documents[0]
         elif not self.documents:
@@ -557,3 +558,53 @@ def test_read_component_paths_unreadable_returns_none():
     part = FakeDoc("p.SLDPRT", r"C:\W\Sub\p.SLDPRT")
     _with_components(asm, part)
     assert docs.read_component_paths(asm) == {docs.normalize_path(r"C:\W\Sub\p.SLDPRT")}
+
+
+class UnloadingSW(CloseSW):
+    """随装配体卸载的文档 COM 对象失效：再读任何成员都抛 AttributeError（issue #64）。"""
+
+    def CloseDoc(self, name):
+        before = list(self.documents)
+        super().CloseDoc(name)
+        for doc in before[1:]:
+            if doc not in self.documents and doc.GetType() == 1 and doc.GetTitle() not in self.closed:
+                def dead(title=doc.GetTitle()):
+                    raise AttributeError("GetDocuments.GetPathName")
+                doc.GetPathName = doc.GetTitle = doc.GetType = doc.GetSaveFlag = dead
+
+
+def _asm_a_b():
+    """装配体 asm，组件 a（有自己窗口，关装配体后仍开着）、b（随装配体卸载）。"""
+    asm = FakeDoc("asm.SLDASM", r"C:\W\asm.SLDASM", doc_type=2)
+    a = FakeDoc("a.SLDPRT", r"C:\W\a.SLDPRT")
+    b = FakeDoc("b.SLDPRT", r"C:\W\b.SLDPRT", dirty=True)
+    _with_components(asm, a, b)
+    top = lambda _sw: {docs.normalize_path(r"C:\W\asm.SLDASM")}
+    sw = UnloadingSW([asm, a, b], active=asm, unload_with={"asm.SLDASM": [b]})
+    return sw, top
+
+
+def test_target_unloaded_with_assembly_is_not_an_error():
+    sw, top = _asm_a_b()
+    result = docs.close_documents(sw, [r"C:\W\asm.SLDASM", "a.SLDPRT", "b.SLDPRT"], top_level=top)
+    assert result["status"] == "ok" and "error" not in result
+    assert sw.close_names == [r"C:\W\asm.SLDASM", r"C:\W\a.SLDPRT"] and sw.documents == []
+    assert result["closed"][2] == {"title": "b.SLDPRT", "path": r"C:\W\b.SLDPRT",
+                                   "status": "unloaded_with_assembly",
+                                   "assembly": r"C:\W\asm.SLDASM", "discarded_changes": True}
+    assert "status" not in result["closed"][1]
+
+
+def test_components_listed_before_assembly_close_normally():
+    sw, top = _asm_a_b()
+    result = docs.close_documents(sw, ["b.SLDPRT", "a.SLDPRT", r"C:\W\asm.SLDASM"], top_level=top)
+    assert result["status"] == "ok" and sw.closed == ["b.SLDPRT", "a.SLDPRT", "asm.SLDASM"]
+    assert all("status" not in c for c in result["closed"])
+
+
+def test_real_close_failure_after_assembly_is_still_partial():
+    sw, top = _asm_a_b()
+    sw.fail_on = r"C:\W\a.SLDPRT"
+    result = docs.close_documents(sw, [r"C:\W\asm.SLDASM", "a.SLDPRT", "b.SLDPRT"], top_level=top)
+    assert result["status"] == "partial" and "COM 异常" in result["error"]
+    assert [c["title"] for c in result["closed"]] == ["asm.SLDASM"]

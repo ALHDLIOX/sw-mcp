@@ -375,6 +375,8 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
     - 关前记下活动文档；关完后若它还开着但前台变了，切回去并回读；它自己被关掉则不切。
     - 目标是装配体时，随它卸载的组件文档（``top_level`` 判定不是顶层、且 ``components`` 读出属于它的）不算多关，
       列在该条 closed 的 ``unloaded_components`` 里；不传 ``top_level`` 则一律按多关处理。
+    - 轮到某个目标时它已随前面的装配体卸载（按关前记下的路径判断，不再读它的 COM 对象），不算出错：
+      closed 里记 ``status: "unloaded_with_assembly"`` 和所属 ``assembly``。
     - 目标关后仍开着的（例如还被已打开装配体引用）记入 ``still_open``，不带 discarded_changes。
     - 中途抛异常时不丢进度：返回已关掉的 ``closed`` 加 ``error``，状态 ``partial``。
     """
@@ -406,20 +408,28 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
     before_path = str(get_com_member(before, "GetPathName") or "") if before is not None else ""
     before_title = str(get_com_member(before, "GetTitle") or "") if before is not None else ""
 
+    # 关任何文档之前记下目标的键、标题、路径：组件随装配体卸载后 COM 对象已失效，不能再读
+    pending = [(m, _doc_key(m), str(get_com_member(m, "GetTitle") or ""),
+                str(get_com_member(m, "GetPathName") or "")) for m in resolved]
+    with_assembly: Dict[str, Dict[str, Any]] = {}  # 组件键 -> 随哪个装配体卸载
+
     closed: List[Dict[str, Any]] = []
     still_open: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
     unexpected: List[Dict[str, str]] = []
     error: Optional[str] = None
     try:
-        for model in resolved:
-            info = _describe(model)
-            entry = {"title": info["title"], "path": info["path"]}
-            key = _doc_key(model)
+        for model, key, title, path in pending:
             open_models = {_doc_key(m): m for m in documents(sw)}
             snap = _snapshot(list(open_models.values()))
             if key not in snap:
-                raise CloseMismatchError(f"关闭前目标已不在已打开文档中: {info['path'] or info['title']}")
+                if key not in with_assembly:
+                    raise CloseMismatchError(f"关闭前目标已不在已打开文档中: {path or title}")
+                closed.append({"title": title, "path": path, "status": "unloaded_with_assembly",
+                               **with_assembly[key]})
+                continue
+            info = _describe(model)
+            entry = {"title": info["title"], "path": info["path"]}
             saved = False
             unloadable = _component_candidates(sw, model, info, key, open_models, top_level, components)
             # 装配体本身没改、只有组件改了也要保存（save 回调对装配体连同引用文档一起存）
@@ -437,6 +447,11 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
             unloaded = [unloadable[k] for k, _v in vanished if k in unloadable]
             unexpected = [v for k, v in vanished if k not in unloadable]
             closed_entry = {**entry, "saved": saved, "discarded_changes": bool(info["dirty"]) and not saved}
+            # 已消失的组件记下所属装配体；装配体本身关掉时，稍后才卸载的组件也算它的
+            for k, component in unloadable.items():
+                if k not in after or key not in after:
+                    with_assembly.setdefault(k, {"assembly": info["path"] or info["title"],
+                                                 "discarded_changes": component["discarded_changes"]})
             if unloaded:
                 closed_entry["unloaded_components"] = unloaded
             if unexpected:
