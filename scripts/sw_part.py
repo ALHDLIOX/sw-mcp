@@ -622,10 +622,13 @@ def sketch_polygon(model, cx, cy, radius, sides=6):
 
 
 def sketch_slot(model, x1, y1, x2, y2, radius):
-    """画槽口"""
+    """画直槽口：(x1,y1)、(x2,y2) 是两端圆心，radius 是半宽（米）。"""
+    # CreateSketchSlot(SlotCreationType, SlotLengthType, Width, ...)：第 3 个参数是全宽。
+    # 原来把 radius 同时传给 SlotLengthType 和 Width，槽只有一半宽（318 / SW2024 实测，PR #51）
     return model.SketchManager.CreateSketchSlot(
         0,  # swSketchSlotCreationType_e: 0=Straight
-        radius, radius,  # 宽度
+        0,  # swSketchSlotLengthType_e: 0=CenterCenter
+        2.0 * radius,  # Width：全宽
         x1, y1, 0,
         x2, y2, 0,
         0, 0, 0,

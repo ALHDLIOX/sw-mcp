@@ -850,3 +850,26 @@ def test_discard_sketch_reports_when_delete_fails(monkeypatch):
     error = ValueError("坏了")
     rp.discard_sketch_after_error(FakeModel(), types.SimpleNamespace(name="草图5"), error)
     assert str(error) == "坏了；留下的空草图 草图5 没删掉，请手动删除"
+
+
+def test_sketch_slot_passes_full_width_to_create_sketch_slot() -> None:
+    """CreateSketchSlot 第 3 个参数是全宽；sketch_slot 收的是半宽（318 实测槽只有一半宽）。"""
+    from scripts import sw_part
+
+    calls = []
+
+    class FakeSketchManager:
+        def CreateSketchSlot(self, *args):
+            calls.append(args)
+            return object()
+
+    class Model:
+        SketchManager = FakeSketchManager()
+
+    sw_part.sketch_slot(Model(), 0.0, 0.03, 0.02, 0.03, 0.003)
+
+    (args,) = calls
+    assert args[0] == 0          # Straight
+    assert args[1] == 0          # CenterCenter
+    assert args[2] == pytest.approx(0.006)
+    assert args[3:9] == (0.0, 0.03, 0, 0.02, 0.03, 0)
