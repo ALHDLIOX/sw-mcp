@@ -17,34 +17,25 @@
 """
 from __future__ import annotations
 
-import math
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     from scripts import sw_documents as docs
     from scripts import sw_ref_plane
+    from scripts import sw_step_bodies as sb
 except ImportError:  # 以 scripts 目录为根导入时
     import sw_documents as docs
     import sw_ref_plane
+    import sw_step_bodies as sb
 
-# 回读容差：同一个 B-Rep 复制进零件，几何应当逐位一致，容差只吸收数值噪声
-VOLUME_REL_TOL = 1e-6
-VOLUME_ABS_TOL_MM3 = 1e-3
-BBOX_TOL_MM = 1e-4
-# 错误信息里最多列出的特征数
-LISTING_LIMIT = 10
-STEP_EXTENSIONS = (".step", ".stp")
-# swCreateFeatureBodyOpts_e.swCreateFeatureBodyCheck
-SW_CREATE_FEATURE_BODY_CHECK = 1
-
-# 导入实体特征的 GetTypeName2。318 实测（SW 2024 SP5）：打开 STEP 再另存的零件，导入特征叫
-# “<文件名>.step<1>”、类型 MBimport；其余几个是旧版本或 CreateFeatureFromBody3 可能给的类型名。
-# 对不上时工具会拒绝并在错误里列出实际类型，不会误删。
-IMPORTED_FEATURE_TYPES = frozenset({"MBimport", "BaseBody", "ImportedBody", "Imported", "ImportedSolid"})
+# 读 STEP、实体指标与比较、关临时文档、建/删导入特征都在 sw_step_bodies（与 sw_import_step 共用）
+LISTING_LIMIT = sb.LISTING_LIMIT
+STEP_EXTENSIONS = sb.STEP_EXTENSIONS
+IMPORTED_FEATURE_TYPES = sb.IMPORTED_FEATURE_TYPES
 # 不算建模特征的系统节点（与 sw_edit._FOLDER_TYPES 同源；标准基准面另按名字放行）
 BENIGN_FEATURE_TYPES = frozenset({
     "FavoriteFolder", "HistoryFolder", "SelectionSetFolder", "SensorFolder", "DocsFolder",
@@ -53,30 +44,19 @@ BENIGN_FEATURE_TYPES = frozenset({
     "Tables", "AmbientLight", "DirectionLight", "PointLight", "SpotLight",
 })
 
+_g = sb.com_member
+_path_of = sb.path_of
+_short = sb.short_list
+solid_bodies = sb.solid_bodies
+read_body_metrics = sb.read_body_metrics
 
-class ReplaceBodyError(RuntimeError):
+
+class ReplaceBodyError(sb.StepBodiesError):
     """替换失败；``stage`` 是停下的步骤，信息保持简短。"""
 
     def __init__(self, stage: str, message: str, details: Optional[Dict[str, Any]] = None):
-        super().__init__(message)
-        self.stage = stage
+        super().__init__(stage, message)
         self.details = details or {}  # 并入失败结果的附加字段（如配合清单）
-
-
-def _g(obj: Any, name: str, *args: Any) -> Any:
-    """读 COM 成员：无参走 get_com_member（属性/方法都兼容），有参直接调用方法。"""
-    if args:
-        return getattr(obj, name)(*args)
-    return docs.get_com_member(obj, name)
-
-
-def _path_of(model: Any) -> str:
-    return str(_g(model, "GetPathName") or "")
-
-
-def _short(items: List[str]) -> str:
-    shown = "、".join(items[:LISTING_LIMIT])
-    return shown + (f" 等共 {len(items)} 个" if len(items) > LISTING_LIMIT else "")
 
 
 # ---- 特征树与实体读取 -------------------------------------------------------
@@ -106,123 +86,16 @@ def inspect_feature_tree(model: Any) -> Dict[str, Any]:
     return {"imported": imported, "others": others}
 
 
-def solid_bodies(model: Any) -> List[Any]:
-    """零件里的实体（swSolidBody=0，含隐藏）。"""
-    return list(_g(model, "GetBodies2", 0, False) or ())
-
-
-def read_body_metrics(body: Any) -> Dict[str, Any]:
-    """体积（mm³）、面数、包围盒（mm）。真机待验证：IBody2.GetMassProperties 下标 3 为体积、GetBodyBox 的顺序。"""
-    props = _g(body, "GetMassProperties", 1000.0)
-    box = _g(body, "GetBodyBox")
-    faces = _g(body, "GetFaceCount")
-    if not props or len(props) < 4 or not box or len(box) < 6 or faces is None:
-        raise ReplaceBodyError("readback", "无法读取实体的体积、面数或包围盒")
-    volume = float(props[3]) * 1e9
-    values = [float(v) * 1000.0 for v in list(box)[:6]]
-    if not all(math.isfinite(v) for v in values + [volume]):
-        raise ReplaceBodyError("readback", "实体体积或包围盒不是有限数")
-    return {
-        "volume_mm3": round(volume, 6),
-        "face_count": int(faces),
-        "bbox_min_mm": [round(v, 6) for v in values[:3]],
-        "bbox_max_mm": [round(v, 6) for v in values[3:]],
-    }
-
-
-def compare_metrics(expected: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str, Any]:
-    """对比 STEP 实体和回读实体，返回各项差值和超容差的项。"""
-    volume_diff = abs(actual["volume_mm3"] - expected["volume_mm3"])
-    bbox_diff = max(abs(a - e) for a, e in zip(
-        actual["bbox_min_mm"] + actual["bbox_max_mm"], expected["bbox_min_mm"] + expected["bbox_max_mm"]))
-    problems = []
-    if volume_diff > max(VOLUME_ABS_TOL_MM3, VOLUME_REL_TOL * abs(expected["volume_mm3"])):
-        problems.append(f"体积 STEP {expected['volume_mm3']} mm³，零件 {actual['volume_mm3']} mm³")
-    if actual["face_count"] != expected["face_count"]:
-        problems.append(f"面数 STEP {expected['face_count']}，零件 {actual['face_count']}")
-    if bbox_diff > BBOX_TOL_MM:
-        problems.append(f"包围盒最大偏差 {bbox_diff:.6f} mm")
-    return {"volume_diff_mm3": round(volume_diff, 6), "bbox_max_diff_mm": round(bbox_diff, 6),
-            "face_count_match": actual["face_count"] == expected["face_count"], "problems": problems}
-
-
 # ---- 会改 SolidWorks 状态的调用（真机待验证，测试里整体替换）-------------------
 
-def _empty_dispatch() -> Any:
-    from scripts.sw_component_state import _empty_dispatch as make  # 延迟导入，离线不需要 pywin32
-    return make()
-
-
-def _load_step(sw: Any, path: str) -> Any:
-    """LoadFile4 把 STEP 读成新文档。真机待验证：复用 sw_connect.open_document 的 STEP 分支。"""
-    from scripts.sw_connect import open_document
-    return open_document(sw, path, raise_on_error=True)
-
-
-def _stem(name: str) -> str:
-    """标题或文件名去掉 SolidWorks 文档扩展名、转小写（标题可能带也可能不带扩展名）。"""
-    base = os.path.basename(str(name or "")).strip()
-    root, ext = os.path.splitext(base)
-    return (root if ext.lower() in {".sldprt", ".sldasm", ".slddrw"} else base).lower()
-
-
-def _title_close_is_safe(sw: Any, title: str, part_file: str) -> bool:
-    """按标题关 STEP 临时文档是否安全：标题（去扩展名）在已打开文档里唯一，且与目标零件不同名。"""
-    stem = _stem(title)
-    if not stem or stem == _stem(part_file):
-        return False
-    same = 0
-    for m in docs.read_open_documents(sw):
-        if _stem(str(_g(m, "GetTitle") or "")) == stem or _stem(_path_of(m)) == stem:
-            same += 1
-    return same == 1
-
-
 def _close_doc(sw: Any, model: Any, step_path: str, part_file: str) -> None:
-    """关闭自己读进来的 STEP 文档（不保存），绝不关到目标零件。
-
-    318 实测（SW 2024 SP5）：``LoadFile4`` 读进来的 STEP 文档 ``GetPathName`` 为空，标题是
-    “<STEP 文件名>.SLDPRT”；``CloseDoc(STEP 完整路径)`` 关不掉它，``CloseDoc(标题)`` 能关掉。
-    同名时（P117.step / P117.SLDPRT）按标题关会关掉零件。所以：文档有路径就按路径关；没有路径时，
-    只有标题在已打开文档里唯一、且与目标零件不同名才按标题关，否则只试 STEP 完整路径（多半关不掉），
-    由调用方（``_close_step``）回读发现、如实报“没关掉”，让人手动关。
-    """
-    path = _path_of(model)
-    if path:
-        docs.close_by_name(sw, path)
-        return
-    title = str(_g(model, "GetTitle") or "")
-    if _title_close_is_safe(sw, title, part_file):
-        docs.close_by_name(sw, title)
-    else:
-        docs.close_by_name(sw, step_path)
+    """关闭自己读进来的 STEP 文档（不保存），绝不关到目标零件；规则和 318 实测见
+    ``sw_step_bodies.close_temp_document``。"""
+    sb.close_temp_document(sw, model, step_path, part_file)
 
 
 def _activate(sw: Any, path: str) -> None:
     docs.activate_document(sw, path)
-
-
-def _delete_feature(model: Any, feature: Any, name: str) -> None:
-    """选中并删除特征。
-
-    318 实测（SW 2024）：MBimport 特征 Select2 能选中；``EditDelete`` 是无返回值的方法（返回 None），
-    删没删只能回读特征树判断，由调用方做。
-    """
-    model.ClearSelection2(True)
-    if not bool(feature.Select2(False, 0)):
-        if not bool(model.Extension.SelectByID2(name, "BODYFEATURE", 0, 0, 0, False, 0, _empty_dispatch(), 0)):
-            raise RuntimeError(f"无法选中特征: {name}")
-    model.EditDelete()
-    model.ClearSelection2(True)
-
-
-def _create_feature(model: Any, body: Any) -> Any:
-    """真机待验证：IPartDoc.CreateFeatureFromBody3(body, SimplifyBody=False, Options=1)。"""
-    return model.CreateFeatureFromBody3(body, False, SW_CREATE_FEATURE_BODY_CHECK)
-
-
-def _rebuild(model: Any) -> bool:
-    return bool(_g(model, "ForceRebuild3", False))
 
 
 def _reload(sw: Any, model: Any, part_file: str) -> Any:
@@ -259,17 +132,27 @@ def _interference(asm: Any) -> Dict[str, Any]:
 
 @dataclass
 class ReplaceOps:
-    load_step: Callable[[Any, str], Any] = _load_step
+    """会改 SolidWorks 状态的调用。``load_step`` 不给时用共用的“关弹框选项 → LoadFile4 → 恢复选项”，
+    选项恢复情况记在 ``option_report``（结果里的 ``options`` 和 ``warnings``）。"""
+
+    load_step: Optional[Callable[[Any, str], Any]] = None
     close_doc: Callable[[Any, Any, str, str], None] = _close_doc
     activate: Callable[[Any, str], None] = _activate
-    delete_feature: Callable[[Any, Any, str], None] = _delete_feature
-    create_feature: Callable[[Any, Any], Any] = _create_feature
-    rebuild: Callable[[Any], bool] = _rebuild
+    delete_feature: Callable[[Any, Any, str], None] = sb.delete_feature
+    create_feature: Callable[[Any, Any], Any] = sb.create_feature_from_body
+    rebuild: Callable[[Any], bool] = sb.rebuild
+    option_ops: sb.OptionOps = field(default_factory=sb.OptionOps)
+    option_report: Dict[str, Any] = field(default_factory=dict)
     reload: Callable[[Any, Any, str], Any] = _reload
     set_writable: Callable[[Any], bool] = _set_writable
     save: Callable[[Any], bool] = _save
     interference: Callable[[Any], Dict[str, Any]] = _interference
     read_mates: Callable[[Any], Dict[str, Any]] = lambda asm: read_mates(asm)
+
+    def __post_init__(self) -> None:
+        if self.load_step is None:
+            self.load_step = lambda sw, path: sb.load_step_with_options(
+                sw, path, self.option_ops, False, self.option_report)
 
 
 # ---- 配合错误码前后对比（issue #60）------------------------------------------
@@ -427,14 +310,13 @@ def _tree_check(tree: Dict[str, Any]) -> None:
 def _load_step_body(sw: Any, step_path: str, part_file: str,
                     ops: ReplaceOps) -> Tuple[Any, Any, Dict[str, Any], bool]:
     """读 STEP，返回 (STEP 文档, 实体副本, STEP 实体指标, 是否本次打开)。"""
-    before = _doc_counts(sw)
+    before = sb.doc_counts(sw)
     model = ops.load_step(sw, step_path)
     if model is None:
         raise ReplaceBodyError("load_step", f"读取 STEP 失败: {step_path}")
     opened_here = False
     try:
-        after = _doc_counts(sw)
-        opened_here = any(after[k] > before.get(k, 0) for k in after)  # 只关自己开的
+        opened_here = sb.opened_new_document(before, sb.doc_counts(sw))  # 只关自己开的
         bodies = solid_bodies(model)
         if len(bodies) != 1:
             raise ReplaceBodyError("load_step", f"STEP 里有 {len(bodies)} 个实体，只支持恰好 1 个")
@@ -449,34 +331,13 @@ def _load_step_body(sw: Any, step_path: str, part_file: str,
     return model, copy, metrics, opened_here
 
 
-def _doc_counts(sw: Any) -> Dict[Tuple[str, str], int]:
-    counts: Dict[Tuple[str, str], int] = {}
-    for m in docs.read_open_documents(sw):
-        key = (str(_g(m, "GetTitle") or ""), docs.normalize_path(_path_of(m)))
-        counts[key] = counts.get(key, 0) + 1
-    return counts
-
-
 def _close_step(sw: Any, model: Any, part_file: str, step_path: str,
                 ops: ReplaceOps) -> Tuple[bool, Optional[str]]:
-    """关掉 STEP 临时文档并回读核对：STEP 文档确实少了一个、目标零件还开着才算关对。
-
-    只按文档自己的完整路径（没有就用 STEP 文件完整路径）关，不按标题，所以同名也不会关到零件；
-    仍然回读核对，关不掉就如实说。返回 (是否关对, 说明)。
-    """
-    try:
-        key = (str(_g(model, "GetTitle") or ""), docs.normalize_path(_path_of(model)))
-        before = _doc_counts(sw)
-        ops.close_doc(sw, model, step_path, part_file)
-        after = _doc_counts(sw)
-    except Exception as exc:
-        return False, f"关闭 STEP 临时文档出错: {exc}"
-    part_key_open = any(path == docs.normalize_path(part_file) for _, path in after)
-    if not part_key_open:
-        return False, "关闭 STEP 临时文档时目标零件也被关掉了，请检查（零件文件已按流程处理，必要时从备份恢复）"
-    if after.get(key, 0) >= before.get(key, 0):
-        return False, "STEP 临时文档没有关掉（它没有路径，且标题与目标零件同名或不唯一，为防关错零件不按标题关），请手动关闭（不保存）"
-    return True, None
+    """关掉 STEP 临时文档并回读核对（规则见 ``sw_step_bodies``）：STEP 文档确实少了一个、目标零件还开着才算关对。"""
+    part_key = docs.normalize_path(part_file)
+    return sb.close_and_verify(
+        sw, model, lambda: ops.close_doc(sw, model, step_path, part_file),
+        lambda: any(path == part_key for _, path in sb.doc_counts(sw)))
 
 
 def _revert(sw: Any, model: Any, ops: ReplaceOps, part_file: str, old_name: str,
@@ -495,7 +356,7 @@ def _revert(sw: Any, model: Any, ops: ReplaceOps, part_file: str, old_name: str,
         if tree["others"] or len(tree["imported"]) != 1 or tree["imported"][0][0] != old_name or len(bodies) != 1:
             return False, fresh
         now = read_body_metrics(bodies[0])
-        return not compare_metrics(before, now)["problems"], fresh
+        return not sb.compare_single_bodies(before, now)["problems"], fresh
     except Exception:
         return False, fresh
 
@@ -534,6 +395,7 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
     配合断了不算失败、照常保存，除非 ``revert_if_mates_break`` 为真才恢复零件、不保存。
     """
     ops = ops or ReplaceOps()
+    ops.option_report.clear()
     state: Dict[str, Any] = {"stage": "resolve", "backup": None, "modified": False}
     model: Any = None
     step_model: Any = None
@@ -641,7 +503,7 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         if len(new_bodies) != 1:
             raise ReplaceBodyError("verify", f"替换后零件里有 {len(new_bodies)} 个实体")
         after = read_body_metrics(new_bodies[0])
-        diff = compare_metrics(step_metrics, after)
+        diff = sb.compare_single_bodies(step_metrics, after)
         if diff["problems"]:
             raise ReplaceBodyError("verify", "回读与 STEP 不一致: " + "；".join(diff["problems"]))
 
@@ -732,6 +594,9 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         }
         if parent is not None:
             result["mates_newly_broken"] = mates_newly_broken  # 顶层计数；None 表示没能比较
+        if ops.option_report:
+            result["options"] = dict(ops.option_report)
+            warnings.extend(sb.option_warnings(ops.option_report))
         state["ok_result"] = result
         if step_opened:
             step_opened = False
@@ -811,5 +676,10 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
     }
     if step_note:
         result["warnings"] = [step_note]
+    if ops.option_report:
+        result["options"] = dict(ops.option_report)
+        notes = sb.option_warnings(ops.option_report)
+        if notes:
+            result.setdefault("warnings", []).extend(notes)
     result.update(getattr(exc, "details", None) or {})
     return result

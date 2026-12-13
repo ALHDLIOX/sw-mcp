@@ -805,7 +805,7 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
     return model
 
 
-def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=False):
+def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=False, configure_import=None):
     """
     打开已有文档。
 
@@ -815,6 +815,7 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         read_only: 是否以只读模式打开
         silent: 是否静默打开
         raise_on_error: 打开失败时是否抛出异常
+        configure_import: 可选回调，仅外来 CAD 文件用：LoadFile4 前拿到导入数据对象，可改其属性
 
     返回:
         IModelDoc2 对象
@@ -868,6 +869,8 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
                 raise RuntimeError(message)
             print(message)
             return None
+        if configure_import is not None:
+            configure_import(import_data)  # 调用方改导入数据（如 STEP 的 MapConfigurationData）
         # 非 DXF/DWG、非 Pro/E 外来文件应传 "r"，表示导入为新的 SolidWorks 文档；
         # 空字符串会在部分 SW2024 环境中弹出模板选择对话框并阻塞自动化。
         try:

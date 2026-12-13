@@ -172,9 +172,9 @@ def default_features():
 
 
 class FakeStepDoc:
-    def __init__(self, bodies=None, title="P117_new", path=None):
+    def __init__(self, bodies=None, title=None, path=None):
         self.bodies = bodies if bodies is not None else [FakeBody()]
-        self.title = title
+        self.title = title  # None：Rig 按 318 实测填成“<STEP 文件名>.SLDPRT”
         self.path = path  # None：Rig 填成 STEP 文件路径；""：模拟没有路径的导入文档
 
     def GetTitle(self):
@@ -272,6 +272,8 @@ class Rig:
         self.step_doc = step_doc or FakeStepDoc()
         if self.step_doc.path is None:
             self.step_doc.path = str(self.step_file)
+        if self.step_doc.title is None:
+            self.step_doc.title = f"{self.step_file.stem}.SLDPRT"
         self.asm = FakeAssembly(tmp_path / "A024.SLDASM", [str(self.part_file)])
         self.sw = FakeSW([self.part, self.asm])
         self.asm.part_replaced = lambda: any(
@@ -615,13 +617,13 @@ def test_step_document_without_path_is_closed_by_unique_title(tmp_path):
     # 318 实测：LoadFile4 读进来的 STEP 文档没有路径，CloseDoc(STEP 路径) 关不掉，CloseDoc(标题) 能关
     rig = Rig(tmp_path, step_doc=FakeStepDoc(path=""))
     result = rig.run()
-    assert rig.sw.closed == ["P117_new"]
+    assert rig.sw.closed == ["P117_new.SLDPRT"]
     assert result["step_document_closed"] is True and result["warnings"] == [NO_PARENT_WARNING]
     assert any(d is rig.part for d in rig.sw.docs)
     assert not any(d is rig.step_doc for d in rig.sw.docs)
 
 
-@pytest.mark.parametrize("title", ["P117", "p117.SLDPRT", "P117.sldprt"])
+@pytest.mark.parametrize("title", ["P117.SLDPRT", "P117", "p117.SLDPRT", "P117.sldprt"])
 def test_pathless_step_document_named_like_the_part_is_never_closed_by_title(tmp_path, title):
     # 同名（P117.step 换 P117.SLDPRT）：按标题关会关到零件，只试 STEP 路径，关不掉如实报
     rig = Rig(tmp_path, step_doc=FakeStepDoc(title=title, path=""))
@@ -653,7 +655,7 @@ def test_step_document_with_path_is_closed_by_its_own_full_path(tmp_path):
 
 def test_same_name_step_document_never_closes_the_part(tmp_path):
     # 318 实测 3b：P117.step 换 P117.SLDPRT，导入文档标题也是 P117；按标题关会关掉零件
-    rig = Rig(tmp_path, step_doc=FakeStepDoc(title="P117"))
+    rig = Rig(tmp_path, step_doc=FakeStepDoc(title="P117.SLDPRT"))  # P117.step 读进来的标题就是 P117.SLDPRT
     rig.step_file = tmp_path / "P117.step"
     rig.step_file.write_text("ISO-10303-21;")
     rig.step_doc.path = str(rig.step_file)
@@ -667,7 +669,7 @@ def test_same_name_step_document_never_closes_the_part(tmp_path):
 
 
 def test_same_name_failure_path_closes_step_by_path_and_keeps_part(tmp_path):
-    rig = Rig(tmp_path, step_doc=FakeStepDoc(title="P117", bodies=[FakeBody(), FakeBody()]))
+    rig = Rig(tmp_path, step_doc=FakeStepDoc(title="P117.SLDPRT", bodies=[FakeBody(), FakeBody()]))
     result = rig.run()
     assert result["stage"] == "load_step"
     assert rig.sw.closed == [str(rig.step_file)] and any(d is rig.part for d in rig.sw.docs)

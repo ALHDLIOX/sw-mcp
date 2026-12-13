@@ -56,6 +56,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
+from scripts import sw_import_step  # noqa: E402
 from scripts import sw_documents  # noqa: E402
 from scripts import sw_feature_tree  # noqa: E402
 from scripts import sw_ref_plane  # noqa: E402
@@ -1062,6 +1063,46 @@ class SolidWorksSetComponentStateInput(BaseInput):
         if self.rot3x3 is not None and self.xyz_mm is None:
             raise ValueError("rot3x3 需要同时给 xyz_mm。")
         return self
+
+
+class SolidWorksImportStepIntoActiveInput(BaseInput):
+    """Input for importing a STEP file into the active part or assembly."""
+
+    step_path: str = Field(..., min_length=1, max_length=1024, description="Absolute path of an existing .step/.stp file.")
+    merge_bodies: bool = Field(default=False, description=(
+        "Fuse the STEP solids into as few bodies as possible before adding them (touching/overlapping ones merge; "
+        "disjoint ones stay separate, reported in merge.pieces_after). False = keep one body per STEP solid."))
+    use_3d_interconnect: bool = Field(default=False, description=(
+        "Read the STEP with 3D Interconnect on. Default False (turned off during the read, restored afterwards): "
+        "the bodies are copied out, a live link to the STEP file is not needed."))
+    output_dir: Optional[str] = Field(default=None, max_length=1024, description=(
+        "Assembly only (required there): existing folder where the new part <part_name>.SLDPRT is saved before it is "
+        "inserted as a component. An existing file is never overwritten. Ignored when the active document is a part."))
+    part_name: Optional[str] = Field(default=None, min_length=1, max_length=200, description=(
+        "Assembly only: file name (without extension) of the new part. Default: the STEP file name."))
+    x_mm: float = Field(default=0.0, description="Assembly only: part ORIGIN X in assembly coords, mm.")
+    y_mm: float = Field(default=0.0, description="Assembly only: part ORIGIN Y in assembly coords, mm.")
+    z_mm: float = Field(default=0.0, description="Assembly only: part ORIGIN Z in assembly coords, mm.")
+    rot3x3: Optional[list[float]] = Field(
+        default=None, min_length=9, max_length=9,
+        description="Assembly only: rotation, same convention as solidworks_add_component. Omitted = identity (STEP origin placed at x/y/z_mm).")
+    fix_component: bool = Field(default=False, description="Assembly only: fix the inserted component.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @field_validator("step_path")
+    @classmethod
+    def step_must_exist(cls, value: str) -> str:
+        path = Path(os.path.expandvars(value)).expanduser()
+        if path.suffix.lower() not in {".step", ".stp"} or not path.is_file():
+            raise ValueError(f"Existing .step/.stp file required: {value}")
+        return value
+
+    @field_validator("rot3x3")
+    @classmethod
+    def rotation_must_be_proper(cls, value):
+        if value is not None:
+            sw_component_state.validate_rotation(value)  # 导入前拒绝，避免留下半成品
+        return value
 
 
 class SolidWorksExportInput(BaseInput):
@@ -3577,6 +3618,45 @@ def solidworks_set_component_state(params: SolidWorksSetComponentStateInput) -> 
             hidden=params.hidden, suppressed=params.suppressed,
             xyz_mm=params.xyz_mm, rot3x3=params.rot3x3)
         return {"status": "ok", **result, "document": _model_summary(asm)}
+
+    return _run_locked(op, params.response_format)
+
+
+def _insert_imported_part(sw, asm, path, params):
+    """把导入后存好的新零件插入装配体：位置按零件原点放，默认单位旋转（与 solidworks_add_component 同一套流程）。"""
+    component = assembly_add_component(
+        asm, path, mm(params.x_mm), mm(params.y_mm), mm(params.z_mm), config_name="", sw=sw)
+    if component is None:
+        raise RuntimeError(f"AddComponent failed: {path}")
+    resolve_component(component)
+    identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    ops = sw_component_state.ComponentOps(make_transform=assembly_create_math_transform)
+    transform = sw_component_state.place_inserted_component(
+        sw, asm, ops, component, [params.x_mm, params.y_mm, params.z_mm],
+        params.rot3x3 or identity, fix_after=params.fix_component)
+    return {"component": _component_summary(component), "fixed": transform["fixed"], "transform": transform,
+            "component_count": len(get_components(asm))}
+
+
+@mcp.tool(
+    name="solidworks_import_step_into_active",
+    title="Import STEP Into Active Part Or Assembly",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_import_step_into_active(params: SolidWorksImportStepIntoActiveInput) -> str:
+    """Import a STEP file into the active document without needing it saved: a part gets the STEP solids as imported features (optionally fused), an assembly gets a new part saved under output_dir and inserted as a component.
+
+    Turns off the import prompts for the read and restores them; the temporary STEP document is closed by path, or (it has no path) renamed to a one-off unique title and closed by that title; if renaming fails, by its own title only when that title is unique and differs from the target (never closes the target; reported if it cannot be closed). Returns body count, volume and bounding box (mm) read back from the document next to the STEP's own values; on a mismatch the new features are removed. A part target is left unsaved.
+    """
+
+    def op():
+        sw, model = _active_model_required()
+        result = sw_import_step.import_step_into_active(
+            sw, model, params.step_path, merge=params.merge_bodies,
+            use_3d_interconnect=params.use_3d_interconnect,
+            output_dir=params.output_dir, part_name=params.part_name,
+            insert=lambda path: _insert_imported_part(sw, model, path, params))
+        return {**result, "document": _model_summary(model)}
 
     return _run_locked(op, params.response_format)
 
