@@ -303,6 +303,18 @@ def test_default_set_hidden_writes_visible_without_selection():
     assert comp.Visible == cs.SW_COMPONENT_VISIBLE and asm.calls == []
 
 
+def test_default_make_transform_uses_sw_assembly_create_math_transform(monkeypatch):
+    # 真机 12-12：原默认实现直接调 CreateTransform，dynamic.Dispatch 下报 server threw an exception
+    import types
+    calls = []
+    fake = types.ModuleType("scripts.sw_assembly")
+    fake.create_math_transform = lambda sw, values: calls.append((sw, values)) or "T"
+    monkeypatch.setitem(sys.modules, "scripts.sw_assembly", fake)
+    arr = list(range(16))
+    assert cs.ComponentOps().make_transform("SW", arr) == "T"
+    assert calls == [("SW", arr)]
+
+
 def test_set_state_hidden_with_default_ops_round_trip():
     comp = FakeComponent("A<1>", fixed=True)
     comp.IsFixed = True

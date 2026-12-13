@@ -102,10 +102,12 @@ class ComponentOps:
             self.set_fixed = set_fixed
         if self.make_transform is None:
             def make_transform(sw: Any, array16: Sequence[float]) -> Any:
-                import pythoncom  # noqa: PLC0415  仅真机路径需要
-                from win32com.client import VARIANT  # noqa: PLC0415
-                data = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, list(array16))
-                return _member(sw, "GetMathUtility").CreateTransform(data)
+                # 复用 sw_assembly.create_math_transform：它对 CreateTransform 做了 _FlagAsMethod
+                # 并回读 16 项。真机 12-12：这里原先直接调 .CreateTransform(data)，dynamic.Dispatch
+                # 下被当成属性取值再调用，报 (-2147417851, 'The server threw an exception.')，
+                # set_component_state 改位置一次都没成功过。sw_assembly 导入时依赖 pywin32，故延迟导入。
+                from scripts.sw_assembly import create_math_transform  # noqa: PLC0415
+                return create_math_transform(sw, list(array16))
             self.make_transform = make_transform
         if self.apply_transform is None:
             def apply_transform(comp: Any, transform: Any) -> None:
