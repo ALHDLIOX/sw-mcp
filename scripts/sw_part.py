@@ -495,8 +495,23 @@ def start_sketch(model, plane_name="Front Plane"):
         plane_name: 基准面名称
             英文: "Front Plane", "Top Plane", "Right Plane"
             中文: "前视基准面", "上视基准面", "右视基准面"
+            也可以是已建参考面的名字，或 sw_ref_plane.FaceSketchTarget（按面上一点定位平的面）
     """
     model.ClearSelection2(True)
+
+    face_point = getattr(plane_name, "point_m", None)
+    if face_point is not None:
+        # 按面上一点选平的面（sw_ref_plane.FaceSketchTarget）；找不到、非平面会直接报错。
+        # 同一目标第二次起草图时沿用第一次解析出的平面，不再按点找面
+        try:
+            from .sw_ref_plane import select_face_for_sketch
+        except ImportError:
+            from sw_ref_plane import select_face_for_sketch
+        select_face_for_sketch(model, plane_name)
+        model.SketchManager.InsertSketch(True)
+        if model.SketchManager.ActiveSketch is None:
+            raise ValueError(f"在面上起草图失败: {plane_name}")
+        return str(plane_name)
 
     selected_plane = _select_first_candidate(
         model.Extension, _get_plane_name_candidates(plane_name), "PLANE"
@@ -607,10 +622,13 @@ def sketch_polygon(model, cx, cy, radius, sides=6):
 
 
 def sketch_slot(model, x1, y1, x2, y2, radius):
-    """画槽口"""
+    """画直槽口：(x1,y1)、(x2,y2) 是两端圆心，radius 是半宽（米）。"""
+    # CreateSketchSlot(SlotCreationType, SlotLengthType, Width, ...)：第 3 个参数是全宽。
+    # 原来把 radius 同时传给 SlotLengthType 和 Width，槽只有一半宽（318 / SW2024 实测，PR #51）
     return model.SketchManager.CreateSketchSlot(
         0,  # swSketchSlotCreationType_e: 0=Straight
-        radius, radius,  # 宽度
+        0,  # swSketchSlotLengthType_e: 0=CenterCenter
+        2.0 * radius,  # Width：全宽
         x1, y1, 0,
         x2, y2, 0,
         0, 0, 0,

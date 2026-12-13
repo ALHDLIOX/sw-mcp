@@ -30,7 +30,7 @@ model.Extension.SelectByID2("前视基准面", "PLANE", 0, 0, 0, False, 0, None,
 | `CreatePolygon(cx,cy,cz, sx,sy,sz, sides, inscr)` | 中心+顶点+边数 | 正多边形 |
 | `CreateEllipse(cx,cy,cz, mx,my,mz, r)` | 中心+长轴端点+短轴半径 | 椭圆 |
 | `CreateSpline2(pointArray, closed)` | 点数组+是否闭合 | 样条曲线 |
-| `CreateSketchSlot(type, w, w, ...)` | 类型+宽度+端点 | 槽口 |
+| `CreateSketchSlot(type, lengthType, width, x1,y1,z1, x2,y2,z2, x3,y3,z3, dir, addDim)` | 类型+长度类型+**全宽**+端点 | 槽口（第 3 个参数是全宽，318 / SW2024 真机已验证） |
 
 ### 草图约束
 
@@ -209,7 +209,7 @@ if feature is None:
     raise RuntimeError("圆柱表面长圆槽创建失败")
 ```
 
-注意：`CreateSketchSlot` 参数中 `radius` 是槽宽相关参数，实际表现需用局部测试验证。对制造精确槽宽要求高时，导出后用测量或工程图复核。
+注意：`CreateSketchSlot` 的第 2 个参数是长度类型（0=圆心到圆心），第 3 个参数是槽的**全宽**；`sketch_slot()` 接收半宽 `radius`，内部传 `2 * radius`。已在 318 / SolidWorks 2024 真机验证（PR #51：以前把半宽当全宽传，槽只有一半宽）。
 
 ### 圆角/倒角
 
