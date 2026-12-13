@@ -169,10 +169,16 @@ def test_sketches_only_does_not_read_relations_of_other_features():
     assert reads == ["草图1", "草图2"]
 
 
+class FakeComponent:
+    def __init__(self, suppressed):
+        self.IsSuppressed = suppressed
+
+
 def test_assembly_top_level_features_without_descending_into_components():
     origin = FakeFeature("原点", "OriginProfileFeature")
-    comp1 = FakeFeature("底座<1>", "Reference")
-    comp2 = FakeFeature("轴<1>", "Reference", suppressed=True)
+    comp1 = FakeFeature("底座<1>", "Reference", sketch=FakeComponent(False))
+    # 318 实测：组件特征的 IFeature.IsSuppressed 恒为 False，压缩状态要读组件本身
+    comp2 = FakeFeature("轴<1>", "Reference", suppressed=False, sketch=FakeComponent(True))
     mates = FakeFeature("配合", "MateGroup")
     mate1 = FakeFeature("重合1", "MateCoincident")
     link(comp1, mate1)
@@ -181,6 +187,7 @@ def test_assembly_top_level_features_without_descending_into_components():
     result = ft.inspect_features(FakeSw(), asm, ["features", "sketches"], 500, ops=make_ops())
     assert [item["type"] for item in result["features"]] == [
         "OriginProfileFeature", "Reference", "Reference", "MateGroup", "MateCoincident"]
+    assert result["features"][1]["suppressed"] is False
     assert result["features"][2]["suppressed"] is True
     assert result["features"][4]["parents"] == ["底座<1>", "轴<1>"]
     assert result["features"][1]["children"] == ["重合1"]
@@ -392,6 +399,14 @@ def test_suppression_read_failure_is_none():
 
     result = ft.inspect_features(FakeSw(), part_tree(), ["features"], 50, ops=make_ops(is_suppressed=boom))
     assert all(item["suppressed"] is None for item in result["features"])
+
+
+def test_component_suppression_unreadable_is_none_not_feature_flag():
+    # 组件对象拿不到时给 None，不退回 IFeature.IsSuppressed（那个值对组件恒为 False）
+    comp = FakeFeature("缺失件<1>", "Reference", suppressed=False, sketch=None)
+    asm = FakeModel([comp], doc_type=2, path="C:/proj/asm.SLDASM")
+    result = ft.inspect_features(FakeSw(), asm, ["features"], 10, ops=make_ops())
+    assert result["features"][0]["suppressed"] is None
 
 
 class _BoundPatch:

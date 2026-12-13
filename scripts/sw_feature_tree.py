@@ -26,6 +26,9 @@ _SKETCH_STATUS_UNREADABLE = (1, 7)
 # swSelectType_e：GetReferenceEntity 返回的实体类型（2 面、4 基准面）；真机待验证
 _SEL_FACES = 2
 _SEL_DATUM_PLANES = 4
+# 装配体里组件对应的特征类型。318 实测（SW 2024）：这种特征的 IFeature.IsSuppressed 恒为 False，
+# 组件被压缩（手动压缩或文件缺失）也一样，压缩状态要从组件本身（GetSpecificFeature2 → IComponent2）读
+_COMPONENT_FEATURE_TYPE = "Reference"
 # 推断草图所在面时忽略的父特征类型（约束里引用原点很常见，不代表草图画在原点上）
 _IGNORED_PARENT_TYPES = ("OriginProfileFeature",)
 
@@ -72,6 +75,8 @@ class FeatureTreeOps:
 
     # 压缩状态。真机待验证：IFeature.IsSuppressed（有的版本是 IsSuppressed2）；读不到返回 None
     is_suppressed: Callable[[Any], Optional[bool]] = None  # type: ignore[assignment]
+    # 组件特征（类型 Reference）的压缩状态：IFeature.GetSpecificFeature2 → IComponent2.IsSuppressed（318 已验证）
+    component_suppressed: Callable[[Any], Optional[bool]] = None  # type: ignore[assignment]
     # 父 / 子特征。真机待验证：IFeature.GetParents / GetChildren（无则返回 None）
     parents: Callable[[Any], Any] = None  # type: ignore[assignment]
     children: Callable[[Any], Any] = None  # type: ignore[assignment]
@@ -98,6 +103,14 @@ class FeatureTreeOps:
                 except Exception:
                     return None
             self.is_suppressed = is_suppressed
+        if self.component_suppressed is None:
+            def component_suppressed(feature: Any) -> Optional[bool]:
+                try:
+                    component = _member(feature, "GetSpecificFeature2")
+                    return None if component is None else bool(_member(component, "IsSuppressed"))
+                except Exception:
+                    return None
+            self.component_suppressed = component_suppressed
         if self.parents is None:
             self.parents = lambda feature: _member(feature, "GetParents")
         if self.children is None:
@@ -279,7 +292,10 @@ def read_features_and_sketches(model: Any, include: List[str], max_features: int
                 name = ""
                 errors.append(f"name: {exc}")
             try:
-                suppressed = ops.is_suppressed(feature)
+                if feature_type == _COMPONENT_FEATURE_TYPE:
+                    suppressed = ops.component_suppressed(feature)
+                else:
+                    suppressed = ops.is_suppressed(feature)
             except Exception:
                 suppressed = None
             entry = {
