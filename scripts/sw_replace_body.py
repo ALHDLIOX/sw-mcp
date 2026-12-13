@@ -358,6 +358,8 @@ def compare_mates(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, An
         "newly_warning_count": len(newly_warning), "newly_warning": newly_warning[:LISTING_LIMIT],
         "already_abnormal_count": already, "missing_after": missing[:LISTING_LIMIT],
         "unreadable": list(dict.fromkeys(before["unreadable"] + after["unreadable"]))[:LISTING_LIMIT * 2],
+        "unreadable_before_count": len(before["unreadable"]), "unreadable_after_count": len(after["unreadable"]),
+        "missing_after_count": len(missing),
     }
 
 
@@ -434,8 +436,8 @@ def _close_step(sw: Any, model: Any, part_file: str, step_path: str,
     只按文档自己的完整路径（没有就用 STEP 文件完整路径）关，不按标题，所以同名也不会关到零件；
     仍然回读核对，关不掉就如实说。返回 (是否关对, 说明)。
     """
-    key = (str(_g(model, "GetTitle") or ""), docs.normalize_path(_path_of(model)))
     try:
+        key = (str(_g(model, "GetTitle") or ""), docs.normalize_path(_path_of(model)))
         before = _doc_counts(sw)
         ops.close_doc(sw, model, step_path)
         after = _doc_counts(sw)
@@ -468,6 +470,17 @@ def _revert(sw: Any, model: Any, ops: ReplaceOps, part_file: str, old_name: str,
         return not compare_metrics(before, now)["problems"], fresh
     except Exception:
         return False, fresh
+
+
+def _unconfirmed_mates(report: Dict[str, Any]) -> str:
+    """配合状态里替换后“无法确认”的部分：配合消失，或读不到的比替换前多。没有则返回空串。"""
+    parts = []
+    if report.get("missing_after_count"):
+        parts.append("替换后消失的配合: " + _short(report.get("missing_after") or []))
+    extra = int(report.get("unreadable_after_count") or 0) - int(report.get("unreadable_before_count") or 0)
+    if extra > 0:
+        parts.append(f"替换后多出 {extra} 处读不到的配合/子装配体")
+    return "；".join(parts)
 
 
 def _mates_report(parent: Any, mates_before: Optional[Dict[str, Any]], note: Optional[str],
@@ -542,8 +555,15 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
 
         mates_before: Optional[Dict[str, Any]] = None
         mates_note: Optional[str] = None
+        baseline_warning: Optional[str] = None
         if parent is not None:
             state["stage"] = "mates"
+            try:
+                # 先重建一次父装配体（不保存），免得装配体本来就待重建的改动被算成“新断”
+                if not ops.rebuild(parent):
+                    baseline_warning = "替换前重建父装配体返回失败，配合基线里可能已含错误，新断配合的判断仅供参考"
+            except Exception as exc:
+                baseline_warning = f"替换前重建父装配体出错: {exc}；配合基线可能不是最新"
             try:
                 mates_before = ops.read_mates(parent)
             except Exception as exc:
@@ -596,12 +616,17 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
 
         warnings: List[str] = []
         parent_info = None
-        if parent is not None:
+        mates_newly_broken: Optional[int] = None
+        if parent is None:
+            warnings.append("没有给 parent_assembly_path：引用旧实体面/边的配合和尺寸会断，未检查父装配体，"
+                            "替换后请检查装配体并重新配合")
+        else:
             state["stage"] = "parent"
             ops.activate(sw, _path_of(parent))
             rebuilt = bool(ops.rebuild(parent))
             mates_report = _mates_report(parent, mates_before, mates_note, ops)
             broken = int(mates_report.get("newly_broken_count") or 0)
+            mates_newly_broken = broken if mates_report["status"] == "ok" else None
             if revert_if_mates_break and mates_report["status"] != "ok":
                 raise ReplaceBodyError("mates", "替换后无法读取配合状态，无法确认配合没断: "
                                        + str(mates_report.get("message")), {"mates": mates_report})
@@ -609,6 +634,14 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
                 raise ReplaceBodyError(
                     "mates", f"替换后有 {broken} 个配合断开（revert_if_mates_break=true，已恢复零件、未保存）",
                     {"mates": mates_report})
+            if revert_if_mates_break:
+                unconfirmed = _unconfirmed_mates(mates_report)
+                if unconfirmed:
+                    raise ReplaceBodyError(
+                        "mates", "替换后无法确认配合没断（revert_if_mates_break=true，已恢复零件、未保存）: " + unconfirmed,
+                        {"mates": mates_report})
+            if baseline_warning:
+                warnings.append(baseline_warning)
             if not rebuilt:
                 if not broken:
                     raise ReplaceBodyError("parent", "父装配体重建失败")
@@ -617,6 +650,10 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
                 warnings.append(f"{broken} 个配合断开（引用了旧实体的面/边），保存后需要重新配合，清单见 parent.mates")
             elif mates_report["status"] != "ok":
                 warnings.append("没能比较配合前后状态: " + str(mates_report.get("message")))
+            else:
+                unconfirmed = _unconfirmed_mates(mates_report)
+                if unconfirmed:
+                    warnings.append("有配合没能确认前后状态: " + unconfirmed)
             report = ops.interference(parent)
             parent_info = {
                 "path": _path_of(parent), "rebuild_ok": rebuilt, "mates": mates_report,
@@ -639,15 +676,14 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
         if not ops.save(model):
             raise ReplaceBodyError("save", "保存失败，磁盘上的零件文件状态未知，请对照备份")
 
-        closed = None
-        if step_opened:
-            closed, note = _close_step(sw, step_model, part_file, step_path, ops)
-            step_opened = False
-            if note:
-                warnings.append(note)
-        return {
+        state["saved"] = True  # 从这里起零件已存盘：之后任何异常都不能再触发恢复或“从备份恢复”的建议
+        try:
+            part_title = str(_g(model, "GetTitle") or "")  # 关 STEP 之前读好：零件万一被关掉再读会抛
+        except Exception:
+            part_title = ""
+        result: Dict[str, Any] = {
             "status": "ok",
-            "part": {"path": part_file, "title": str(_g(model, "GetTitle") or "")},
+            "part": {"path": part_file, "title": part_title},
             "backup": {"path": state["backup"]},
             "replaced_feature": old_name,
             "step": {"path": step_path, **step_metrics},
@@ -656,9 +692,22 @@ def replace_imported_body(sw: Any, step_path: str, *, part_path: Optional[str] =
             "readback": {k: diff[k] for k in ("volume_diff_mm3", "bbox_max_diff_mm", "face_count_match")},
             "parent": parent_info,
             "save": {"ok": True, "read_only_before": read_only, "set_writable_called": read_only},
-            "step_document_closed": closed,
+            "step_document_closed": None,
             "warnings": warnings,
         }
+        if parent is not None:
+            result["mates_newly_broken"] = mates_newly_broken  # 顶层计数；None 表示没能比较
+        state["ok_result"] = result
+        if step_opened:
+            step_opened = False
+            try:
+                closed, note = _close_step(sw, step_model, part_file, step_path, ops)
+            except Exception as exc:
+                closed, note = False, f"关闭 STEP 临时文档出错: {exc}"
+            result["step_document_closed"] = closed
+            if note:
+                warnings.append(note)
+        return result
     except Exception as exc:
         return _failure(sw, exc, state, model, ops, step_model if step_opened else None,
                         part_file, step_path, before=before, old_name=old_name, parent=parent)
@@ -669,6 +718,20 @@ def _failure(sw: Any, exc: Exception, state: Dict[str, Any], model: Any, ops: Re
              old_name: str, parent: Any) -> Dict[str, Any]:
     """失败收尾：重载零件恢复（不保存）并回读核对、关掉自己开的 STEP 文档，说明停在哪、备份在哪、零件改没改。"""
     stage = getattr(exc, "stage", state["stage"])
+    if state.get("saved") and state.get("ok_result"):
+        # 保存已经成功，之后的异常只是收尾出错：不重载（重载会丢掉刚存盘的结果），照实返回成功
+        result = dict(state["ok_result"])
+        result["warnings"] = ["零件已存盘，替换成功，不要从备份恢复；保存之后收尾出现异常: "
+                              f"{type(exc).__name__}: {exc}"] + list(result.get("warnings") or [])
+        if step_model is not None:
+            try:
+                closed, note = _close_step(sw, step_model, part_file, step_path, ops)
+                result["step_document_closed"] = closed
+                if note:
+                    result["warnings"].append(note)
+            except Exception:
+                result["step_document_closed"] = False
+        return result
     reverted: Optional[bool] = None
     if state["modified"] and model is not None and before is not None:
         try:

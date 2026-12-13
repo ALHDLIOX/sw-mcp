@@ -15,6 +15,8 @@ for extra in (ROOT, ROOT / "mcp-server"):
 
 from scripts import sw_replace_body as rb  # noqa: E402
 
+NO_PARENT_WARNING = ("没有给 parent_assembly_path：引用旧实体面/边的配合和尺寸会断，未检查父装配体，"
+                     "替换后请检查装配体并重新配合")
 NOW = lambda: datetime(2026, 12, 12, 10, 30, 0)  # noqa: E731
 BOX = (0.0, 0.0, 0.0, 0.1, 0.05, 0.02)
 
@@ -73,6 +75,7 @@ class FakePart:
         self.read_only, self.save_flag = read_only, save_flag
         self.disk_state = (list(self.features), list(self.bodies))  # 磁盘上的样子，重载就回到它
         self.reload_works = True
+        self.closed = False
         self.reload_rename = False  # 重载回来的导入特征名与替换前不同
         self.reload_extra_body = False  # 模拟 318 实测 3a：恢复后实体多出一个
         self.create_volume_factor = 1.0
@@ -98,6 +101,8 @@ class FakePart:
         return self.path
 
     def GetTitle(self):
+        if self.closed:
+            raise RuntimeError("文档已关闭，GetTitle 不可用")  # 与真机一样：读已关闭文档会抛
         return self.title
 
     def GetSaveFlag(self):
@@ -201,7 +206,8 @@ class FakeAssembly:
         self.features = [FakeFeature("MateGroup1", "MateGroup")]
         self.features[0].children = list(mates or [])
         self.sub_assemblies = sub_assemblies or []  # [(路径, FakeAssembly 或 None)]
-        self.errors_after_rebuild = {}  # 配合名 -> (错误码, 是否警告)：重建后才出现
+        self.errors_after_rebuild = {}  # 配合名 -> (错误码, 是否警告)：零件被替换后的重建才出现
+        self.part_replaced = lambda: True  # Rig 里接成“零件已调过 CreateFeatureFromBody3”
 
     def GetType(self):
         return 2
@@ -223,7 +229,7 @@ class FakeAssembly:
 
     def ForceRebuild3(self, top_only):
         self.rebuilt += 1
-        for doc in [self] + [d for _, d in self.sub_assemblies if d is not None]:
+        for doc in ([self] + [d for _, d in self.sub_assemblies if d is not None]) if self.part_replaced() else []:
             for group in doc.features:
                 for mate in group.children:
                     if mate.Name in self.errors_after_rebuild:
@@ -246,6 +252,7 @@ class FakeSW:
         for doc in self.docs:
             if name in (doc.GetTitle(), doc.GetPathName()):
                 self.docs.remove(doc)
+                doc.closed = True
                 break
 
 
@@ -264,6 +271,8 @@ class Rig:
             self.step_doc.path = str(self.step_file)
         self.asm = FakeAssembly(tmp_path / "A024.SLDASM", [str(self.part_file)])
         self.sw = FakeSW([self.part, self.asm])
+        self.asm.part_replaced = lambda: any(
+            isinstance(c, tuple) and c[0] == "CreateFeatureFromBody3" for c in self.part.calls)
         self.preopen_step = preopen_step
         if preopen_step:
             self.sw.docs.append(self.step_doc)
@@ -477,7 +486,7 @@ def test_parent_assembly_rebuilt_and_interference_checked(tmp_path):
     assert result["parent"]["rebuild_ok"] is True
     assert result["parent"]["interference"]["interference_count"] == 1
     assert result["parent"]["interference_items"] == [{"index": 0, "volume_mm3": 2.5}]
-    assert rig.interference_calls == [rig.asm] and rig.asm.rebuilt == 1
+    assert rig.interference_calls == [rig.asm] and rig.asm.rebuilt == 2  # 读基线前一次、替换后一次
     assert result["parent"]["mates"]["status"] == "ok" and result["parent"]["mates"]["newly_broken_count"] == 0
     names = [entry[1] for entry in rig.log if entry[0] == "activate"]
     assert "A024.SLDASM" in names and names[-1] == "P117.SLDPRT"  # 保存前切回零件
@@ -614,7 +623,7 @@ def test_step_document_with_path_is_closed_by_its_own_full_path(tmp_path):
     rig = Rig(tmp_path, step_doc=step_doc)
     result = rig.run()
     assert rig.sw.closed == [str(tmp_path / "other" / "P117_new.SLDPRT")]
-    assert result["step_document_closed"] is True and result["warnings"] == []
+    assert result["step_document_closed"] is True and result["warnings"] == [NO_PARENT_WARNING]
 
 
 def test_same_name_step_document_never_closes_the_part(tmp_path):
@@ -627,7 +636,7 @@ def test_same_name_step_document_never_closes_the_part(tmp_path):
     assert result["status"] == "ok"
     assert "P117" not in rig.sw.closed  # 绝不按标题
     assert rig.sw.closed == [str(rig.step_file)]
-    assert result["step_document_closed"] is True and result["warnings"] == []
+    assert result["step_document_closed"] is True and result["warnings"] == [NO_PARENT_WARNING]
     assert any(d is rig.part for d in rig.sw.docs)  # 目标零件仍打开
     assert not any(d is rig.step_doc for d in rig.sw.docs)
 
@@ -641,10 +650,18 @@ def test_same_name_failure_path_closes_step_by_path_and_keeps_part(tmp_path):
 
 def test_close_step_reports_when_target_part_got_closed(tmp_path):
     rig = Rig(tmp_path)
-    rig.ops.close_doc = lambda sw, model, step_path: sw.docs.remove(rig.part)  # 假设某实现关错了
+    def wrong_close(sw, model, step_path):  # 假设某实现关错了，关掉的是零件
+        sw.docs.remove(rig.part)
+        rig.part.closed = True
+
+    rig.ops.close_doc = wrong_close
     result = rig.run()
+    # 这是真机 3b 的路径：零件已存盘，关错后读零件标题会抛，但结果仍是成功，不能让人“从备份恢复”
+    assert result["status"] == "ok" and rig.part.saved == 1
+    assert result["part"]["title"] == "P117"
     assert result["step_document_closed"] is False
     assert any("零件也被关掉" in w for w in result["warnings"])
+    assert not any(isinstance(c, tuple) and c[0] == "ReloadOrReplace" for c in rig.part.calls)
 
 
 def test_parent_failure_switches_back_to_part_before_reload(tmp_path):
@@ -656,7 +673,7 @@ def test_parent_failure_switches_back_to_part_before_reload(tmp_path):
     activations = [entry[1] for entry in rig.log if entry[0] == "activate"]
     assert activations[-1] == "P117.SLDPRT" and "A024.SLDASM" in activations
     assert rig.part.calls[-1][0] == "ReloadOrReplace"
-    assert rig.asm.rebuilt == 2  # 恢复后再重建一次装配体
+    assert rig.asm.rebuilt == 3  # 基线前一次、替换后一次、恢复后一次
 
 
 def test_delete_that_raises_after_deleting_is_still_reverted(tmp_path):
@@ -731,7 +748,7 @@ def test_revert_if_mates_break_reloads_part_and_does_not_save(tmp_path):
     assert rig.part.saved == 0 and result["disk_file_modified"] is False
     assert {m["name"] for m in result["mates"]["newly_broken"]} == {"Concentric1", "Coincident1"}
     assert result["mates"]["newly_broken"][0]["error_code"] == 51
-    assert rig.part.calls[-1][0] == "ReloadOrReplace" and rig.asm.rebuilt == 2
+    assert rig.part.calls[-1][0] == "ReloadOrReplace" and rig.asm.rebuilt == 3
     assert [f.Name for f in rig.part.features][-1] == "Imported1"
 
 
@@ -866,3 +883,148 @@ def test_default_close_and_reload_signatures_use_full_path_and_reload_api():
     seen = []
     rb._reload(None, SimpleNamespace(ReloadOrReplace=lambda *a: seen.append(a) or 0), "C:/x/p.SLDPRT")
     assert seen == [(False, "C:/x/p.SLDPRT", True)]
+
+
+# ---- 复审意见（第 2 轮）------------------------------------------------------
+
+def test_failure_after_successful_save_never_reloads_or_says_restore_from_backup(tmp_path):
+    # P2-1：保存成功后收尾出异常，仍是成功，不重载、不建议从备份恢复
+    rig2 = Rig(tmp_path)
+    state = {"stage": "save", "backup": "B", "modified": True, "saved": True,
+             "ok_result": {"status": "ok", "warnings": ["w0"], "step_document_closed": None}}
+    result = rb._failure(rig2.sw, RuntimeError("收尾炸了"), state, rig2.part, rig2.ops, None,
+                         str(rig2.part_file), str(rig2.step_file), before={}, old_name="Imported1", parent=None)
+    assert result["status"] == "ok"
+    assert "不要从备份恢复" in result["warnings"][0] and "收尾炸了" in result["warnings"][0]
+    assert result["warnings"][1] == "w0"
+    assert rig2.part.calls == []  # 没有重载
+
+
+def test_post_save_exception_inside_close_is_a_warning_not_a_failure(tmp_path):
+    rig = Rig(tmp_path)
+
+    def boom(sw, model, step_path):
+        raise RuntimeError("CloseDoc 抛了")
+
+    rig.ops.close_doc = boom
+    result = rig.run()
+    assert result["status"] == "ok" and rig.part.saved == 1
+    assert result["step_document_closed"] is False
+    assert any("CloseDoc 抛了" in w for w in result["warnings"])
+    assert not any(isinstance(c, tuple) and c[0] == "ReloadOrReplace" for c in rig.part.calls)
+
+
+def test_part_title_read_before_step_close(tmp_path):
+    rig = Rig(tmp_path)
+    order = []
+    original_title = rig.part.GetTitle
+    rig.part.GetTitle = lambda: order.append("title") or original_title()
+    inner = rig.ops.close_doc
+    rig.ops.close_doc = lambda sw, model, path: order.append("close") or inner(sw, model, path)
+    rig.run()
+    assert order.index("title") < order.index("close")
+
+
+def test_no_parent_adds_fixed_mate_warning_and_no_count(tmp_path):
+    result = Rig(tmp_path).run()
+    assert result["status"] == "ok" and result["warnings"] == [NO_PARENT_WARNING]
+    assert "mates_newly_broken" not in result
+
+
+def test_parent_given_puts_broken_count_at_top_level(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.asm.errors_after_rebuild = {"Concentric1": (51, False), "Coincident1": (51, False)}
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["mates_newly_broken"] == 2
+    assert NO_PARENT_WARNING not in result["warnings"]
+    (tmp_path / "x").mkdir()
+    clean = rig_with_mates(tmp_path / "x")
+    assert clean.run(parent_path=str(clean.asm.path))["mates_newly_broken"] == 0
+
+
+def test_top_level_count_is_none_when_mates_cannot_be_compared(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    rig.ops.read_mates = lambda asm: (_ for _ in ()).throw(RuntimeError("读不到"))
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok" and result["mates_newly_broken"] is None
+
+
+def test_revert_flag_reverts_when_a_mate_disappears(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    original = rig.asm.ForceRebuild3
+
+    def rebuild_and_drop(top_only):
+        out = original(top_only)
+        if rig.asm.part_replaced():
+            rig.asm.features[0].children = [m for m in rig.asm.features[0].children if m.Name != "Coincident1"]
+        return out
+
+    rig.asm.ForceRebuild3 = rebuild_and_drop
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "error" and result["stage"] == "mates" and result["reverted"] is True
+    assert "无法确认" in result["message"] and "Coincident1" in result["message"]
+    assert rig.part.saved == 0
+    # 不开参数时只在 warnings 里提示，照常保存
+    (tmp_path / "p").mkdir()
+    plain = rig_with_mates(tmp_path / "p")
+    original2 = plain.asm.ForceRebuild3
+
+    def drop2(top_only):
+        out = original2(top_only)
+        if plain.asm.part_replaced():
+            plain.asm.features[0].children = [m for m in plain.asm.features[0].children if m.Name != "Coincident1"]
+        return out
+
+    plain.asm.ForceRebuild3 = drop2
+    ok = plain.run(parent_path=str(plain.asm.path))
+    assert ok["status"] == "ok" and any("没能确认" in w and "Coincident1" in w for w in ok["warnings"])
+
+
+def test_revert_flag_reverts_when_more_mates_become_unreadable(tmp_path):
+    rig = rig_with_mates(tmp_path)
+
+    def health(feature):
+        if feature.Name == "Coincident1" and rig.asm.part_replaced():
+            return {"error_code": None, "health_error": "替换后读不到"}
+        return {"error_code": feature.error_code, "is_warning": feature.is_warning}
+
+    rig.health = health
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "error" and result["stage"] == "mates" and result["reverted"] is True
+    assert "多出 1 处读不到" in result["message"] and rig.part.saved == 0
+
+
+def test_revert_flag_keeps_going_when_unreadable_count_is_unchanged(tmp_path):
+    # 替换前后都读不到的子装配体（没加载）不算“多出来”，不触发恢复
+    rig = rig_with_mates(tmp_path)
+    rig.asm.sub_assemblies = [(str(tmp_path / "LAZY.SLDASM"), None)]
+    result = rig.run(parent_path=str(rig.asm.path), revert_if_mates_break=True)
+    assert result["status"] == "ok" and rig.part.saved == 1
+
+
+def test_baseline_read_happens_after_a_parent_rebuild_that_is_not_saved(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    order = []
+    original = rig.asm.ForceRebuild3
+    rig.asm.ForceRebuild3 = lambda top: order.append("rebuild") or original(top)
+    inner = rig.ops.read_mates
+    rig.ops.read_mates = lambda asm: order.append("read") or inner(asm)
+    rig.run(parent_path=str(rig.asm.path))
+    assert order[:2] == ["rebuild", "read"]
+    assert not hasattr(rig.asm, "saved")  # 父装配体始终没被保存
+
+
+def test_baseline_rebuild_failure_is_warned_not_fatal(tmp_path):
+    rig = rig_with_mates(tmp_path)
+    original = rig.asm.ForceRebuild3
+    calls = []
+
+    def flaky(top):
+        calls.append(1)
+        out = original(top)
+        return False if len(calls) == 1 else out
+
+    rig.asm.ForceRebuild3 = flaky
+    result = rig.run(parent_path=str(rig.asm.path))
+    assert result["status"] == "ok"
+    assert any("替换前重建父装配体返回失败" in w for w in result["warnings"])

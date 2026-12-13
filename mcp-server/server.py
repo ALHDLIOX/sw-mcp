@@ -4324,7 +4324,9 @@ def solidworks_replace_imported_body(params: SolidWorksReplaceImportedBodyInput)
     Mates and dimensions that reference faces/edges of the old imported body WILL break (error code 51)
     and must be re-mated afterwards; only the part file and component identity are preserved. With
     parent_assembly_path every mate's error code is read before and after and the newly broken mates are
-    listed; broken mates do not fail the call unless revert_if_mates_break=true.
+    listed (top-level mates_newly_broken counts them); broken mates do not fail the call unless
+    revert_if_mates_break=true, which also restores the part when a mate vanished or became unreadable.
+    Without parent_assembly_path the result always carries a warning that mates were not checked.
 
     Backs the part file up first, refuses (touching nothing) unless the feature tree holds exactly one
     imported feature and no other modelling feature, swaps the body via CreateFeatureFromBody3, reads
