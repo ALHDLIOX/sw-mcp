@@ -103,6 +103,8 @@ class ComProbe:
         self._queue: "queue.Queue[_Request]" = queue.Queue()
         self._thread: threading.Thread | None = None
         self._generation = 0
+        # 累计的成功探活次数：自动重启的“持续卡死”计时靠它发现中途恢复过，不依赖时钟。
+        self.ok_count = 0
 
     # ------------------------------------------------------------ 工作线程
 
@@ -181,6 +183,8 @@ class ComProbe:
         request.done.wait(max(0.0, deadline - self._clock()))
         if not request.done.is_set():
             return ProbeResult("timeout", stuck_seconds=self._clock() - request.started)
+        if request.status == "ok":
+            self.ok_count += 1
         return ProbeResult(request.status, value=request.value, error=request.error)
 
 

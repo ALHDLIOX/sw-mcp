@@ -14,7 +14,9 @@ sys.path.insert(0, str(ROOT))
 
 from scripts import sw_probe, sw_restart  # noqa: E402
 from scripts.sw_probe import ComProbe, probe_timeout_seconds  # noqa: E402
-from scripts.sw_restart import AutoRestartLimiter, RestartError, connect_with_auto_restart  # noqa: E402
+from scripts.sw_restart import (  # noqa: E402
+    AutoRestartLimiter, HangTracker, RestartError, connect_with_auto_restart, hung_restart_seconds,
+)
 
 from test_sw_restart import FakeDoc, FakeSW, FakeWorld  # noqa: E402
 
@@ -304,15 +306,19 @@ def hung(release, monkeypatch):
     monkeypatch.setattr(sw_probe, "_shared", ComProbe(grace_seconds=0))
     monkeypatch.setattr(sw_restart, "AUTO_REPROBE_SECONDS", 0.02)
     monkeypatch.setattr(sw_restart, "AUTO_SNAPSHOT_SECONDS", 0.02)
+    monkeypatch.setattr(sw_restart, "_hang_tracker", HangTracker())  # 模块级计时每个用例独立
     world = HungWorld(release, com_docs=None)
     world.ages = {100: 3600.0}
     return world
 
 
-def run_auto(world, calls=None, environ=None, limiter=None):
+def run_auto(world, calls=None, environ=None, limiter=None, tracker=None):
+    """一次“工具调用进来”。除非另行指定，持续卡死时间设为 0（首次判定就重启），专测证据与重启流程；
+    持续时间本身的行为见下面 test_hung_* 系列。"""
     return connect_with_auto_restart(
         world.connect_with_probe([] if calls is None else calls), platform=world.platform(),
-        limiter=limiter or AutoRestartLimiter(clock=lambda: world.now), environ={} if environ is None else environ)
+        limiter=limiter or AutoRestartLimiter(clock=lambda: world.now),
+        environ={"SW_MCP_HUNG_RESTART_SECONDS": "0"} if environ is None else environ, hang_tracker=tracker)
 
 
 def test_probe_timeout_with_stuck_evidence_triggers_auto_restart(hung):
@@ -419,9 +425,124 @@ def restart_solidworks_auto(plat):
     return sw_restart.restart_solidworks(confirm=True, force=True, auto=True, unresponsive=True, platform=plat)
 
 
+# ---- 已注册实例持续卡死多久才重启（默认 300 秒；只在工具调用时检查）
+
+CHECK_COST = sw_restart.AUTO_PROBE_SECONDS   # 每次检查在假时钟上占用的探测窗口
+
+
+def check(world, tracker, environ=None, advance=0.0):
+    """假时钟前进 advance 秒后，来一次工具调用。"""
+    world.now += advance
+    return run_auto(world, environ={} if environ is None else environ, tracker=tracker,
+                    limiter=AutoRestartLimiter(clock=lambda: world.now))
+
+
+def test_hung_default_is_300_seconds():
+    assert hung_restart_seconds({}) == 300.0
+    assert hung_restart_seconds({"SW_MCP_HUNG_RESTART_SECONDS": "60"}) == 60.0
+    assert hung_restart_seconds({"SW_MCP_HUNG_RESTART_SECONDS": "0"}) == 0.0
+    assert hung_restart_seconds({"SW_MCP_HUNG_RESTART_SECONDS": "abc"}) == 300.0
+    assert hung_restart_seconds({"SW_MCP_HUNG_RESTART_SECONDS": "-5"}) == 0.0
+
+
+def test_hung_first_check_only_reports_error_and_does_not_kill(hung):
+    tracker = HangTracker()
+    with pytest.raises(RestartError) as caught:
+        check(hung, tracker)
+    assert caught.value.code == "SW_INSTANCE_NOT_RESPONDING"
+    assert "需连续 300 秒" in str(caught.value) and "没有后台定时器" in str(caught.value)
+    assert caught.value.details["hung_seconds"] == 0 and caught.value.details["required_seconds"] == 300.0
+    assert hung.killed == [] and hung.launched == []
+
+
+def test_hung_4m59_is_not_killed_and_5m_is_killed(hung):
+    tracker = HangTracker()
+    with pytest.raises(RestartError):
+        check(hung, tracker)
+    with pytest.raises(RestartError) as caught:
+        check(hung, tracker, advance=299 - CHECK_COST)   # 与首次判定相隔 4 分 59 秒
+    assert caught.value.details["hung_seconds"] == 299
+    assert hung.killed == []
+    _, info = check(hung, tracker, advance=1 - CHECK_COST)  # 满 5 分钟
+    assert info["status"] == "ok" and info["auto_restarted"] is True and hung.killed == [100]
+
+
+def test_hung_every_check_in_between_must_still_show_evidence(hung):
+    tracker = HangTracker()
+    for advance in (0, 100 - CHECK_COST, 100 - CHECK_COST):
+        with pytest.raises(RestartError):
+            check(hung, tracker, advance=advance)
+    assert hung.killed == []
+    _, info = check(hung, tracker, advance=100 - CHECK_COST)
+    assert info["status"] == "ok" and hung.killed == [100]
+
+
+@pytest.mark.parametrize("recovery", ["window_responsive", "cpu_growing"])
+def test_hung_recovery_in_between_resets_the_timer(hung, recovery):
+    tracker = HangTracker()
+    with pytest.raises(RestartError):
+        check(hung, tracker)
+    if recovery == "window_responsive":
+        hung.windows = {100: "responsive"}
+    else:
+        hung.cpu_rate = {100: 0.8}
+    with pytest.raises(RestartError) as caught:
+        check(hung, tracker, advance=100)
+    assert "hung_seconds" not in caught.value.details   # 走的是“没有卡死证据”分支，并清零
+    hung.windows, hung.cpu_rate = {}, {}
+    with pytest.raises(RestartError) as again:
+        check(hung, tracker, advance=400)               # 距离第一次判定已超过 300 秒，但计时已清零重来
+    assert again.value.details["hung_seconds"] == 0
+    assert hung.killed == []
+
+
+def test_hung_successful_probe_in_between_resets_the_timer(hung, release):
+    tracker = HangTracker()
+    with pytest.raises(RestartError):
+        check(hung, tracker)
+    release.set()                       # 实例恢复，别的工具调用探活成功
+    time.sleep(0.1)
+    assert sw_probe.shared_probe().run(PROG, None, 1.0, get_active_object=lambda p: OkSW()).status == "ok"
+    second = threading.Event()
+    try:
+        hung.release = second           # 之后又卡死
+        with pytest.raises(RestartError) as caught:
+            check(hung, tracker, advance=400)
+        assert caught.value.details["hung_seconds"] == 0 and hung.killed == []
+    finally:
+        second.set()
+
+
+def test_hung_duration_is_configurable(hung):
+    tracker = HangTracker()
+    env = {"SW_MCP_HUNG_RESTART_SECONDS": "60"}
+    with pytest.raises(RestartError):
+        check(hung, tracker, environ=env)
+    _, info = check(hung, tracker, environ=env, advance=60 - CHECK_COST)
+    assert info["status"] == "ok" and hung.killed == [100]
+
+
+def test_hung_timer_restarts_after_a_restart(hung):
+    tracker = HangTracker()
+    env = {"SW_MCP_HUNG_RESTART_SECONDS": "0"}
+    check(hung, tracker, environ=env)
+    assert tracker._since is None   # 处理过的卡死不带到下一次
+
+
+def test_not_ready_path_ignores_hang_duration():
+    """COM 连不上（NOT_READY）保持 #48 原逻辑：不受持续时间约束，首次满足证据就重启。"""
+    world = FakeWorld(com_docs=None)
+    world.ages = {100: 3600.0}
+    from test_sw_restart import make_connect
+    _, info = connect_with_auto_restart(make_connect(world, []), platform=world.platform(),
+                                        limiter=AutoRestartLimiter(clock=lambda: world.now), environ={},
+                                        hang_tracker=HangTracker())
+    assert info["status"] == "ok" and world.killed == [100]
+
+
 def test_auto_restart_switch_off_reraises_not_responding(hung):
     with pytest.raises(NotResponding):
-        run_auto(hung, environ={"SW_MCP_AUTO_RESTART": "0"})
+        run_auto(hung, environ={"SW_MCP_AUTO_RESTART": "0", "SW_MCP_HUNG_RESTART_SECONDS": "0"})
     assert hung.killed == []
 
 
