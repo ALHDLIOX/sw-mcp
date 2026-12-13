@@ -622,3 +622,31 @@ def test_add_component_tool_transform_failure_deletes_component(monkeypatch, tmp
         server.solidworks_add_component(server.SolidWorksAddComponentInput(
             path=str(part), rot3x3=[0, -1, 0, 1, 0, 0, 0, 0, 1]))
     assert asm.comps == []
+
+
+def test_nested_component_move_rejected_before_touching_solidworks():
+    """子装配体里的组件改位置会连带移动顶层组件：动 SW 之前就拒绝（issue #53）。"""
+    comp = FakeComponent("SUB-1/K-1<1>", xyz_mm=(0, 190, 0), fixed=True)
+    ops, log = make_ops()
+    with pytest.raises(RuntimeError, match=r"SUB-1") as err:
+        cs.set_component_state(None, FakeAsm([comp]), ops, "SUB-1/K-1<1>", hidden=True, xyz_mm=[0, 210, 5])
+    assert "assembly_path" in str(err.value)
+    assert log == []  # 没 Unfix、没设变换、没重建，隐藏也没动
+    assert comp.Visible == 1 and comp.fixed is True
+    assert comp.Transform2.ArrayData[9:12] == pytest.approx([0.0, 0.19, 0.0])
+
+
+def test_nested_component_suppress_still_allowed_and_reports_fixed_context():
+    comp = FakeComponent("SUB-1/K-1<1>", fixed=True)
+    ops, _ = make_ops()
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "SUB-1/K-1<1>", suppressed=True, hidden=True)
+    assert out["after"]["suppressed"] is True and out["after"]["hidden"] is True
+    assert out["before"]["fixed_context"] == "top_level" and out["after"]["fixed_context"] == "top_level"
+
+
+def test_top_level_component_has_no_fixed_context_and_move_unchanged():
+    comp = FakeComponent("SUB-1<1>", xyz_mm=(0, 200, 0))
+    ops, _ = make_ops()
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "SUB-1<1>", xyz_mm=[0, 220, 5])
+    assert out["after"]["xyz_mm"] == pytest.approx([0, 220, 5])
+    assert "fixed_context" not in out["after"]
