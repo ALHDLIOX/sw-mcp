@@ -551,6 +551,10 @@ def test_sketch_and_extrude_renames_feature_and_reports_actual_name(server_mod, 
     # 没传 feature_name：保持默认名，行为不变
     plain = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(**params))
     assert plain["feature_name"] == "切除-拉伸1" and "warnings" not in plain
+    # boss（cut=False）分支同样改名
+    boss = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        shape="circle", radius_mm=5.0, depth_mm=3.0, cut=False, feature_name="Boss_A"))
+    assert boss["operation"] == "boss" and boss["feature_name"] == "Boss_A" and "warnings" not in boss
 
 
 def test_sketch_and_extrude_rename_failure_goes_to_warnings(server_mod, monkeypatch):

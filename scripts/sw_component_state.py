@@ -77,7 +77,7 @@ def is_nested_component(name: str) -> bool:
 
 
 def top_level_name(name: str) -> str:
-    """嵌套组件名里的顶层组件名（``SUB-1/K-1<1>`` → ``SUB-1``）。"""
+    """嵌套组件名里的顶层组件名（``SUB-1/K-1`` → ``SUB-1``）。"""
     return str(name).split("/", 1)[0]
 
 
