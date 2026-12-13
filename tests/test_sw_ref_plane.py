@@ -541,6 +541,45 @@ def test_sketch_and_extrude_on_face_centers_on_point_and_returns_frame(server_mo
     assert [k["direction"] for k in seen["boss_kw"]] == [False, True, True]
 
 
+def test_sketch_and_extrude_renames_feature_and_reports_actual_name(server_mod, monkeypatch):
+    _fake_sketch_pipeline(server_mod, monkeypatch, FakeOps(), {})
+    params = dict(shape="circle", radius_mm=5.0, depth_mm=3.0, cut=True)
+    # 改名成功：返回新名字，没有 warnings
+    ok = server_mod.solidworks_sketch_and_extrude(
+        server_mod.SolidWorksSketchOnPlaneInput(feature_name="T4b_slot", **params))
+    assert ok["feature_name"] == "T4b_slot" and "warnings" not in ok
+    # 没传 feature_name：保持默认名，行为不变
+    plain = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(**params))
+    assert plain["feature_name"] == "切除-拉伸1" and "warnings" not in plain
+    # boss（cut=False）分支同样改名
+    boss = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        shape="circle", radius_mm=5.0, depth_mm=3.0, cut=False, feature_name="Boss_A"))
+    assert boss["operation"] == "boss" and boss["feature_name"] == "Boss_A" and "warnings" not in boss
+
+
+def test_sketch_and_extrude_rename_failure_goes_to_warnings(server_mod, monkeypatch):
+    _fake_sketch_pipeline(server_mod, monkeypatch, FakeOps(), {})
+
+    class RefusesRename:
+        """重名时 SolidWorks 拒绝改名：赋值抛错，名字保持原样。"""
+        cylinders = []
+        _name = "切除-拉伸1"
+
+        @property
+        def Name(self):
+            return self._name
+
+        @Name.setter
+        def Name(self, value):
+            raise RuntimeError("duplicate name")
+
+    monkeypatch.setattr(server_mod, "extrude_cut", lambda *a, **k: RefusesRename(), raising=False)
+    payload = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        shape="circle", radius_mm=5.0, depth_mm=3.0, cut=True, feature_name="Dup"))
+    assert payload["status"] == "ok" and payload["feature_name"] == "切除-拉伸1"
+    assert len(payload["warnings"]) == 1 and "Dup" in payload["warnings"][0] and "切除-拉伸1" in payload["warnings"][0]
+
+
 def test_sketch_and_extrude_on_ref_plane_takes_model_points(server_mod, monkeypatch):
     # 参考面 RP1（草图坐标系同顶面）；槽两端按模型坐标给，点在面下 20mm，沿法向投影
     seen = {"cylinders": [((0.02, 0.01, 0.0), (0.0, 0.0, -1.0), 0.003), ((0.04, 0.01, 0.0), (0.0, 0.0, 1.0), 0.003)]}

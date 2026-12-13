@@ -29,7 +29,7 @@
 - 省略时为 `false`，保持既有默认方向。
 - 设为 `true` 时，盲孔、通孔、沉孔的贯穿段与沉孔段、以及半圆端槽都反向切除。
 - 沉头孔的锥面倒角仍按草图面一侧的入口圆边生成，`reverse_direction` 只影响通孔切除。
-- 参数证据中的 `reverse_direction` 字段记录本次请求值；失败诊断的 `direction_reversed` 记录实际传给 `FeatureCut4` 的 `Dir` 标志。
+- 参数证据中的 `reverse_direction` 字段记录本次请求值；失败诊断里 `reverse_direction` 同样是请求原值，`featurecut_dir` 记录实际传给 `FeatureCut4` 的 `Dir` 标志（与前者相反）。
 - 封装不会在失败时自动反向重试；方向必须由调用方显式给出。
 
 ```python

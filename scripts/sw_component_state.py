@@ -67,6 +67,20 @@ def _select_component(asm: Any, component: Any) -> None:
         raise RuntimeError(f"无法选中组件: {name}")
 
 
+def is_nested_component(name: str) -> bool:
+    """组件是否在子装配体里。
+
+    用名字判断：SolidWorks 把子装配体里的组件命名成 ``顶层名/子组件名<n>``（含 ``/``），
+    318 真机已见（issue #53）。没用 GetParent：它在 dynamic.Dispatch 下的行为没验证过。
+    """
+    return "/" in str(name)
+
+
+def top_level_name(name: str) -> str:
+    """嵌套组件名里的顶层组件名（``SUB-1/K-1`` → ``SUB-1``）。"""
+    return str(name).split("/", 1)[0]
+
+
 def read_is_fixed(component: Any) -> bool:
     """组件是否固定：IComponent2.IsFixed。"""
     return bool(_member(component, "IsFixed"))
@@ -199,6 +213,9 @@ def read_component_state(component: Any, ops: ComponentOps) -> Dict[str, Any]:
         state["fixed"] = bool(ops.is_fixed(component))
     except Exception:
         pass
+    if is_nested_component(state["name"]):
+        # 这个 fixed 是从当前打开的（顶层）装配体上下文读到的，不一定是它在所属子装配体里的状态
+        state["fixed_context"] = "top_level"
     try:
         data = _transform_array(component)
         state["xyz_mm"] = [v * 1000.0 for v in data[9:12]]
@@ -285,6 +302,13 @@ def set_component_state(sw: Any, asm: Any, ops: ComponentOps, component: str,
         raise ValueError("rot3x3 需要同时给 xyz_mm。")
     target = find_component_exact(asm, component)
     before = read_component_state(target, ops)
+
+    if xyz_mm is not None and is_nested_component(before["name"]):
+        # 子装配体里的组件设 Transform2 实际会移动整个顶层组件及其兄弟组件（issue #53），动 SW 之前就拒绝
+        top = top_level_name(before["name"])
+        raise RuntimeError(
+            f"组件 {before['name']} 在子装配体里，改位置会连带移动顶层组件 {top}。"
+            f"请把 assembly_path 指向该子装配体在它自己的上下文里改，或直接移动 {top}。")
 
     if xyz_mm is not None:
         if len(xyz_mm) != 3:

@@ -128,7 +128,17 @@ def test_failed_reversed_cut_reports_actual_com_direction(fake_ops, monkeypatch)
     monkeypatch.setattr(holes, "extrude_cut", lambda *args, **kwargs: None)
     with pytest.raises(holes.HoleFeatureCreationError) as error:
         holes.create_through_hole(FakeModel(), (0.0, 0.0), 0.006, reverse_direction=True)
-    assert error.value.diagnostics["direction_reversed"] is False
+    assert error.value.diagnostics["reverse_direction"] is True
+    assert error.value.diagnostics["featurecut_dir"] is False
+    assert "direction_reversed" not in error.value.diagnostics
+
+
+def test_failed_default_cut_reports_reverse_false_and_dir_true(fake_ops, monkeypatch):
+    monkeypatch.setattr(holes, "extrude_cut", lambda *args, **kwargs: None)
+    with pytest.raises(holes.HoleFeatureCreationError) as error:
+        holes.create_through_hole(FakeModel(), (0.0, 0.0), 0.006, reverse_direction=False)
+    assert error.value.diagnostics["reverse_direction"] is False
+    assert error.value.diagnostics["featurecut_dir"] is True
 
 
 def test_hole_pattern_preserves_explicit_positions(fake_ops) -> None:
@@ -171,7 +181,8 @@ def test_failed_through_cut_reports_state_without_retrying_or_changing_direction
     assert len(calls) == 1 and calls[0][0][2] == 0.0 and calls[0][1] == {"direction": True}
     assert error.value.code == "SW_HOLE_NOT_CREATED"
     assert error.value.diagnostics["state"] == "after_failed_cut"
-    assert error.value.diagnostics["direction_reversed"] is True
+    assert error.value.diagnostics["reverse_direction"] is False
+    assert error.value.diagnostics["featurecut_dir"] is True
     assert error.value.diagnostics["sketch_name"] == "Sketch_Front Plane"
     assert error.value.diagnostics["selection_count"] is None
     assert error.value.diagnostics["solid_body_count"] is None
