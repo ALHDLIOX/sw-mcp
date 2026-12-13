@@ -3612,7 +3612,7 @@ def _insert_imported_part(sw, asm, path, params):
 def solidworks_import_step_into_active(params: SolidWorksImportStepIntoActiveInput) -> str:
     """Import a STEP file into the active document without needing it saved: a part gets the STEP solids as imported features (optionally fused), an assembly gets a new part saved under output_dir and inserted as a component.
 
-    Turns off the import prompts for the read and restores them; the temporary STEP document is closed by full path only. Returns body count, volume and bounding box (mm) read back from the document next to the STEP's own values; on a mismatch the new features are removed. A part target is left unsaved.
+    Turns off the import prompts for the read and restores them; the temporary STEP document is closed by path, or by title only when that title is unique and differs from the target (never closes the target; reported if it cannot be closed). Returns body count, volume and bounding box (mm) read back from the document next to the STEP's own values; on a mismatch the new features are removed. A part target is left unsaved.
     """
 
     def op():

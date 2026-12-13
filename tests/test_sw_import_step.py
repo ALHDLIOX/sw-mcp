@@ -77,7 +77,7 @@ class Rig:
     def __init__(self, sw, step_bodies, *, temp_path="", fuse=None, resolve=None, reuse=False,
                  create_fails_at=None, create_scale=1.0, load_error=None, close_removes_all=False,
                  temp_type=1, state_path=None, at_end=True, save_as_fails=False, save_fails=False,
-                 remove_dir_error=None, keep_active=False):
+                 keep_active=False):
         self.sw, self.step_bodies = sw, step_bodies
         self.temp_path, self.reuse, self.temp_type = temp_path, reuse, temp_type
         self.create_fails_at, self.create_scale, self.load_error = create_fails_at, create_scale, load_error
@@ -96,21 +96,14 @@ class Rig:
             resolve_option=resolve or (lambda name, fb: ids.get(name, fb)),
             get_toggle=lambda sw, i: sw.prefs[i], set_toggle=self._set, get_int=lambda sw, i: sw.prefs[i],
             set_int=self._set, load_step=self._load, new_part=self._new_part, save_as=self._save_as,
-            save=self._save, close_by_path=self._close,
-            activate=self._activate, active_doc=lambda sw: sw.ActiveDoc, close_by_title=self._close_title,
+            save=self._save, close_by_name=self._close,
+            activate=self._activate, active_doc=lambda sw: sw.ActiveDoc,
             rollback_at_end=lambda m: at_end, state_path=lambda: self.state_path,
             copy_body=lambda b: b.Copy(),
             fuse=fuse or (lambda a, b: ([], 1)), create_feature=self._create, rebuild=self._rebuild,
             delete_feature=self._delete, feature_names=lambda m: [f.Name for f in m.features],
-            make_scratch_dir=lambda: "/scratch/x", remove_dir=self._remove_dir,
             remove_file=self.removed_files.append,
         )
-        self.remove_dir_error = remove_dir_error
-
-    def _remove_dir(self, path):
-        if self.remove_dir_error:
-            raise self.remove_dir_error
-        self.removed_dirs.append(path)
 
     def _activate(self, sw, model):
         self.activated.append(model)
@@ -120,10 +113,6 @@ class Rig:
     def _save(self, model):
         self.saved.append(model)
         return not self.save_fails
-
-    def _close_title(self, sw, title):
-        sw.closed_by.append("title:" + title)
-        sw.GetDocuments[:] = [d for d in sw.GetDocuments if d.title != title]
 
     def _set(self, sw, option_id, value):
         sw.pref_log.append((option_id, value))
@@ -148,20 +137,23 @@ class Rig:
         return self.new_part_doc
 
     def _save_as(self, model, path):
-        if self.save_as_fails and "step_" not in Path(path).name:
+        if self.save_as_fails:
             return False
         model.path = path
         model.title = Path(path).stem
         self.saved_as.append(path)
         return True
 
-    def _close(self, sw, path):
-        assert path and ("/" in path or "\\" in path), "只许按完整路径关闭"
-        sw.closed_by.append(path)
+    def _close(self, sw, name):
+        """和真机一样：按标题或完整路径关第一个匹配的文档；没路径的 STEP 文档按完整路径关不掉。"""
+        sw.closed_by.append(name)
         if self.close_removes_all:
             sw.GetDocuments[:] = []
             return
-        sw.GetDocuments[:] = [d for d in sw.GetDocuments if d.path != path]
+        for doc in sw.GetDocuments:
+            if name == doc.title or (doc.path and name == doc.path):
+                sw.GetDocuments.remove(doc)
+                break
 
     def _create(self, part, body):
         if self.create_fails_at is not None and len(part.features) == self.create_fails_at:
@@ -221,24 +213,26 @@ def test_part_import_keeps_bodies_and_compares_with_step(tmp_path):
     assert [b for b in part.bodies][0].volume_mm3 == 77  # 原有实体没动
 
 
-def test_unsaved_part_is_fine_and_temp_closed_by_full_path_only(tmp_path):
+def test_unsaved_part_is_fine_and_pathless_temp_closed_by_unique_title(tmp_path):
     part = part_with_body()  # 没有路径
     sw = FakeSw([part])
     rig = Rig(sw, two_bodies())
     result = run(rig, part, step_file(tmp_path))
     assert result["status"] == "ok" and result["temp_document_closed"] is True
-    # 临时文档先存到一次性目录拿路径，再按这条完整路径关；零件还在
-    assert rig.saved_as and sw.closed_by == rig.saved_as
-    assert sw.GetDocuments == [part] and rig.removed_dirs == ["/scratch/x"]
+    # 318 实测：LoadFile4 的 STEP 文档没有路径、按路径关不掉；标题唯一且与目标不同名才按标题关
+    assert sw.closed_by == ["P117"] and sw.GetDocuments == [part]
+    assert rig.saved_as == []  # 不再为了拿路径把临时文档另存
 
 
-def test_same_title_step_and_part_close_leaves_the_part(tmp_path):
+def test_same_title_step_and_part_never_closed_by_title(tmp_path):
     part = FakeDoc("P117", r"C:\w\P117.SLDPRT", 1, [])
     sw = FakeSw([part])
-    rig = Rig(sw, two_bodies(), temp_path="")  # STEP 文档标题也是 P117
+    rig = Rig(sw, two_bodies())  # STEP 文档没有路径，标题也是 P117
     result = run(rig, part, step_file(tmp_path))
-    assert result["status"] == "ok" and result["temp_document_closed"] is True
-    assert sw.GetDocuments == [part]  # 零件没被关
+    assert result["status"] == "ok" and result["temp_document_closed"] is False
+    assert "P117" not in sw.closed_by and sw.closed_by == [str(tmp_path / "model.step")]  # 只试 STEP 路径，关不掉
+    assert part in sw.GetDocuments  # 零件没被关
+    assert any("没有关掉" in w for w in result["warnings"])
 
 
 def test_close_that_also_closes_the_part_is_reported(tmp_path):
@@ -247,7 +241,7 @@ def test_close_that_also_closes_the_part_is_reported(tmp_path):
     rig = Rig(sw, two_bodies(), close_removes_all=True)
     result = run(rig, part, step_file(tmp_path))
     assert result["status"] == "ok" and result["temp_document_closed"] is False
-    assert any("多关" in w or "目标文档也被关掉" in w for w in result["warnings"])
+    assert any("零件也被关掉" in w for w in result["warnings"])
 
 
 def test_reused_step_document_is_not_closed(tmp_path):
@@ -384,7 +378,6 @@ def test_assembly_inside_step_is_refused_and_temp_closed(tmp_path):
     result = run(rig, part, step_file(tmp_path))
     assert result["status"] == "error" and result["stage"] == "load_step" and "装配" in result["message"]
     assert result["temp_document_closed"] is True and sw.GetDocuments == [part]
-    assert rig.saved_as[0].endswith(".sldasm")  # 临时文档是装配体，另存用 .sldasm
 
 
 def test_bad_inputs_touch_nothing(tmp_path):
@@ -589,7 +582,7 @@ def test_assembly_save_as_failure_closes_the_untitled_new_part(tmp_path):
     result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
     assert result["status"] == "error" and result["stage"] == "new_part"
     assert result["new_part_removed"] is True and sw.GetDocuments == [asm]
-    assert "title:Part1" in sw.closed_by  # 没路径的新零件才按（唯一的）标题关
+    assert "Part1" in sw.closed_by  # 没路径的新零件才按（唯一的）标题关
     assert rig.removed_files == []  # 没存出过文件，也就不删任何文件
 
 
@@ -599,7 +592,7 @@ def test_assembly_save_as_failure_with_ambiguous_title_says_so(tmp_path):
     result = run(rig, asm, step_file(tmp_path), output_dir=str(out_dir), insert=lambda p: pytest.fail("不该插入"))
     assert result["status"] == "error" and result["new_part_removed"] is False
     assert "Part1" in result["recovery"] and "手动关闭" in result["recovery"]
-    assert not any(c.startswith("title:") for c in sw.closed_by)
+    assert "Part1" not in sw.closed_by
 
 
 def test_assembly_refuses_name_of_an_already_open_document(tmp_path):
@@ -686,14 +679,6 @@ def test_rollback_bar_not_at_end_is_refused_and_unknown_is_noted(tmp_path):
     rig2 = Rig(FakeSw([part]), two_bodies(), at_end=None)
     ok = run(rig2, part, step_file(tmp_path))
     assert ok["status"] == "ok" and any("回退控制棒" in w for w in ok["warnings"])
-
-
-def test_scratch_dir_removal_failure_is_a_warning(tmp_path):
-    part = part_with_body()
-    sw = FakeSw([part])
-    rig = Rig(sw, two_bodies(), remove_dir_error=PermissionError("被占用"))
-    result = run(rig, part, step_file(tmp_path))
-    assert result["status"] == "ok" and any("/scratch/x" in w and "被占用" in w for w in result["warnings"])
 
 
 # ---- 选项状态文件和失败路径报告 -----------------------------------------------
@@ -784,7 +769,7 @@ def test_read_body_metrics_converts_units_and_rejects_bad_reads():
     assert metrics["bbox_min_mm"] == pytest.approx([1, 2, 3]) and metrics["bbox_max_mm"] == pytest.approx([4, 6, 8])
     broken = FakeBody()
     broken.GetMassProperties = lambda d: []
-    with pytest.raises(imp.ImportStepError):
+    with pytest.raises(imp.sb.StepBodiesError):
         imp.read_body_metrics(broken)
 
 
