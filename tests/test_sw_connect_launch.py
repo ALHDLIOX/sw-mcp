@@ -294,7 +294,7 @@ def test_cold_start_announces_launch_through_notifier(world_for, monkeypatch):
     messages = []
     monkeypatch.setattr(sw_connect, "launch_notifier", messages.append)
     sw_connect.connect_solidworks(wait_seconds=1)
-    assert len(messages) == 1 and "正在启动 SolidWorks" in messages[0] and "121" in messages[0]
+    assert len(messages) == 2 and "正在启动 SolidWorks" in messages[0] and "121" in messages[0] and messages[1] is None
     # 已有实例时不通知
     messages.clear()
     world.processes = {21920: 2024}
@@ -362,3 +362,40 @@ def test_busy_lock_during_cold_start_says_wait_not_kill(monkeypatch):
         server._lock_state["operation"] = None
     assert payload["holder"]["operation"].startswith("正在启动 SolidWorks")
     assert "不要结束进程" in payload["suggestion"] and "重启 SolidWorks" not in payload["suggestion"]
+
+
+def test_launch_announcement_is_cleared_after_success_and_failure(world_for, monkeypatch):
+    """@brief 冷启动结束（成功或失败）都通知 None，服务端据此恢复原来的 operation。"""
+    messages = []
+    monkeypatch.setattr(sw_connect, "launch_notifier", messages.append)
+    world_for(World(App(), register_after=0.0))
+    sw_connect.connect_solidworks(wait_seconds=1)
+    assert len(messages) == 2 and "正在启动" in messages[0] and messages[1] is None
+    messages.clear()
+    sw_connect._connection_state.application = None
+    world_for(World(App(), register_after=None), timeout="5")
+    with pytest.raises(sw_connect.SolidWorksConnectionError, match="SW_LAUNCH_TIMEOUT"):
+        sw_connect.connect_solidworks(wait_seconds=.01)
+    assert len(messages) == 2 and messages[1] is None
+
+
+def test_server_restores_previous_operation_after_cold_start():
+    """@brief 冷启动结束后恢复调用前的 operation，之后被对话框卡住时 recover 不会还说“正在冷启动”。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp-server"))
+    import server
+
+    server._lock_state["operation"] = "solidworks_connect（可能正在自动重启 SolidWorks，最长约 3 分钟）"
+    try:
+        server._note_solidworks_launch("正在启动 SolidWorks，最长约 125 秒")
+        assert server._lock_state["operation"].startswith("正在启动 SolidWorks")
+        server._note_solidworks_launch(None)
+        assert server._lock_state["operation"].startswith("solidworks_connect")
+        server._note_solidworks_launch(None)  # 重复结束通知不改状态
+        assert server._lock_state["operation"].startswith("solidworks_connect")
+        server._lock_state["operation"] = None
+        server._note_solidworks_launch("正在启动 SolidWorks，最长约 125 秒")
+        server._note_solidworks_launch(None)
+        assert server._lock_state["operation"] is None
+    finally:
+        server._lock_state["operation"] = None
+        server._launch_announce.update(active=False, saved=None)

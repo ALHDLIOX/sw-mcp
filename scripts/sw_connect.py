@@ -366,6 +366,25 @@ def _notify_launch(message):
             pass
 
 
+class _LaunchAnnouncement:
+    """冷启动期间的通知：send 发出提示，退出时（成功或失败）发 None 让服务端恢复原来的 operation。"""
+
+    def __init__(self):
+        self.sent = False
+
+    def __enter__(self):
+        return self
+
+    def send(self, message):
+        self.sent = True
+        _notify_launch(message)
+
+    def __exit__(self, *exc_info):
+        if self.sent:
+            _notify_launch(None)
+        return False
+
+
 # 这些失败发生在任何进程启动之前，退回 Dispatch 不会重复拉起。
 _NOTHING_STARTED_CODES = {"SW_LAUNCH_EXE_NOT_FOUND", "SW_RESTART_EXE_INVALID", "SW_RESTART_BREAKAWAY_DENIED"}
 
@@ -445,7 +464,7 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
         _connection_state.application = None
 
     # 启动和附着共享同一把互斥锁，避免多个 worker 同时拉起实例。
-    with _LaunchGuard():
+    with _LaunchGuard(), _LaunchAnnouncement() as announcement:
         before = solidworks_processes()
         try:
             sw = win32com_client.GetActiveObject(prog_id)
@@ -471,7 +490,7 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
                 if sw is None:
                     platform = _launch_platform(version)
                     start_timeout = sw_restart.start_timeout_seconds()
-                    _notify_launch(f"正在启动 SolidWorks，最长约 {int(start_timeout + float(wait_seconds))} 秒（加载中，请勿结束进程）")
+                    announcement.send(f"正在启动 SolidWorks，最长约 {int(start_timeout + float(wait_seconds))} 秒（加载中，请勿结束进程）")
                     launch_began = platform.clock()
                     sw, launch_method = _start_solidworks(prog_id, version, warnings, platform)
                     started = True

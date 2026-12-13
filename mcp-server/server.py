@@ -70,8 +70,22 @@ _automation_loaded = False
 LAUNCHING_PREFIX = "正在启动 SolidWorks"
 
 
-def _note_solidworks_launch(message: str) -> None:
-    """connect_solidworks 冷启动前写锁状态，让 solidworks_recover 看得出这不是卡死、别杀进程。"""
+_launch_announce: Dict[str, Any] = {"active": False, "saved": None}
+
+
+def _note_solidworks_launch(message: Optional[str]) -> None:
+    """connect_solidworks 冷启动前写锁状态，让 solidworks_recover 看得出这不是卡死、别杀进程。
+
+    传 None 表示冷启动（含就绪等待）结束，恢复启动前的 operation；否则同一次调用接下来在别处被卡住时，
+    recover 还会说“正在冷启动”。
+    """
+    if message is None:
+        if _launch_announce["active"]:
+            _lock_state["operation"] = _launch_announce["saved"]
+            _launch_announce.update(active=False, saved=None)
+        return
+    if not _launch_announce["active"]:
+        _launch_announce.update(active=True, saved=_lock_state["operation"])
     _lock_state["operation"] = message
 
 
