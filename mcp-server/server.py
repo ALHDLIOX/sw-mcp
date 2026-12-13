@@ -24,7 +24,11 @@ import platform
 import sys
 import threading
 import time
-from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import contextvars
+import functools
+import inspect
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
@@ -91,8 +95,21 @@ def _note_solidworks_launch(message: Optional[str]) -> None:
     _lock_state["operation"] = message
 
 
+_automation_load_lock = threading.Lock()
+
+
 def _load_automation_modules() -> None:
-    """Lazy-load COM modules so the health tool can start without pywin32/comtypes."""
+    """Lazy-load COM modules so the health tool can start without pywin32/comtypes。
+
+    recover / health_check 不拿 SW 锁就会调到这里，可能与持锁的工具并发，所以加载本身用独立锁串行。
+    """
+    if _automation_loaded:
+        return
+    with _automation_load_lock:
+        _load_automation_modules_locked()
+
+
+def _load_automation_modules_locked() -> None:
     global pythoncom, _automation_loaded
     if _automation_loaded:
         return
@@ -246,6 +263,139 @@ mcp = FastMCP(
 
 _sw_lock = threading.RLock()
 
+# ---------------------------------------------------------------------------
+# 工具执行线程池（issue #65）
+# ---------------------------------------------------------------------------
+# FastMCP 对非 async 工具直接在事件循环线程里调用，一个工具阻塞就挡住整个服务。
+# 这里在注册处统一把同步工具包成 async，函数体放进线程池：
+#   * SW 工具池：所有普通工具；SolidWorks 仍靠 _sw_lock 串行，后来者等锁超时后
+#     返回 SolidWorksBusyTimeout，不会无限排队。
+#   * 诊断池：只给 solidworks_recover / solidworks_health_check，保证它们不会排在
+#     被卡住的工具后面（SW 池线程可能全部在等锁或卡在 COM 调用里）。
+SW_TOOL_POOL_THREADS = 16
+DIAGNOSTIC_POOL_THREADS = 2
+DIAGNOSTIC_TOOLS = frozenset({"solidworks_recover", "solidworks_health_check"})
+
+
+def _pool_thread_init() -> None:
+    """池线程启动时各自初始化 COM 套间（STA）；COM 对象只在创建它的线程里用。"""
+    try:
+        com = pythoncom or importlib.import_module("pythoncom")
+        com.CoInitialize()
+    except Exception:
+        pass  # 非 Windows 或未装 pywin32：诊断工具自己会报缺依赖。
+
+
+_sw_tool_pool = ThreadPoolExecutor(
+    max_workers=SW_TOOL_POOL_THREADS, thread_name_prefix="sw-tool", initializer=_pool_thread_init)
+_diagnostic_pool = ThreadPoolExecutor(
+    max_workers=DIAGNOSTIC_POOL_THREADS, thread_name_prefix="sw-diag", initializer=_pool_thread_init)
+
+
+# 当前线程正在执行的工具：name（持锁时写进 _lock_state）、cancelled（请求被取消的 Event）、
+# queued_at（提交时刻，排队时间计入锁超时）。
+_tool_context = threading.local()
+
+
+class _ThreadStdout:
+    """按线程分派的 sys.stdout 代理。
+
+    ``contextlib.redirect_stdout`` 改的是进程全局 sys.stdout，多线程交错进出会把它永久留在
+    stderr（或把别的线程的输出误导走）。代理只对打了标记的线程转到 stderr，其余线程（含 stdio
+    传输读 ``sys.stdout.buffer`` 的事件循环线程）原样透传。
+    """
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+        self._local = threading.local()
+
+    def _target(self):
+        return sys.stderr if getattr(self._local, "depth", 0) else self._wrapped
+
+    def write(self, text):
+        return self._target().write(text)
+
+    def flush(self):
+        return self._target().flush()
+
+    def __getattr__(self, name):
+        return getattr(self._target(), name)
+
+
+@contextmanager
+def _stdout_to_stderr():
+    """当前线程内把 sys.stdout 改写到 stderr，避免 print 污染 stdio 协议；线程安全，可嵌套。"""
+    proxy = sys.stdout
+    if not isinstance(proxy, _ThreadStdout):
+        proxy = _ThreadStdout(sys.stdout)
+        sys.stdout = proxy
+    proxy._local.depth = getattr(proxy._local, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        proxy._local.depth -= 1
+
+
+def _offload_to_pool(fn, tool_name: str):
+    """把同步工具函数包成 async：主体在专用线程池里执行，事件循环不被占用。
+
+    functools.wraps 保留名字、签名、注解和 docstring，FastMCP 生成的 schema 与原来一致。
+    """
+    pool_of = _diagnostic_pool if tool_name in DIAGNOSTIC_TOOLS else _sw_tool_pool
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        cancelled = threading.Event()
+        queued_at = time.monotonic()
+
+        def call():
+            _tool_context.name = tool_name
+            _tool_context.cancelled = cancelled
+            _tool_context.queued_at = queued_at
+            try:
+                with _stdout_to_stderr():
+                    return fn(*args, **kwargs)
+            finally:
+                _tool_context.name = None
+                _tool_context.cancelled = None
+                _tool_context.queued_at = None
+
+        context = contextvars.copy_context()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(pool_of, context.run, call)
+        except asyncio.CancelledError:
+            # 线程里已经在等锁的函数停不下来；告诉它请求已取消，拿到锁后不要再执行。
+            cancelled.set()
+            raise
+
+    return wrapper
+
+
+def _install_threaded_tool_registration(app: FastMCP) -> None:
+    """包装 app.tool：非 async 的工具自动进线程池，已是 async 的保持不变。
+
+    装饰器仍返回原函数，直接调用 ``solidworks_xxx(params)`` 的同步用法（测试、脚本）不受影响。
+    """
+    original = app.tool
+
+    def tool(*dargs, **dkwargs):
+        register = original(*dargs, **dkwargs)
+
+        def apply(fn):
+            if inspect.iscoroutinefunction(fn):
+                register(fn)
+            else:
+                name = dkwargs.get("name") or (dargs[0] if dargs and isinstance(dargs[0], str) else fn.__name__)
+                register(_offload_to_pool(fn, name))
+            return fn
+
+        return apply
+
+    app.tool = tool
+
+
+_install_threaded_tool_registration(mcp)
+
 # 单个 SolidWorks 操作的持锁上限。超时意味着上一个操作被模态对话框阻塞，
 # 必须让出控制权给调用方，而不是让整个 server 永久挂起。
 DEFAULT_LOCK_TIMEOUT_SECONDS = 300.0
@@ -269,6 +419,7 @@ _lock_state: Dict[str, Any] = {
     "acquired_at": None,
     "thread": None,
     "operation": None,
+    "tool": None,  # 持锁的工具名（线程池包装登记），operation 没写时用它说明“谁占着”
 }
 
 
@@ -669,6 +820,11 @@ class SolidWorksHealthCheckInput(BaseInput):
 
     start_solidworks: bool = Field(default=False, description="Start/connect SolidWorks for a live COM check.")
     check_motion_type_library: bool = Field(default=True, description="Check for swmotionstudy.tlb availability.")
+    lock_timeout_seconds: float = Field(
+        default=3.0, gt=0.0, le=120.0,
+        description=("Only for start_solidworks: seconds to wait for the SolidWorks operation lock. If another "
+                     "operation holds it, return quickly with the holder instead of queueing."),
+    )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1799,6 +1955,67 @@ def _host_version_blocked(sw, capability_id: str) -> dict[str, Any] | None:
     }
 
 
+def _lock_suggestion(holder: Dict[str, Any]) -> str:
+    """锁被占用时给调用方的下一步建议：冷启动中不要杀进程，否则去关对话框。"""
+    if str(holder.get("operation") or "").startswith(LAUNCHING_PREFIX):
+        return "SolidWorks 正在冷启动加载，请等待它启动完成后重试，不要结束进程。"
+    return (
+        "检查 SolidWorks 主窗口是否有等待确认的对话框（模板选择/许可证/文件覆盖），"
+        "手动关闭后调用 solidworks_recover 复检；必要时重启 SolidWorks。"
+    )
+
+
+def _holder_label(holder: Dict[str, Any]) -> str:
+    """锁持有者的人话描述：优先 operation（连接/重启会写），其次工具名。"""
+    return str(holder.get("operation") or holder.get("tool") or "另一个操作")
+
+
+def _acquire_sw_lock(timeout_seconds: float) -> bool:
+    """带超时抢 SW 操作锁；成功后登记持有者信息。"""
+    if not _sw_lock.acquire(timeout=timeout_seconds):
+        return False
+    # 一次 update，不拿锁的 recover / health_check 不会读到写了一半的状态。
+    _lock_state.update({
+        "acquired_at": time.time(),
+        "thread": threading.current_thread().name,
+        "operation": None,
+        "tool": getattr(_tool_context, "name", None),
+    })
+    return True
+
+
+def _release_sw_lock() -> None:
+    _lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
+    _sw_lock.release()
+
+
+def _finish_payload(payload: Dict[str, Any], response_format: ResponseFormat) -> str:
+    """工具结果统一收尾：归一化、发布产物引用、按格式序列化。"""
+    payload = normalize_tool_payload(payload)
+    if payload.get("status") not in {"error", "failed", "fail", "blocked"}:
+        refs = _artifact_access().publish(payload)
+        if refs:
+            payload["artifact_refs"] = refs
+    return _result(payload, response_format)
+
+
+def _run_unlocked(operation, response_format: ResponseFormat, load_automation: bool = False):
+    """
+    不拿 SW 锁运行诊断类操作（recover / health_check 的外层）。
+
+    COM 探活等需要串行的步骤由 operation 内部自己试锁；这里只负责 COM 套间、stdout 和统一收尾。
+    """
+    try:
+        if load_automation:
+            _load_automation_modules()
+        _coinitialize()
+        with _stdout_to_stderr():
+            payload = operation()
+        return _finish_payload(payload, response_format)
+    except Exception as exc:
+        return _tool_error(exc, response_format)
+
+
 def _run_locked(operation, response_format: ResponseFormat, load_automation: bool = True,
                 timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS):
     """
@@ -1808,47 +2025,60 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
     时 COM 调用会永久阻塞，若无超时的锁会让整个 MCP server 变成砖头——所有后
     续调用都排队等一个永远不会释放的锁。超时后返回结构化错误并提示调用
     solidworks_recover。
+
+    工具在线程池里并发进入这里；锁保证同一时刻只有一个线程碰 SolidWorks，拿到锁的线程
+    各自 CoInitialize（STA），只用本线程的连接缓存，COM 对象不跨线程。
     """
-    if not _sw_lock.acquire(timeout=timeout_seconds):
+    # 在线程池里排队的时间也算进锁超时。
+    # 嵌套调用（同线程已在 _run_locked 里）只有最外层按排队时间扣减、检查取消、清缓存。
+    depth = getattr(_tool_context, "depth", 0)
+    outermost = depth == 0
+    queued_at = getattr(_tool_context, "queued_at", None) if outermost else None
+    remaining = timeout_seconds if queued_at is None else timeout_seconds - (time.monotonic() - queued_at)
+    # 剩余时间用完时仍非阻塞试一次：锁正好空着就不该报超时。
+    if not _acquire_sw_lock(max(remaining, 0.0)):
+        holder = dict(_lock_state)
         payload = {
             "status": "error",
             "error_type": "SolidWorksBusyTimeout",
             "message": (
-                f"等待 SolidWorks 操作锁超过 {timeout_seconds:.0f} 秒仍未获得。"
+                f"等待 SolidWorks 操作锁超过 {timeout_seconds:.0f} 秒仍未获得（含线程池排队时间）。"
                 f"上一个操作可能被模态对话框阻塞。"
             ),
-            "holder": dict(_lock_state),
-            "suggestion": (
-                "SolidWorks 正在冷启动加载，请等待它启动完成后重试，不要结束进程。"
-                if str(_lock_state.get("operation") or "").startswith(LAUNCHING_PREFIX) else
-                "检查 SolidWorks 主窗口是否有等待确认的对话框（模板选择/许可证/文件覆盖），"
-                "手动关闭后调用 solidworks_recover 复检；必要时重启 SolidWorks。"
-            ),
+            "holder": holder,
+            "suggestion": _lock_suggestion(holder),
         }
         return _result(payload, response_format)
 
-    _lock_state["acquired_at"] = time.time()
-    _lock_state["thread"] = threading.current_thread().name
-    _lock_state["operation"] = None
+    _tool_context.depth = depth + 1
     try:
+        cancelled = getattr(_tool_context, "cancelled", None) if outermost else None
+        if cancelled is not None and cancelled.is_set():
+            # 客户端已取消这次请求（多半是超时后重试了）；不能在锁释放后静默再执行一遍。
+            return _result({
+                "status": "error",
+                "error_type": "Cancelled",
+                "message": "请求已被客户端取消，拿到 SolidWorks 锁后未执行任何操作。",
+            }, response_format)
         if load_automation:
             _load_automation_modules()
         _coinitialize()
-        with redirect_stdout(sys.stderr):
+        with _stdout_to_stderr():
             payload = operation()
-        payload = normalize_tool_payload(payload)
-        if payload.get("status") not in {"error", "failed", "fail", "blocked"}:
-            refs = _artifact_access().publish(payload)
-            if refs:
-                payload["artifact_refs"] = refs
-        return _result(payload, response_format)
+        return _finish_payload(payload, response_format)
     except Exception as exc:
         return _tool_error(exc, response_format)
     finally:
-        _lock_state["acquired_at"] = None
-        _lock_state["thread"] = None
-        _lock_state["operation"] = None
-        _sw_lock.release()
+        # 草图选择缓存按线程隔离且只在一次工具调用内有效：在持锁线程里释放锁之前清掉，
+        # 避免 ISketch 引用留在池线程里，也不会跨线程释放 COM 对象。
+        _tool_context.depth = depth
+        clear_cache = globals().get("clear_sketch_selection_cache") if outermost else None
+        if clear_cache is not None:
+            try:
+                clear_cache()
+            except Exception:
+                pass
+        _release_sw_lock()
 
 
 @mcp.tool(
@@ -2441,23 +2671,34 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
         elif params.check_motion_type_library:
             checks["motion_type_library"] = None
             checks["motion_type_library_ready"] = False
+        live_busy = None
         if params.start_solidworks and not missing:
-            _load_automation_modules()
-            (sw, model), auto_restart = _connect_with_auto_restart(wait_seconds=1)
-            if auto_restart:
-                checks["auto_restart"] = auto_restart
-            checks["solidworks_revision"] = get_com_member(sw, "RevisionNumber")
-            checks["active_document"] = _model_summary(model) if model else None
-            try:
-                process_id = get_com_member(sw, "GetProcessID")
-                checks["documents"] = {
-                    "open_total": len(get_com_member(sw, "GetDocuments") or ()),
-                    "top_level": count_top_level_documents(sw),
-                    "budget": document_budget(),
-                }
-                checks["process_memory_mb"] = _process_private_mb(process_id)
-            except Exception as error:
-                checks["resource_status_error"] = str(error)
+            # 只有在线连接需要串行；依赖和注册检查不拿锁，SW 被占用时也能照常返回。
+            if not _acquire_sw_lock(params.lock_timeout_seconds):
+                live_busy = dict(_lock_state)
+                checks["live_check"] = "skipped_busy"
+                checks["holder"] = live_busy
+            else:
+                try:
+                    _load_automation_modules()
+                    _coinitialize()
+                    (sw, model), auto_restart = _connect_with_auto_restart(wait_seconds=1)
+                    if auto_restart:
+                        checks["auto_restart"] = auto_restart
+                    checks["solidworks_revision"] = get_com_member(sw, "RevisionNumber")
+                    checks["active_document"] = _model_summary(model) if model else None
+                    try:
+                        process_id = get_com_member(sw, "GetProcessID")
+                        checks["documents"] = {
+                            "open_total": len(get_com_member(sw, "GetDocuments") or ()),
+                            "top_level": count_top_level_documents(sw),
+                            "budget": document_budget(),
+                        }
+                        checks["process_memory_mb"] = _process_private_mb(process_id)
+                    except Exception as error:
+                        checks["resource_status_error"] = str(error)
+                finally:
+                    _release_sw_lock()
         issues = []
         if checks["missing_com_dependencies"]:
             issues.append("Missing Python COM dependencies.")
@@ -2467,13 +2708,16 @@ def solidworks_health_check(params: SolidWorksHealthCheckInput = SolidWorksHealt
             issues.append("Motion Study type library was not found; rotary motor tools may fail.")
         if checks.get("auto_restart"):
             issues.append(checks["auto_restart"]["message"])
+        if live_busy is not None:
+            issues.append(f"SW 正被 {_holder_label(live_busy)} 占用，已跳过在线连接检查。"
+                          + _lock_suggestion(live_busy))
         return {
             "status": "ok" if not issues else "warning",
             "checks": checks,
             "issues": issues,
         }
 
-    return _run_locked(op, params.response_format, load_automation=False)
+    return _run_unlocked(op, params.response_format)
 
 
 def _enumerate_solidworks_windows():
@@ -2533,16 +2777,18 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
     """Diagnose a blocked SolidWorks session and optionally dismiss blocking modal dialogs."""
 
     def op():
+        snapshot = dict(_lock_state)  # 不拿锁读一份快照，避免前后两次读取不一致
         probe: Dict[str, Any] = {
             "lock": {
-                "acquired_at": _lock_state["acquired_at"],
+                "acquired_at": snapshot["acquired_at"],
                 "held_seconds": (
-                    round(time.time() - _lock_state["acquired_at"], 1)
-                    if _lock_state["acquired_at"]
+                    round(time.time() - snapshot["acquired_at"], 1)
+                    if snapshot["acquired_at"]
                     else None
                 ),
-                "thread": _lock_state["thread"],
-                "operation": _lock_state["operation"],
+                "thread": snapshot["thread"],
+                "operation": snapshot["operation"],
+                "tool": snapshot.get("tool"),
             },
             "server_alive": True,
         }
@@ -2571,12 +2817,14 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                         probe["dismiss_error"] = f"{dialog['title']}: {exc}"
         probe["dismissed_dialogs"] = dismissed
 
-        # 探测 COM 是否恢复响应。
+        # 探测 COM 是否恢复响应。只有这一步需要串行，用 probe_timeout_seconds 试锁；
+        # 上面的锁状态、窗口枚举、关对话框都不拿锁，所以 SW 真卡死时也能给出诊断。
         com_status = "not_checked"
         com_detail = None
+        holder = None
         try:
             if not missing_com_dependencies():
-                if _sw_lock.acquire(timeout=params.probe_timeout_seconds):
+                if _acquire_sw_lock(params.probe_timeout_seconds):
                     try:
                         _load_automation_modules()
                         _coinitialize()
@@ -2587,9 +2835,10 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                         }
                         com_status = "responsive"
                     finally:
-                        _sw_lock.release()
+                        _release_sw_lock()
                 else:
                     com_status = "locked"
+                    holder = dict(_lock_state)
                     com_detail = "操作锁仍被占用，说明上一个操作尚未返回。"
         except Exception as exc:
             com_status = "error"
@@ -2599,8 +2848,8 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
 
         if com_status == "responsive":
             next_step = "会话正常，可以继续调用建模工具。"
-        elif com_status == "locked" and str(_lock_state.get("operation") or "").startswith(LAUNCHING_PREFIX):
-            next_step = f"{_lock_state['operation']}。请等它启动完成后重试，不要结束进程。"
+        elif com_status == "locked" and str(holder.get("operation") or "").startswith(LAUNCHING_PREFIX):
+            next_step = f"{holder['operation']}。请等它启动完成后重试，不要结束进程。"
         elif com_status == "locked":
             next_step = (
                 "会话仍被占用。请切到 SolidWorks 窗口手动关闭对话框；若窗口无响应，"
@@ -2609,14 +2858,18 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
         else:
             next_step = "COM 未恢复，建议重启 SolidWorks 后重新连接。"
 
-        return {
+        result = {
             "status": com_status,
             "probe": probe,
             "next_step": next_step,
         }
+        if com_status == "locked":
+            # 被占用时把“谁占着、有哪些对话框”放在顶层，调用方不用翻 probe。
+            result["holder"] = holder
+            result["dialogs"] = list(dialogs)
+        return result
 
-    return _run_locked(op, params.response_format, load_automation=False,
-                       timeout_seconds=params.probe_timeout_seconds)
+    return _run_unlocked(op, params.response_format)
 
 
 @mcp.tool(

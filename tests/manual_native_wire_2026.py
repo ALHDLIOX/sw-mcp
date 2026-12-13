@@ -1,6 +1,7 @@
 """@brief 通过真实 MCP 注册工具验收 SW2026，只操作本轮创建的独立实例及文件。"""
 from __future__ import annotations
 import hashlib
+import asyncio
 import json
 import math
 import os
@@ -60,7 +61,7 @@ def reopen(model, path):
 def call(name, params, expected="ok"):
     """@brief 走宿主持锁入口，保留原生子进程和结果归一化的真实执行。"""
     print("CALL " + name, flush=True)
-    result = json.loads(server.mcp._tool_manager._tools[name].fn(params))
+    result = json.loads(asyncio.run(server.mcp._tool_manager._tools[name].fn(params)))
     report["cases"].append({"tool": name, "result": result})
     (OUTPUT / "progress.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     assert result.get("status") == expected, result
