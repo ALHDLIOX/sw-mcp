@@ -246,6 +246,14 @@ def build_section_views(
         if "scale" in section and not math.isclose(actual, section["scale"], rel_tol=1e-6):
             raise RuntimeError(f"剖视 {section['label']} 比例回读 {actual}")
         pos = [float(v) * 1000 for v in get(view, "Position")[:2]]
+        want = section["positionMm"]
+        if max(abs(pos[0] - want[0]), abs(pos[1] - want[1])) > 1.0:
+            # 12-16 真机：剖视与父视图对齐，SolidWorks 会把位置挪回对齐线上，可能压住别的视图。
+            line = "同一高度（y 与父视图相同）" if section["cut"]["orientation"] == "vertical" else "同一列（x 与父视图相同）"
+            raise RuntimeError(
+                f"剖视 {section['label']} 被 SolidWorks 按对齐关系放到 ({pos[0]:.1f}, {pos[1]:.1f}) mm，"
+                f"不是配方的 ({want[0]:g}, {want[1]:g})；{section['cut']['orientation']} 切线的剖视要放在父视图 {line}"
+            )
         drawing.ClearSelection2(True)
         views[name] = view
         results.append(

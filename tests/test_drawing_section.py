@@ -272,3 +272,13 @@ def types_ns(**kw):
     import types
 
     return types.SimpleNamespace(**kw)
+
+
+def test_section_moved_by_alignment_is_reported():
+    """12-16 真机：对齐的剖视被 SolidWorks 挪回父视图同高处时要报错，不能悄悄压住别的视图。"""
+    with pytest.raises(RuntimeError, match="对齐"):
+        build_section_views(
+            FakeDrawing(), {"Front": FakeView("Front", [180, 187], 2.0)}, _recipe(), BOUNDS,
+            create_cut_line=lambda *a: None,
+            create_section_view=lambda d, label, pos, flip: FakeView("r", [pos[0], pos[1] - 80], 2.0),
+        )
