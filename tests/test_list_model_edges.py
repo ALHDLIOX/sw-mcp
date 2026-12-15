@@ -229,3 +229,11 @@ def test_long_edge_with_negated_param_range_is_kept():
     assert [e["index"] for e in out["edges"]] == [0]
     bounds = ses._edge_bounds_mm(edge)
     assert bounds[0] < -299 and bounds[3] > 299 and bounds[1] > 190 and bounds[4] < 210
+
+
+def test_list_output_carries_length_and_mid_sources():
+    # #83：list_edges 的每条边要带 length_source / mid_point_source，调用方才能分出弦长近似
+    out = ses.list_model_edges(FakeModel(plate_edges()), include_convexity=False)
+    for edge in out["edges"]:
+        assert "length_source" in edge and "mid_point_source" in edge
+    assert out["edges"][0]["mid_point_source"] in ("curve", "chord")
