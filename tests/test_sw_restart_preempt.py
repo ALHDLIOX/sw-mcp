@@ -182,17 +182,9 @@ def test_preempt_refused_unless_holder_is_read_only(world, tool):
         server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
 
 
-@pytest.mark.parametrize("tool", ["solidworks_review_active"])
-def test_review_active_writes_preview_so_is_not_preemptable(world, tool):
-    h = StuckHolder(tool).start()
-    try:
-        assert call(confirm=True, force=True, lock_timeout_seconds=0.05)["error_code"] == "SW_RESTART_HOLDER_IS_WRITE"
-    finally:
-        h.stop()
-
-
 @pytest.mark.parametrize("tool", ["solidworks_list_edges", "solidworks_inspect_features", "solidworks_mass_properties",
-                                  "solidworks_interference_check", "solidworks_connect"])
+                                  "solidworks_interference_check", "solidworks_connect", "solidworks_review_active",
+                                  "solidworks_review_drawing"])
 def test_preempt_allowed_for_read_only_holders(world, tool):
     h = StuckHolder(tool)
     world.kill_hook.append(h)

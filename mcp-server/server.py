@@ -2616,7 +2616,12 @@ def _restart_lock_timeout() -> float:
 # 保存、导出、关闭并保存、改单位等都可能在写盘，被杀会留下残缺文件或丢掉正在写的内容。
 # solidworks_connect 在 policy 里算写（可能拉起实例），但没有冷启动标记的 connect 只是连接/探活，
 # 不写文档，卡在这里正是抢占要救的场景，所以单独放行；冷启动的 connect 由 LAUNCHING_PREFIX 挡住。
-_PREEMPT_EXTRA_ALLOWED_TOOLS = frozenset({"solidworks_connect"})
+# solidworks_review_active / solidworks_review_drawing 同样单独放行：policy 里算写，是因为会落盘预览 BMP 和报告，
+# 但代码路径（scripts/sw_review.py 的 run_review、drawing_review 的 review_drawing_artifacts 和
+# inspect_drawing_structure）没有对模型文档调 Save/Save3/SaveAs/CloseDoc，只做 ForceRebuild3、缩放、
+# 切视图、SaveBMP 和写 output 目录里的报告；review_drawing 以只读方式打开工程图。它们被杀不丢用户数据，
+# 又是长时间截图/重建里最容易卡死的操作，正是抢占要救的场景。
+_PREEMPT_EXTRA_ALLOWED_TOOLS = frozenset({"solidworks_connect", "solidworks_review_active", "solidworks_review_drawing"})
 
 
 def _holder_preemptable(tool: str) -> bool:
