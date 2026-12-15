@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from scripts import sw_documents
+from scripts.sw_com_errors import ReadGuard
 from scripts.sw_component_state import _member, _opt_member
 
 SW_PART = 1
@@ -311,6 +312,10 @@ def read_features_and_sketches(model: Any, include: List[str], max_features: int
             features.append(entry)
         if want_sketches and is_sketch:
             sketches.append(_describe_sketch(feature, feature_type, parents, ops))
+    # SolidWorks 中途没了时 _opt_member 返回 None，遍历会像正常结束一样停下，这里再探一次
+    guard = ReadGuard(lambda: _member(model, "FirstFeature"))
+    guard.scanned = scanned
+    guard.check()
     result: Dict[str, Any] = {"scanned_features": scanned, "truncated": truncated}
     if want_features:
         result["features"] = features
