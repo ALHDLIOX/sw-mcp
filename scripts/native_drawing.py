@@ -93,15 +93,16 @@ def _note(drawing, get, text, position_mm, height_mm=3.0, view=None, entity=None
 
 
 def _move_leader_arrow(note, get, sheet_mm):
-    """把指引线箭头挪到实体上离目标最近的点，返回读回的箭头图纸坐标（mm）。
+    """把指引线箭头挪到实体上离目标最近的点（图纸 mm），返回该点。
 
-    12-16 真机（SW 2024）：SelectEntity(边) 后的箭头落在边的起点，看着像指向角点。
+    12-16 真机（SW 2024）：SelectEntity(边) 后箭头落在边的起点，看着像指向角点；
+    SetLeaderAttachmentPointAtIndex 按图纸米制坐标挪过去，PDF 上位置正确。
+    紧接着的 GetLeaderPointsAtIndex 还是旧坐标（要重建后才刷新），所以不拿它做回读。
     """
     annotation = get(note, "GetAnnotation")
     if not annotation.SetLeaderAttachmentPointAtIndex(0, sheet_mm[0] / 1000, sheet_mm[1] / 1000, 0):
         raise RuntimeError("指引线箭头移动失败（SetLeaderAttachmentPointAtIndex）")
-    points = list(annotation.GetLeaderPointsAtIndex(0) or [])
-    return [[round(points[i] * 1000, 3), round(points[i + 1] * 1000, 3)] for i in range(0, len(points) - 2, 3)]
+    return [round(v, 3) for v in sheet_mm]
 
 
 def _simple_sheet(drawing, recipe, get):

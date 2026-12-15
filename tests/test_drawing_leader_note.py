@@ -192,6 +192,10 @@ class FakeAnnotation:
     def SetLeader3(self, *args):
         self.leader = args
 
+    def SetLeaderAttachmentPointAtIndex(self, index, x, y, z):
+        self.arrow = (index, x, y, z)
+        return True
+
     def GetTextFormat(self, _):
         return FakeFormat()
 
@@ -256,7 +260,10 @@ def test_leader_note_attaches_to_nearest_entity_in_section_view():
     note = drawing.notes[0]
     assert note.annotation.leader[0] == 1 and note.annotation.position == pytest.approx((0.34, 0.21))
     assert out == [{"text": "V 槽 90°，槽底平台宽 3.58",
-                    "attached": {"view": "Section_B", "type": "vertex", "sheet_mm": [320.0, 193.0], "distance_mm": 0.0}}]
+                    "attached": {"view": "Section_B", "type": "vertex", "sheet_mm": [320.0, 193.0], "distance_mm": 0.0},
+                    "arrow_sheet_mm": [320.0, 193.0]}]
+    # 12-16 真机：箭头要挪到实体上的目标点（图纸米制），否则落在边的起点。
+    assert note.annotation.arrow == pytest.approx((0, 0.32, 0.193, 0))
 
 
 def test_leader_note_projection_failure_raises_with_candidates_and_creates_nothing():
