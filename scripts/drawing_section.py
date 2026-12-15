@@ -20,6 +20,8 @@ VIEW_AXES = {
 AXIS_NAMES = "XYZ"
 # 剖切线可落在 Front / Top / Right 上；Isometric 没有正交的剖切线。
 SECTION_PARENTS = tuple(VIEW_AXES)
+CUT_OVERSHOOT_MM = 4.0  # 切线两端伸出轮廓的图纸距离
+BOUNDS_TOLERANCE_MM = 0.5
 DIRECTIONS = {"vertical": ("left", "right"), "horizontal": ("up", "down")}
 
 
@@ -48,7 +50,8 @@ def project_point(view_name, point_mm, bounds, view_center_mm, scale):
 def cut_geometry(section, parent_name, bounds, view_center_mm, scale):
     """校验切线并算出它在父视图上的图纸端点。
 
-    返回 {"axis", "model_axis", "start_mm", "end_mm"}（端点为图纸坐标，贯穿整个模型轮廓）。
+    返回 {"axis", "model_axis", "start_mm", "end_mm"}：端点为图纸绝对坐标（mm），
+    贯穿模型轮廓并两端各伸出 CUT_OVERSHOOT_MM；竖线 start 在下、横线 start 在左。
     切线位置落在模型范围外时抛 ValueError，信息带模型范围。
     """
     if parent_name not in VIEW_AXES:
@@ -72,6 +75,16 @@ def cut_geometry(section, parent_name, bounds, view_center_mm, scale):
         point[axis] = pos
         point[o_axis] = value
         ends.append(project_point(parent_name, point, bounds, view_center_mm, scale))
+    # 统一走向：竖线从下到上、横线从左到右，剖视方向才与父视图无关。
+    ends.sort(key=lambda p: p[1] if orient == "vertical" else p[0])
+    # 两端各伸出包围盒一点，保证切线完全穿过视图轮廓。
+    d = [ends[1][0] - ends[0][0], ends[1][1] - ends[0][1]]
+    n = math.hypot(*d) or 1.0
+    u = [d[0] / n, d[1] / n]
+    ends = [
+        [ends[0][0] - u[0] * CUT_OVERSHOOT_MM, ends[0][1] - u[1] * CUT_OVERSHOOT_MM],
+        [ends[1][0] + u[0] * CUT_OVERSHOOT_MM, ends[1][1] + u[1] * CUT_OVERSHOOT_MM],
+    ]
     return {
         "axis": orient,
         "model_axis": AXIS_NAMES[axis],
@@ -81,17 +94,28 @@ def cut_geometry(section, parent_name, bounds, view_center_mm, scale):
 
 
 def resolve_bounds(recipe, model, read_bounds=None):
-    """取模型包围盒：配方 modelBoundsMm 优先，否则从模型读，并提前校验所有切线。"""
+    """取模型包围盒并提前校验所有切线。
+
+    始终用实测包围盒（对中和校验都用它）；配方 modelBoundsMm 只做核对，
+    与实测相差超过 BOUNDS_TOLERANCE_MM 就报错，避免视图对中被近似值带偏。
+    """
+    bounds = (read_bounds or default_read_bounds)(model)
     given = recipe.get("modelBoundsMm")
-    bounds = [given["min"], given["max"]] if given else (read_bounds or default_read_bounds)(model)
+    if given:
+        diffs = [abs(a - b) for a, b in zip([*given["min"], *given["max"]], [*bounds[0], *bounds[1]])]
+        if max(diffs) > BOUNDS_TOLERANCE_MM:
+            raise ValueError(
+                f"modelBoundsMm 与零件实际包围盒不符（实测 {_bounds_text(*bounds)}）"
+            )
     for section in recipe.get("section_views", []):
         cut_geometry(section, section["parent"], bounds, [0, 0], 1.0)
     return bounds
 
 
 def default_create_cut_line(drawing, parent_view, start_mm, end_mm):
-    """在父视图里画切线并选中它。真机待验证：激活视图后草图坐标系是否为
-    “相对视图中心的图纸米”，以及 CreateLine 返回对象的 Select4 签名。"""
+    """在父视图里画切线并选中它。start_mm/end_mm 是图纸绝对坐标（mm），直接换成米传入。
+    真机待验证：激活视图后草图坐标系是图纸绝对坐标，还是视图空间（要除以视图比例）；
+    前后两次 InsertSketch(True) 是否会把草图状态切反；Select4 的签名。"""
     from .sw_connect import get_com_member as get
 
     drawing.ActivateView(parent_view.Name)

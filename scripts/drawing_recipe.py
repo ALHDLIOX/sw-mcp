@@ -7,8 +7,9 @@ import json
 import math
 from pathlib import Path
 
-from .drawing_section import DIRECTIONS
 from jsonschema import Draft202012Validator, ValidationError
+
+from .drawing_section import DIRECTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = (

@@ -43,8 +43,8 @@ def _section(**over):
 def test_cut_geometry_vertical_front_spans_outline():
     cut = cut_geometry(_section(), "Front", BOUNDS, [100, 50], 2.0)
     assert cut["model_axis"] == "X"
-    assert cut["start_mm"] == pytest.approx([110, 50 - 13])
-    assert cut["end_mm"] == pytest.approx([110, 50 + 13])
+    assert cut["start_mm"] == pytest.approx([110, 50 - 13 - 4])
+    assert cut["end_mm"] == pytest.approx([110, 50 + 13 + 4])
 
 
 def test_cut_geometry_horizontal_top_uses_z():
@@ -129,7 +129,7 @@ def test_build_section_views_with_fake_com():
         drawing, views, recipe, BOUNDS, create_cut_line=cut_line, create_section_view=section_view
     )
     assert lines[0][0] == "Front"
-    assert lines[0][1] == pytest.approx([180 + 2 * 5, 187 - 13])
+    assert lines[0][1] == pytest.approx([180 + 2 * 5, 187 - 13 - 4])
     assert out[0]["name"] == "Section_B" and "Section_B" in views
     assert out[0]["view_scale"] == 1.0 and out[0]["view_position_mm"] == pytest.approx([300, 187])
 
@@ -159,3 +159,43 @@ def test_resolve_bounds_checks_cuts_before_drawing_exists():
         resolve_bounds(recipe, None, read_bounds=lambda m: [[-20, 0, 0], [20, 13, 40]])
     ok = _recipe()
     assert resolve_bounds(ok, None, read_bounds=lambda m: [[-20, 0, 0], [20, 13, 40]]) == [[-20, 0, 0], [20, 13, 40]]
+
+
+@pytest.mark.parametrize(
+    "parent, orient, direction",
+    [
+        ("Front", "vertical", "right"),
+        ("Top", "vertical", "right"),
+        ("Right", "horizontal", "down"),
+        ("Front", "horizontal", "down"),
+    ],
+)
+def test_cut_runs_same_way_on_every_parent(parent, orient, direction):
+    """同一种 orientation 的切线走向与父视图无关，翻转位只由 direction 决定。"""
+    section = _section(parent=parent, cut={"orientation": orient, "positionMm": 5 if orient == "vertical" and parent != "Right" else 10}, direction=direction)
+    if parent == "Right" and orient == "horizontal":
+        section["cut"]["positionMm"] = 5  # Y
+    cut = cut_geometry(section, parent, BOUNDS, [100, 50], 2.0)
+    if orient == "vertical":
+        assert cut["start_mm"][1] < cut["end_mm"][1]
+    else:
+        assert cut["start_mm"][0] < cut["end_mm"][0]
+    flips = []
+    build_section_views(
+        FakeDrawing(), {parent: FakeView(parent, [180, 187], 2.0)},
+        {"section_views": [section]}, BOUNDS,
+        create_cut_line=lambda *a: None,
+        create_section_view=lambda d, label, pos, flip: flips.append(flip) or FakeView("r", pos, 2.0),
+    )
+    assert flips == [False]  # right / down 为默认方向
+
+
+def test_overshoot_and_bounds_crosscheck():
+    cut = cut_geometry(_section(), "Front", BOUNDS, [100, 50], 2.0)
+    assert cut["end_mm"][1] - cut["start_mm"][1] == pytest.approx(26 + 8)
+    near = _recipe()
+    near["modelBoundsMm"] = {"min": [-20, 0, 0], "max": [20, 13, 40.2]}
+    assert resolve_bounds(near, None, read_bounds=lambda m: [[-20, 0, 0], [20, 13, 40]]) == [[-20, 0, 0], [20, 13, 40]]
+    near["modelBoundsMm"]["max"][2] = 45
+    with pytest.raises(ValueError, match="实际包围盒"):
+        resolve_bounds(near, None, read_bounds=lambda m: [[-20, 0, 0], [20, 13, 40]])
