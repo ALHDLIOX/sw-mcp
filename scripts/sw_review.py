@@ -16,9 +16,11 @@ from pathlib import Path
 try:
     from .sw_connect import connect_solidworks, get_com_member, open_document
     from .sw_preflight import import_com_dependencies
+    from .sw_review_budget import ReviewBudget, plan_degradation, DEFAULT_PREVIEW_SIZE
 except ImportError:
     from sw_connect import connect_solidworks, get_com_member, open_document
     from sw_preflight import import_com_dependencies
+    from sw_review_budget import ReviewBudget, plan_degradation, DEFAULT_PREVIEW_SIZE
 
 
 pythoncom, _win32com, VARIANT = import_com_dependencies()
@@ -610,7 +612,8 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
     return str(output_path)
 
 
-def save_review_previews(model, output_dir, basename="review", views=None):
+def save_review_previews(model, output_dir, basename="review", views=None, size=DEFAULT_PREVIEW_SIZE,
+                         budget=None):
     """
     导出多视角预览图。
 
@@ -619,16 +622,44 @@ def save_review_previews(model, output_dir, basename="review", views=None):
         output_dir: 输出目录
         basename: 文件名前缀
         views: 视图列表，默认导出等轴测、前视、俯视、右视
+        size: 预览分辨率 (宽, 高)
+        budget: 可选 ReviewBudget，每张图之前检查是否到时或被取消
 
     返回:
-        预览图路径列表
+        预览图路径列表（被跳过的视图不在其中）
     """
     views = views or ("isometric", "front", "top", "right")
     output_dir = _expand_path(output_dir)
-    return [
-        save_preview(model, output_dir / f"{basename}_{view}.bmp", view)
-        for view in views
-    ]
+    paths = []
+    for view in views:
+        step = f"preview:{view}"
+        if budget is not None and not budget.should_run(step):
+            continue
+        paths.append(save_preview(model, output_dir / f"{basename}_{view}.bmp", view,
+                                  width=size[0], height=size[1]))
+        if budget is not None:
+            budget.done(step)
+    return paths
+
+
+def count_review_entities(model):
+    """
+    读实体数，用于判断是不是大件（只读计数，很便宜）。
+
+    返回:
+        (数量, 种类)：零件为 ("bodies")，装配体为 ("components")；读不到返回 (None, None)。
+    真机待验证：GetBodies2(-1, False)（-1=swAllBodies）与 GetComponentCount(False) 在 dynamic.Dispatch 下的返回形态。
+    """
+    try:
+        doc_type = get_com_member(model, "GetType")
+        if doc_type == 2:
+            return int(get_com_member(model, "GetComponentCount", False)), "components"
+        if doc_type == 1:
+            bodies = get_com_member(model, "GetBodies2", -1, False)
+            return (len(bodies) if bodies else 0), "bodies"
+    except Exception:
+        pass
+    return None, None
 
 
 def _feature_health(feature):
@@ -894,7 +925,8 @@ def collect_geometry_measurements(model):
     return measurements
 
 
-def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None):
+def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None,
+                        budget=None, restore=None):
     """
     生成结构化审查报告数据。
 
@@ -904,6 +936,8 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
         basename: 输出文件名前缀
         views: 需要导出的视图列表
         expected_outputs: 期望存在的输出文件列表，如 sldprt、step、stl
+        budget: 可选 ReviewBudget；每一步之前检查到时/取消，跳过的步骤写进 skipped_steps，报告带 partial
+        restore: 可选无参回调，所有步骤结束（含被跳过、出错）后一定调用，用于恢复视图、显隐、偏好
 
     返回:
         dict 审查报告
@@ -911,38 +945,60 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
     output_dir = _expand_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    rebuild_ok = bool(get_com_member(model, "ForceRebuild3", False))
-    zoom_to_fit(model)
+    views = tuple(views or ("isometric", "front", "top", "right"))
+    entity_count, entity_kind = count_review_entities(model)
+    views, size, degraded = plan_degradation(entity_count, entity_kind, views)
+    if budget is None:
+        budget = ReviewBudget()
+    budget.plan(["rebuild", *[f"preview:{v}" for v in views], "summary", "geometry", "type_specific"])
 
-    views = views or ("isometric", "front", "top", "right")
-    preview_paths = save_review_previews(model, output_dir, basename=basename, views=views)
-    previews = [inspect_bmp_preview(path) for path in preview_paths]
-    expected = [_file_info(path) for path in (expected_outputs or [])]
-    summary = collect_model_summary(model)
-    geometry = collect_geometry_measurements(model)
-    interference = None
-    drawing_structure = None
-    drawing_layout = None
-    if summary.get("type") == 2:
-        try:
-            from .sw_assembly import get_interference_detection
-        except ImportError:
-            from sw_assembly import get_interference_detection
-        interference = get_interference_detection(model)
-    elif summary.get("type") == 3:
-        try:
-            from .sw_drawing import inspect_drawing_structure
-        except ImportError:
-            from sw_drawing import inspect_drawing_structure
-        drawing_structure = inspect_drawing_structure(model)
-        drawing_layout = review_drawing_layout(drawing_structure)
-    sketch_quality = None
-    if summary.get("type") == 1:
-        try:
-            from .sw_sketch_quality import inspect_model_sketches
-        except ImportError:
-            from sw_sketch_quality import inspect_model_sketches
-        sketch_quality = inspect_model_sketches(model)
+    try:
+        rebuild_ok = None
+        if budget.should_run("rebuild"):
+            rebuild_ok = bool(get_com_member(model, "ForceRebuild3", False))
+            zoom_to_fit(model)
+            budget.done("rebuild")
+        preview_paths = save_review_previews(model, output_dir, basename=basename, views=views,
+                                             size=size, budget=budget)
+        previews = [inspect_bmp_preview(path) for path in preview_paths]
+        expected = [_file_info(path) for path in (expected_outputs or [])]
+        summary = {}
+        if budget.should_run("summary"):
+            summary = collect_model_summary(model)
+            budget.done("summary")
+        geometry = {}
+        if budget.should_run("geometry"):
+            geometry = collect_geometry_measurements(model)
+            budget.done("geometry")
+        interference = None
+        drawing_structure = None
+        drawing_layout = None
+        sketch_quality = None
+        if budget.should_run("type_specific"):
+            doc_type = summary.get("type") if summary else get_com_member(model, "GetType")
+            if doc_type == 2:
+                try:
+                    from .sw_assembly import get_interference_detection
+                except ImportError:
+                    from sw_assembly import get_interference_detection
+                interference = get_interference_detection(model)
+            elif doc_type == 3:
+                try:
+                    from .sw_drawing import inspect_drawing_structure
+                except ImportError:
+                    from sw_drawing import inspect_drawing_structure
+                drawing_structure = inspect_drawing_structure(model)
+                drawing_layout = review_drawing_layout(drawing_structure)
+            elif doc_type == 1:
+                try:
+                    from .sw_sketch_quality import inspect_model_sketches
+                except ImportError:
+                    from sw_sketch_quality import inspect_model_sketches
+                sketch_quality = inspect_model_sketches(model)
+            budget.done("type_specific")
+    finally:
+        if restore is not None:
+            restore()
 
     checks = {
         "rebuild_succeeded": rebuild_ok,
@@ -950,10 +1006,10 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
         "previews_created": all(item["exists"] and item["size_bytes"] > 0 for item in previews),
         "previews_not_blank": all(not item["likely_blank"] for item in previews),
         "expected_outputs_exist": all(item["exists"] and item["size_bytes"] > 0 for item in expected) if expected else None,
-        "feature_summary_available": "feature_error" not in summary,
-        "geometry_measurements_available": geometry.get("envelope_mm") is not None,
-        "geometry_measurements_error_free": not geometry.get("errors"),
-        "feature_errors_absent": not summary.get("faulty_features"),
+        "feature_summary_available": "feature_error" not in summary if "summary" in budget.completed else None,
+        "geometry_measurements_available": geometry.get("envelope_mm") is not None if "geometry" in budget.completed else None,
+        "geometry_measurements_error_free": not geometry.get("errors") if "geometry" in budget.completed else None,
+        "feature_errors_absent": not summary.get("faulty_features") if "summary" in budget.completed else None,
     }
 
     review_notes = [
@@ -974,6 +1030,13 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
         "checks": checks,
         "review_notes": review_notes,
     }
+    if budget.partial:
+        report["partial"] = True
+        report["stop_reason"] = budget.stop_reason
+        report["skipped_steps"] = list(budget.skipped)
+        report["completed_steps"] = list(budget.completed)
+    if degraded:
+        report["degraded"] = degraded
     report["evaluation"] = evaluate_review_report(report)
     return report
 
@@ -1004,6 +1067,17 @@ def evaluate_review_report(report):
         score -= penalty
         if severity == "fail":
             hard_fail = True
+
+    skipped = set(report.get("skipped_steps") or [])
+    previews_skipped = any(step.startswith("preview:") for step in skipped)
+    if report.get("partial"):
+        add_issue(
+            "review_partial",
+            "warn",
+            f"审查未跑完（{report.get('stop_reason')}），跳过了 {len(skipped)} 个步骤: {', '.join(sorted(skipped))}。",
+            "对大件换小范围的读取工具，或调大 timeout_s 后重试。",
+            10,
+        )
 
     if checks.get("rebuild_succeeded") is False:
         add_issue("rebuild_failed", "fail", "模型重建失败，无法确认交付状态。", "修复特征错误后重新重建与审查。", 40)
@@ -1050,7 +1124,7 @@ def evaluate_review_report(report):
             40,
         )
 
-    if not checks.get("previews_created"):
+    if not checks.get("previews_created") and not previews_skipped:
         add_issue(
             "previews_missing",
             "fail",
@@ -1086,7 +1160,7 @@ def evaluate_review_report(report):
             8,
         )
 
-    if not checks.get("feature_summary_available"):
+    if not checks.get("feature_summary_available") and "summary" not in skipped:
         add_issue(
             "feature_summary_unavailable",
             "warn",
@@ -1095,7 +1169,7 @@ def evaluate_review_report(report):
             8,
         )
 
-    if len(previews) < 2:
+    if len(previews) < 2 and not previews_skipped and not report.get("degraded"):
         add_issue(
             "too_few_previews",
             "warn",
@@ -1214,9 +1288,12 @@ def write_markdown_summary(report, output_path):
     return str(output_path)
 
 
-def run_review(model, output_dir, basename="review", views=None, expected_outputs=None):
+def run_review(model, output_dir, basename="review", views=None, expected_outputs=None,
+               budget=None, restore=None):
     """
     一站式运行自审查并写入 `review_report.json`。
+
+    budget / restore 见 build_review_report；到时或取消时返回已完成的部分（report["partial"]）。
 
     返回:
         (report, report_path)
@@ -1228,6 +1305,8 @@ def run_review(model, output_dir, basename="review", views=None, expected_output
         basename=basename,
         views=views,
         expected_outputs=expected_outputs,
+        budget=budget,
+        restore=restore,
     )
     report_path = write_review_report(report, output_dir / f"{basename}_review_report.json")
     summary_path = write_markdown_summary(report, output_dir / f"{basename}_review_summary.md")

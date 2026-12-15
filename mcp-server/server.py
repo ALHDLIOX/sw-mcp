@@ -211,6 +211,7 @@ def _load_automation_modules_locked() -> None:
         "export_assembly_bom_csv": delivery.export_assembly_bom_csv,
         "pack_and_go": delivery.pack_and_go,
         "run_review": review.run_review,
+        "ReviewBudget": importlib.import_module("scripts.sw_review_budget").ReviewBudget,
         "collect_geometry_measurements": review.collect_geometry_measurements,
         "validate_hole_positions": review.validate_hole_positions,
         "drawing_generate_from_spec": drawing.generate_drawing_from_spec,
@@ -337,6 +338,23 @@ def _stdout_to_stderr():
         proxy._local.depth -= 1
 
 
+def _report_progress(done: int, total: int, message: str) -> None:
+    """
+    从线程池里的同步工具向客户端发 MCP progress 通知（尽力而为，失败不影响工具）。
+
+    线程池调用带着请求的 contextvars，``mcp.get_context()`` 能取到当前请求；通知是协程，
+    用事件循环线程上登记的 loop 线程安全地投递。客户端没带 progressToken 时 report_progress 直接返回。
+    """
+    loop = getattr(_tool_context, "loop", None)
+    if loop is None:
+        return
+    try:
+        ctx = mcp.get_context()
+        asyncio.run_coroutine_threadsafe(ctx.report_progress(done, total, message), loop)
+    except Exception:
+        pass
+
+
 def _offload_to_pool(fn, tool_name: str):
     """把同步工具函数包成 async：主体在专用线程池里执行，事件循环不被占用。
 
@@ -348,10 +366,12 @@ def _offload_to_pool(fn, tool_name: str):
     async def wrapper(*args, **kwargs):
         cancelled = threading.Event()
         queued_at = time.monotonic()
+        loop = asyncio.get_running_loop()
 
         def call():
             _tool_context.name = tool_name
             _tool_context.cancelled = cancelled
+            _tool_context.loop = loop
             _tool_context.queued_at = queued_at
             try:
                 with _stdout_to_stderr():
@@ -359,6 +379,7 @@ def _offload_to_pool(fn, tool_name: str):
             finally:
                 _tool_context.name = None
                 _tool_context.cancelled = None
+                _tool_context.loop = None
                 _tool_context.queued_at = None
 
         context = contextvars.copy_context()
@@ -1417,6 +1438,11 @@ class SolidWorksReviewInput(BaseInput):
 
     output_dir: str = Field(..., min_length=1, description="Directory for BMP previews and JSON report.")
     basename: str = Field(default="mcp_review", min_length=1, max_length=80, description="Output filename prefix.")
+    timeout_s: float = Field(
+        default=240.0, ge=1, le=3600,
+        description="Time budget in seconds, checked between steps. When exceeded, remaining steps are skipped "
+                    "and the partial result is returned with partial=true. Keep it below the MCP client idle timeout.",
+    )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -4479,9 +4505,16 @@ def solidworks_review_active(params: SolidWorksReviewInput) -> str:
 
     def op():
         _sw, model = _active_model_required()
-        report, report_path = run_review(model, params.output_dir, basename=params.basename)
+        cancelled = getattr(_tool_context, "cancelled", None)
+        budget = ReviewBudget(
+            timeout_s=params.timeout_s,
+            cancelled=cancelled.is_set if cancelled is not None else None,
+            progress=_report_progress,
+            log=lambda message: print(f"[solidworks_review_active] {message}", file=sys.stderr, flush=True),
+        )
+        report, report_path = run_review(model, params.output_dir, basename=params.basename, budget=budget)
         evaluation = report.get("evaluation") or {}
-        return {
+        result = {
             "status": "failed" if evaluation.get("status") == "fail" else "review_required" if evaluation.get("manual_review_required") else "ok",
             "report_path": report_path,
             "evaluation": report.get("evaluation"),
@@ -4491,6 +4524,10 @@ def solidworks_review_active(params: SolidWorksReviewInput) -> str:
             "manual_review_required": bool(evaluation.get("manual_review_required")),
             "document": _model_summary(model),
         }
+        for key in ("partial", "stop_reason", "skipped_steps", "completed_steps", "degraded"):
+            if key in report:
+                result[key] = report[key]
+        return result
 
     return _run_locked(op, params.response_format)
 
