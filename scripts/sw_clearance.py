@@ -25,6 +25,8 @@ MAX_PAIRS = 200  # 单次测量允许的 (实体A, 实体B) 对数上限，防�
 
 # swBodyType_e：实体
 SW_SOLID_BODY = 0
+# swMeasureArcOption_e：最小距离（真机待验证）
+SW_MEASURE_ARC_MINIMUM = 1
 
 def _opt(obj: Any, name: str) -> Any:
     """读取可能不存在的成员；缺失或读失败返回 None。"""
@@ -56,19 +58,32 @@ def _closest_via_measure(model: Any, ent_a: Any, ent_b: Any) -> Tuple[float, Opt
     measure = cs._member(model.Extension, "CreateMeasure")
     if measure is None:
         raise RuntimeError("CreateMeasure 返回空")
+    # 真机待验证：ArcOption 默认可能是圆心距；设成 swMeasureArcOption_Minimum(1) 量最小距离
+    measure.ArcOption = SW_MEASURE_ARC_MINIMUM
     ok = cs._member(measure, "Calculate", [ent_a, ent_b])
     if ok is False:
         raise RuntimeError("IMeasure.Calculate 返回 False")
     return float(cs._member(measure, "Distance")), None, None
 
 
+def _flatten(value: Any) -> List[float]:
+    """把 (d, (x1,y1,z1), (x2,y2,z2)) 这类嵌套返回展平成一串数。"""
+    flat: List[float] = []
+    for item in value:
+        if isinstance(item, (list, tuple)):
+            flat.extend(_flatten(item))
+        else:
+            flat.append(float(item))
+    return flat
+
+
 def parse_closest_result(result: Any) -> Tuple[float, Optional[List[float]], Optional[List[float]]]:
-    """解析 ClosestDistance 的返回：7 个数 [d, x1,y1,z1, x2,y2,z2]（米），或单个距离。"""
+    """解析 ClosestDistance 的返回：7 个数 [d, x1,y1,z1, x2,y2,z2]（米，允许嵌套成 (d, pt1, pt2)），或单个距离。"""
     if result is None:
         raise RuntimeError("ClosestDistance 返回空")
     if isinstance(result, (int, float)):
         return float(result), None, None
-    data = [float(v) for v in result]
+    data = _flatten(result)
     if len(data) == 1:
         return data[0], None, None
     if len(data) < 7:
@@ -155,6 +170,9 @@ def _measure_pair(model: Any, ent_a: Any, ent_b: Any, ops: ClearanceOps) -> Tupl
     for name, fn in ops.methods:
         try:
             dist, pa, pb = fn(model, ent_a, ent_b)
+            # IMeasure / ClosestDistance 在“不适用”时可能返回 -1 之类的哨兵值，不能当成距离
+            if not math.isfinite(dist) or dist < 0:
+                raise RuntimeError(f"返回了无效距离 {dist}")
             return name, dist, pa, pb
         except Exception as exc:  # noqa: BLE001  换下一种做法
             errors.append(f"{name}: {exc}")
@@ -311,7 +329,9 @@ def measure_clearance(sw: Any, asm: Any, cops: "cs.ComponentOps", group_a: Seque
                 restore["restored"] = False
 
     if restore_error:
-        raise RuntimeError(f"{restore_error}；请用 set_component_state 把 {pose_component} 手动放回原位。"
+        orig_xyz = [round(v * M_TO_MM, 6) for v in original[9:12]]
+        raise RuntimeError(f"{restore_error}；请用 set_component_state 把 {pose_component} 手动放回原位："
+                           f"xyz_mm={orig_xyz}, rot3x3={list(original[:9])}。"
                            + (f" 另: {failure}" if failure else ""))
     if failure is not None:
         raise RuntimeError(f"{failure}；组件已恢复原变换（偏差 {restore['max_translation_dev_mm']} mm）。") from failure

@@ -280,3 +280,91 @@ def test_policy_registered_and_poses_need_approval():
     eff, _ = policy.classify("solidworks_measure_clearance", {"params": {"poses": [{"xyz_mm": [0, 0, 0]}]}})
     assert eff is policy.Effect.WRITE
     assert "solidworks_measure_clearance" in policy.registered_names()
+
+
+# ---- 审查意见修复
+
+def test_negative_sentinel_distance_is_failure_and_falls_back():
+    a, b, asm = build()
+    cops, _ = comp_ops()
+
+    def sentinel(model, ea, eb):
+        return -1.0, None, None
+
+    def ok(model, ea, eb):
+        return 0.02, [0, 0, 0], [0.02, 0, 0]
+
+    out = cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"],
+                               ops=measure_ops(None, methods=(("IMeasure", sentinel), ("Other", ok))))
+    assert out["method"] == "Other" and out["distance_mm"] == pytest.approx(20.0)
+    with pytest.raises(RuntimeError, match="无效距离"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], ops=measure_ops(None, methods=(("IMeasure", sentinel),)))
+    nan = lambda m, x, y: (float("nan"), None, None)  # noqa: E731
+    with pytest.raises(RuntimeError, match="无效距离"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], ops=measure_ops(None, methods=(("n", nan),)))
+
+
+def test_negative_sentinel_via_real_measure_function():
+    class Measure:
+        Distance = -1.0
+        ArcOption = 0
+
+        def Calculate(self, ents):
+            return True
+
+    class Ext:
+        def CreateMeasure(self):
+            return Measure()
+
+    class Model:
+        Extension = Ext()
+
+    dist, _, _ = cl._closest_via_measure(Model(), object(), object())
+    assert dist == -1.0  # 函数本身如实返回，由 _measure_pair 判无效
+    with pytest.raises(RuntimeError, match="无效距离"):
+        cl._measure_pair(Model(), object(), object(), cl.ClearanceOps(methods=(("IMeasure", cl._closest_via_measure),)))
+
+
+def test_measure_sets_arc_option_minimum():
+    holder = {}
+
+    class Measure:
+        Distance = 0.01
+        ArcOption = 0
+
+        def Calculate(self, ents):
+            holder["arc"] = self.ArcOption
+            return True
+
+    class Ext:
+        def CreateMeasure(self):
+            return Measure()
+
+    class Model:
+        Extension = Ext()
+
+    cl._closest_via_measure(Model(), object(), object())
+    assert holder["arc"] == cl.SW_MEASURE_ARC_MINIMUM == 1
+
+
+def test_parse_closest_result_nested_shape():
+    assert cl.parse_closest_result((0.1, (1, 2, 3), (4, 5, 6))) == (0.1, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+
+
+def test_restore_failure_message_contains_original_transform():
+    a, b, asm = build()
+    a.Transform2 = FakeTransform(IDENTITY + [0.012, 0.0, 0.0, 1.0])
+    cops, _ = comp_ops()
+    real = cops.apply_transform
+    state = {"n": 0}
+
+    def apply(comp, tr):
+        state["n"] += 1
+        if state["n"] == 2:
+            return
+        real(comp, tr)
+
+    cops.apply_transform = apply
+    with pytest.raises(RuntimeError, match=r"xyz_mm=\[12\.0, 0\.0, 0\.0\], rot3x3=\[1\.0, 0\.0, 0\.0, 0\.0, 1\.0"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1",
+                             poses=[{"xyz_mm": [10, 0, 0]}], ops=measure_ops(None))
