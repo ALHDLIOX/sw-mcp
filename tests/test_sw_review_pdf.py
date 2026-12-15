@@ -149,3 +149,37 @@ def test_pdf_overlapping_vector_text_blocks_drawing_delivery(tmp_path: Path) -> 
     assert result["status"] == "blocked"
     assert result["manual_review_required"] is True
     assert any(item["code"] == "DRAWING_PDF_TEXT_OVERLAP_RISK" for item in result["findings"])
+
+
+def test_pdf_single_spaced_label_lines_are_not_overlap(tmp_path: Path) -> None:
+    """@brief 剖视标签两行的字体 bbox 相交但字形不接触，不应判重叠。"""
+    fitz = _import_pdf_parser()
+    target = tmp_path / "section-label.pdf"
+    document = fitz.open()
+    page = document.new_page(width=1191, height=842)
+    page.insert_text((752.7, 370.5), "SECTION A-A", fontsize=12.4)
+    page.insert_text((758.9, 383.3), "SCALE 1 : 1", fontsize=12.4)
+    document.save(target)
+    document.close()
+
+    report = inspect_pdf_text_layout(target)
+
+    first, second = report["pages"][0]["textSpans"]
+    assert first["bboxPt"][3] > second["bboxPt"][1]
+    assert report["overlaps"] == []
+    assert report["error_code"] is None
+
+
+@pytest.mark.parametrize("second_origin,rotate", [((55, 85), 0), ((55, 80), 90)])
+def test_pdf_offset_or_rotated_text_on_top_is_still_overlap(tmp_path: Path, second_origin, rotate) -> None:
+    """@brief 基线错开或竖排文字真正压在另一段上时仍应判重叠。"""
+    fitz = _import_pdf_parser()
+    target = tmp_path / "stacked.pdf"
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    page.insert_text((50, 80), "SECTION A-A", fontsize=12.4)
+    page.insert_text(second_origin, "SCALE 1 : 1", fontsize=12.4, rotate=rotate)
+    document.save(target)
+    document.close()
+
+    assert inspect_pdf_text_layout(target)["error_code"] == "DRAWING_PDF_TEXT_OVERLAP_RISK"
