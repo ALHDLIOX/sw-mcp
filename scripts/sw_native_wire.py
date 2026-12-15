@@ -133,7 +133,6 @@ def paginate_inspect(result, summary_only=False, max_bodies=None, offset=0, name
         summary = {
             'by_group': dict(top[:30]),
             'group_count': len(groups),
-            'error_items': [r.get('name') for r in rows if r.get('error')][:20],
         }
         if len(top) > 30:
             summary['by_group_other'] = sum(n for _, n in top[30:])
@@ -145,8 +144,12 @@ def paginate_inspect(result, summary_only=False, max_bodies=None, offset=0, name
                 summary['bounds_mm'] = [min(b[i] for b in boxes) for i in range(3)] + [max(b[i] for b in boxes) for i in range(3, 6)]
         out['summary'] = summary
         out['returned'] = 0
-        out['next_offset'] = 0 if rows else None
-        out['hint'] = '实体较多，仅返回汇总；用 offset 与 max_bodies 分页取明细，或用 name_filter 筛选。'
+        out['next_offset'] = None
+        args = {'max_bodies': INSPECT_DEFAULT_PAGE, 'offset': 0}
+        if name_filter:
+            args['name_filter'] = name_filter
+        out['detail_args'] = args
+        out['hint'] = '实体较多，仅返回汇总；取明细请带上 detail_args 的参数（max_bodies 必须带），再按返回的 next_offset 翻页。'
         return out
     size = max_bodies or INSPECT_DEFAULT_PAGE
     page = rows[offset:offset + size]

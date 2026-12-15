@@ -149,8 +149,11 @@ def test_inspect_default_is_summary_when_many_bodies():
     s = out["summary"]
     assert s["solid_bodies"] + s["surface_bodies"] == 199 and s["surface_bodies"] == 20
     assert s["bounds_mm"] == [0, 0, 0, 199, 2, 3]
-    assert s["error_items"] == ["Part2-2"] and sum(s["by_group"].values()) == 199
-    assert out["feature_count"] == 199 and "offset" in out["hint"]
+    assert "error_items" not in s and sum(s["by_group"].values()) == 199
+    assert out["feature_count"] == 199 and out["next_offset"] is None
+    # 照着汇总给的 detail_args 调用，必须拿到第一页明细
+    page = native.paginate_inspect(_fake_inspect(199), **out["detail_args"])
+    assert page["returned"] == 50 and page["bodies"][0]["name"] == "Part0-0" and page["next_offset"] == 50
 
 
 def test_inspect_paging_collects_every_body():
