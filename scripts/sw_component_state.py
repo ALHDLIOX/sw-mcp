@@ -86,6 +86,26 @@ def read_is_fixed(component: Any) -> bool:
     return bool(_member(component, "IsFixed"))
 
 
+def read_mate_names(component: Any) -> List[str]:
+    """组件参与的配合名（尽力而为，读不到返回空列表）。真机待验证：IComponent2.GetMates。"""
+    try:
+        mates = _member(component, "GetMates")
+    except Exception:
+        return []
+    names: List[str] = []
+    for mate in list(mates or []):
+        name = None
+        for attr in ("Name", "GetNameForSelection"):
+            try:
+                name = _member(mate, attr)
+            except Exception:
+                name = None
+            if name:
+                break
+        names.append(str(name) if name else "(未命名配合)")
+    return names
+
+
 @dataclass
 class ComponentOps:
     """会改动 SolidWorks 状态的 COM 调用；默认实现真机待验证，测试里整体替换。"""
@@ -107,7 +127,13 @@ class ComponentOps:
     # 删除组件（add_component 变换失败时清理）。真机待验证：选中后 Extension.DeleteSelection2(swDelete_Absorbed|swDelete_Children)
     delete_component: Callable[[Any, Any], None] = None  # type: ignore[assignment]
 
+    # 组件参与的配合名列表（移动没生效时报错用）。真机待验证：IComponent2.GetMates() 返回的 Mate2
+    # 取名字（Name，或经所属 Feature）；读不到就返回空列表
+    list_mates: Callable[[Any], List[str]] = None  # type: ignore[assignment]
+
     def __post_init__(self) -> None:
+        if self.list_mates is None:
+            self.list_mates = read_mate_names
         if self.set_fixed is None:
             def set_fixed(asm: Any, comp: Any, fixed: bool) -> None:
                 _select_component(asm, comp)
@@ -290,28 +316,38 @@ def _check_transform(component: Any, expected: Sequence[float]) -> None:
 def set_component_state(sw: Any, asm: Any, ops: ComponentOps, component: str,
                         hidden: Optional[bool] = None, suppressed: Optional[bool] = None,
                         xyz_mm: Optional[Sequence[float]] = None,
-                        rot3x3: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+                        rot3x3: Optional[Sequence[Any]] = None,
+                        delta_mm: Optional[Sequence[float]] = None,
+                        keep_fixed: bool = True) -> Dict[str, Any]:
     """改组件显隐 / 压缩 / 位置，返回改前改后状态。
 
     变换流程：记下 Fixed → 必要时 Unfix → 设 Transform2 → 重建并回读核对 → 恢复 Fixed。
-    核对失败会尝试恢复原变换后报错。
+    核对失败（如受配合约束没动）会尝试恢复原变换，报错并列出组件参与的配合名。
+    ``delta_mm`` 在当前位置上平移（mm），不能和 ``xyz_mm`` 同给；可与 ``rot3x3`` 同给，
+    此时旋转取 rot3x3 的绝对值（绕组件自己的原点转），平移取当前位置加 delta。
+    ``keep_fixed=False`` 时固定组件移动后保持浮动；返回里 ``fixed_handled`` 说明是否做过解固定再固定。
     """
-    if hidden is None and suppressed is None and xyz_mm is None:
+    if delta_mm is not None and xyz_mm is not None:
+        raise ValueError("delta_mm 与 xyz_mm 不能同时给。")
+    if delta_mm is not None and len(delta_mm) != 3:
+        raise ValueError("delta_mm 需要 3 个数。")
+    if hidden is None and suppressed is None and xyz_mm is None and delta_mm is None:
         raise ValueError("hidden / suppressed / transform 至少给一个。")
-    if xyz_mm is None and rot3x3 is not None:
-        raise ValueError("rot3x3 需要同时给 xyz_mm。")
+    if xyz_mm is None and delta_mm is None and rot3x3 is not None:
+        raise ValueError("rot3x3 需要同时给 xyz_mm 或 delta_mm。")
+    moving = xyz_mm is not None or delta_mm is not None
     target = find_component_exact(asm, component)
     before = read_component_state(target, ops)
 
-    if xyz_mm is not None and is_nested_component(before["name"]):
+    if moving and is_nested_component(before["name"]):
         # 子装配体里的组件设 Transform2 实际会移动整个顶层组件及其兄弟组件（issue #53），动 SW 之前就拒绝
         top = top_level_name(before["name"])
         raise RuntimeError(
             f"组件 {before['name']} 在子装配体里，改位置会连带移动顶层组件 {top}。"
             f"请把 assembly_path 指向该子装配体在它自己的上下文里改，或直接移动 {top}。")
 
-    if xyz_mm is not None:
-        if len(xyz_mm) != 3:
+    if moving:
+        if xyz_mm is not None and len(xyz_mm) != 3:
             raise ValueError("xyz_mm 需要 3 个数。")
         if (suppressed if suppressed is not None else before["suppressed"]):
             raise RuntimeError("组件处于压缩状态，不能改变换；请同时给 suppressed=false。")
@@ -353,16 +389,40 @@ def set_component_state(sw: Any, asm: Any, ops: ComponentOps, component: str,
             got_hidden = read_component_state(target, ops)["hidden"]
             if got_hidden is not None and got_hidden != hidden:
                 raise RuntimeError(f"隐藏状态回读不符: 期望 {hidden} 实际 {got_hidden}")
-        if xyz_mm is not None:
-            _apply_transform(sw, asm, ops, target, before, [float(v) for v in xyz_mm],
-                             normalize_rot3x3(rot3x3) if rot3x3 is not None else None)
+        if moving:
+            if delta_mm is not None:
+                base = before["xyz_mm"] or [v * 1000.0 for v in _transform_array(target)[9:12]]
+                new_xyz = [b + float(d) for b, d in zip(base, delta_mm)]
+            else:
+                new_xyz = [float(v) for v in xyz_mm]
+            try:
+                _apply_transform(sw, asm, ops, target, before, new_xyz,
+                                 normalize_rot3x3(rot3x3) if rot3x3 is not None else None,
+                                 keep_fixed=keep_fixed)
+            except FixedRestoreError:
+                raise
+            except RuntimeError as exc:
+                mates = _safe_mates(ops, target)
+                hint = f"；该组件参与的配合: {', '.join(mates)}" if mates else ""
+                raise RuntimeError(f"{exc}{hint}") from exc
     except FixedRestoreError:
         raise  # 变换已生效，不回滚其它改动
     except Exception as exc:
         note = rollback()
         raise RuntimeError(f"{exc}" + (f"（{note}）" if note else "")) from exc
 
-    return {"component": component, "before": before, "after": read_component_state(target, ops)}
+    result = {"component": component, "before": before, "after": read_component_state(target, ops)}
+    if moving:
+        result["fixed_handled"] = bool(before["fixed"])  # True = 做过解固定→移动→(按 keep_fixed)再固定
+        result["keep_fixed"] = keep_fixed
+    return result
+
+
+def _safe_mates(ops: ComponentOps, component: Any) -> List[str]:
+    try:
+        return list(ops.list_mates(component))
+    except Exception:
+        return []
 
 
 class FixedRestoreError(RuntimeError):
@@ -370,7 +430,7 @@ class FixedRestoreError(RuntimeError):
 
 
 def _apply_transform(sw: Any, asm: Any, ops: ComponentOps, target: Any, before: Dict[str, Any],
-                     xyz_mm: List[float], rot: Optional[List[float]]) -> None:
+                     xyz_mm: List[float], rot: Optional[List[float]], keep_fixed: bool = True) -> None:
     original = _transform_array(target)
     wanted = list(original)
     if rot is not None:
@@ -394,7 +454,7 @@ def _apply_transform(sw: Any, asm: Any, ops: ComponentOps, target: Any, before: 
         except Exception as restore_exc:
             failure = RuntimeError(f"{exc}；且恢复原变换失败: {restore_exc}")
     fix_failure: Optional[Exception] = None
-    if was_fixed:
+    if was_fixed and (keep_fixed or failure is not None):  # 失败时一律恢复原固定状态
         try:
             ops.set_fixed(asm, target, True)
         except Exception as fix_exc:
