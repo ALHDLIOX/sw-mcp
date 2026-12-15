@@ -1,4 +1,5 @@
 """BOM 与 Pack and Go 的无 COM 回归测试。"""
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from contextlib import nullcontext
@@ -538,3 +539,213 @@ def test_pack_and_go_report_exposes_stable_audit_matrix(tmp_path):
     assert report["native_audit_matrix"]["summary"]["required_count"] == 2
     assert report["component_audit"][0]["configuration"] == "默认"
     assert report["associated_drawings"] == []
+
+
+def _processes_unreadable(monkeypatch):
+    """@brief 模拟 ROT 取不到实例、进程清单读不到年份（#46 的触发条件）。"""
+    def no_rot(_progid):
+        raise RuntimeError("CoInitialize 未调用")
+
+    monkeypatch.setattr(sw_delivery.win32com_client, "GetActiveObject", no_rot, raising=False)
+
+
+def test_pack_parent_pid_uses_connected_instance_without_rot_or_process_list(monkeypatch):
+    """@brief 已连接的单实例：ROT 和进程清单都不可用时仍用它自己的 PID（#46）。"""
+    _processes_unreadable(monkeypatch)
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: None)
+    sw = SimpleNamespace(GetProcessID=lambda: 4321, RevisionNumber=lambda: "34.1.0")
+
+    assert sw_delivery._pack_parent_pid(sw) == 4321
+
+
+def test_pack_parent_pid_rejects_connected_non_2026_instance(monkeypatch):
+    sw = SimpleNamespace(GetProcessID=lambda: 4321, RevisionNumber=lambda: "33.1.0")
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_pid(sw)
+
+    assert error.value.code == "SW_VERSION_MISMATCH"
+
+
+def test_pack_parent_pid_blocks_when_connected_instance_identity_unreadable():
+    def broken():
+        raise RuntimeError("RPC 断开")
+
+    sw = SimpleNamespace(GetProcessID=broken, RevisionNumber=lambda: "34.1.0")
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_pid(sw)
+
+    assert error.value.code == "SW_PROCESS_STATE_UNAVAILABLE"
+
+
+def test_pack_parent_pid_without_sw_still_blocks_on_unreadable_process_list(monkeypatch):
+    """@brief 没有已连接实例时保持原拦截，并在信息里带诊断。"""
+    _processes_unreadable(monkeypatch)
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: None)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_pid()
+    assert error.value.code == "SW_PROCESS_STATE_UNAVAILABLE"
+    assert "进程清单不可读" in str(error.value)
+
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: {10: 2026, 11: 2026})
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_pid()
+    assert "10" in str(error.value) and "11" in str(error.value)
+
+
+def test_pack_parent_pid_without_sw_accepts_unique_2026_process(monkeypatch):
+    _processes_unreadable(monkeypatch)
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: {77: 2026})
+
+    assert sw_delivery._pack_parent_pid() == 77
+
+
+def test_pack_and_go_passes_connected_sw_to_comtypes_fallback(tmp_path, monkeypatch):
+    source = tmp_path / "assembly.sldasm"
+    source.write_text("assembly", encoding="utf-8")
+    model = FakeAssembly(source, [])
+    sw = SimpleNamespace(GetProcessID=lambda: 5, RevisionNumber=lambda: "34.1.0")
+    seen = {}
+
+    def failing_pywin32(*_args, **_kwargs):
+        raise RuntimeError("pywin32 GetPackAndGo failed")
+
+    def fake_comtypes(_source_path, target, existing_files, **kwargs):
+        seen["sw"] = kwargs.get("sw")
+        (target / "assembly.sldasm").write_bytes(b"assembly")
+        return {"backend": "comtypes", "document_count": 1, "status_codes": [0],
+                "outputs": sw_delivery._collect_new_outputs(target, existing_files), "produced_count": 1}
+
+    monkeypatch.setattr(sw_delivery, "_pywin32_pack_and_go", failing_pywin32)
+    monkeypatch.setattr(sw_delivery, "_comtypes_pack_and_go", fake_comtypes)
+
+    sw_delivery.pack_and_go(model, tmp_path / "package", sw=sw)
+
+    assert seen["sw"] is sw
+
+
+def test_pack_parent_pid_blocks_non_positive_connected_pid():
+    """@brief 已连接实例返回 PID<=0 时拦截，不当作有效身份。"""
+    sw = SimpleNamespace(GetProcessID=lambda: 0, RevisionNumber=lambda: "34.1.0")
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_pid(sw)
+
+    assert error.value.code == "SW_PROCESS_STATE_UNAVAILABLE"
+
+
+def test_pack_and_go_blocked_fallback_reports_native_error(tmp_path, monkeypatch):
+    """@brief 回退被拦时，错误里要带原生 pywin32 为什么失败（#46 真机上只看得到拦截）。"""
+    source = tmp_path / "assembly.sldasm"
+    source.write_text("assembly", encoding="utf-8")
+    model = FakeAssembly(source, [])
+
+    def failing_pywin32(*_args, **_kwargs):
+        raise RuntimeError("SolidWorks 未返回 IPackAndGo 对象: zero-arg: boom")
+
+    def blocked_comtypes(*_args, **_kwargs):
+        raise sw_delivery.SolidWorksConnectionError("SW_VERSION_MISMATCH", "pack_and_go", "回退只验收 2026")
+
+    monkeypatch.setattr(sw_delivery, "_pywin32_pack_and_go", failing_pywin32)
+    monkeypatch.setattr(sw_delivery, "_comtypes_pack_and_go", blocked_comtypes)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery.pack_and_go(model, tmp_path / "package")
+
+    assert error.value.code == "SW_VERSION_MISMATCH"
+    assert error.value.stage == "pack_and_go"
+    message = str(error.value)
+    assert message.startswith("[SW_VERSION_MISMATCH] pack_and_go: 回退只验收 2026")
+    assert "IPackAndGo" in message and "boom" in message
+
+
+@pytest.mark.parametrize("revision,major", [("32.5.0", 32), ("34.1.0", 34)])
+def test_pack_parent_identity_follows_connected_major(revision, major):
+    """@brief 门槛按已连接实例的主版本定：2024（32）和 2026（34）都放行并带出 major（#46）。"""
+    sw = SimpleNamespace(GetProcessID=lambda: 4321, RevisionNumber=lambda: revision)
+
+    assert sw_delivery._pack_parent_identity(sw) == (4321, major)
+
+
+@pytest.mark.parametrize("revision", ["33.1.0", "31.0.0", "35.0.0"])
+def test_pack_parent_identity_rejects_unsupported_major(revision):
+    sw = SimpleNamespace(GetProcessID=lambda: 4321, RevisionNumber=lambda: revision)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_identity(sw)
+
+    assert error.value.code == "SW_VERSION_MISMATCH"
+    assert f"major 为 {revision.split('.')[0]}" in str(error.value)
+
+
+@pytest.mark.parametrize("processes,expected", [({77: 2024}, (77, 32)), ({77: 2026}, (77, 34))])
+def test_pack_parent_identity_without_sw_maps_process_year_to_major(monkeypatch, processes, expected):
+    _processes_unreadable(monkeypatch)
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: processes)
+
+    assert sw_delivery._pack_parent_identity() == expected
+
+
+@pytest.mark.parametrize("processes", [{77: 2025}, {77: 2024, 78: 2026}])
+def test_pack_parent_identity_without_sw_blocks_unsupported_or_multiple(monkeypatch, processes):
+    _processes_unreadable(monkeypatch)
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: processes)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_identity()
+
+    assert error.value.code == "SW_PROCESS_STATE_UNAVAILABLE"
+
+
+def _fake_comtypes_client(monkeypatch, get_module):
+    import sys
+    import types
+
+    client = types.ModuleType("comtypes.client")
+    client.GetModule = get_module
+    package = types.ModuleType("comtypes")
+    package.client = client
+    monkeypatch.setitem(sys.modules, "comtypes", package)
+    monkeypatch.setitem(sys.modules, "comtypes.client", client)
+
+
+@pytest.mark.parametrize("major", [32, 34])
+def test_comtypes_module_loads_typelib_of_parent_major(monkeypatch, major):
+    seen = []
+    module = object()
+
+    def get_module(spec):
+        seen.append(spec)
+        return module
+
+    _fake_comtypes_client(monkeypatch, get_module)
+
+    assert sw_delivery._comtypes_module(major) is module
+    assert seen == [(sw_delivery.SLDWORKS_TYPELIB_ID, major, 0)]
+
+
+def test_comtypes_module_blocks_missing_typelib_with_version(monkeypatch):
+    def get_module(_spec):
+        raise OSError("Library not registered")
+
+    _fake_comtypes_client(monkeypatch, get_module)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._comtypes_module(32)
+
+    assert error.value.code == "SW_TYPELIB_UNAVAILABLE"
+    assert "2024" in str(error.value) and "major 32" in str(error.value) and "Library not registered" in str(error.value)
+
+
+def test_comtypes_module_blocks_unsupported_major_before_loading(monkeypatch):
+    def get_module(_spec):
+        raise AssertionError("不受支持的主版本不得加载类型库")
+
+    _fake_comtypes_client(monkeypatch, get_module)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._comtypes_module(33)
+
+    assert error.value.code == "SW_VERSION_MISMATCH"
