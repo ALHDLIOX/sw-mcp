@@ -92,6 +92,18 @@ def _note(drawing, get, text, position_mm, height_mm=3.0, view=None, entity=None
     return note
 
 
+def _move_leader_arrow(note, get, sheet_mm):
+    """把指引线箭头挪到实体上离目标最近的点，返回读回的箭头图纸坐标（mm）。
+
+    12-16 真机（SW 2024）：SelectEntity(边) 后的箭头落在边的起点，看着像指向角点。
+    """
+    annotation = get(note, "GetAnnotation")
+    if not annotation.SetLeaderAttachmentPointAtIndex(0, sheet_mm[0] / 1000, sheet_mm[1] / 1000, 0):
+        raise RuntimeError("指引线箭头移动失败（SetLeaderAttachmentPointAtIndex）")
+    points = list(annotation.GetLeaderPointsAtIndex(0) or [])
+    return [[round(points[i] * 1000, 3), round(points[i + 1] * 1000, 3)] for i in range(0, len(points) - 2, 3)]
+
+
 def _simple_sheet(drawing, recipe, get):
     """Native linework and literal fields, never linked filenames or author grids."""
     sheet = get(drawing, "GetCurrentSheet")
@@ -280,9 +292,11 @@ def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None
         elif note.get("leader"):
             view, resolved = _leader_attachment(note, views, recipe, catalog, bounds, crosscheck)
             entity = resolved["object"]
-            if leader_out is not None:
-                leader_out.append({"text": note["text"], "attached": summary(resolved)})
-        _note(drawing, get, note["text"], note["positionMm"], note.get("heightMm", 3), view, entity)
+        created = _note(drawing, get, note["text"], note["positionMm"], note.get("heightMm", 3), view, entity)
+        if note.get("leader") and leader_out is not None:
+            entry = {"text": note["text"], "attached": summary(resolved)}
+            entry["arrow_sheet_mm"] = _move_leader_arrow(created, get, resolved["sheet_mm"])
+            leader_out.append(entry)
     drawing.ActivateView("")
     drawing.ClearSelection2(True)
     return results
