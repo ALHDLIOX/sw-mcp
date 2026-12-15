@@ -367,3 +367,9 @@ def test_failed_review_status_wins_over_restore_failure(monkeypatch):
     monkeypatch.setattr(server, "run_review", lambda *a, **k: None, raising=False)
     result = server.solidworks_review_active()
     assert result["status"] == "failed" and result["restore_failures"] == ["视图未恢复"]
+
+
+def test_view_names_colliding_after_cleaning_get_numbered_filenames(tmp_path):
+    model = _asm()
+    _run(tmp_path, model, views=["front", "*Front", "Front"])
+    assert [c[1] for c in model.calls if c[0] == "save"] == ["t_front.bmp", "t_Front_2.bmp", "t_Front_3.bmp"]

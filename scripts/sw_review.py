@@ -637,10 +637,18 @@ def save_review_previews(model, output_dir, basename="review", views=None, width
     """
     views = views or ("isometric", "front", "top", "right")
     output_dir = _expand_path(output_dir)
-    return [
-        save_preview(model, output_dir / f"{basename}_{_safe_view_filename(view)}.bmp", view, width, height, zoom_fn)
-        for view in views
-    ]
+    used = set()
+    paths = []
+    for view in views:
+        stem = f"{basename}_{_safe_view_filename(view)}"
+        unique, index = stem, 1
+        # Windows 文件名不区分大小写：清洗后重名（如 front 和 *Front）加序号后缀，避免互相覆盖
+        while unique.lower() in used:
+            index += 1
+            unique = f"{stem}_{index}"
+        used.add(unique.lower())
+        paths.append(save_preview(model, output_dir / f"{unique}.bmp", view, width, height, zoom_fn))
+    return paths
 
 
 def _feature_health(feature):
