@@ -53,7 +53,7 @@ def _unit(values: Sequence[float]) -> List[float]:
 
 
 def transform_point(data: Sequence[float], point: Sequence[float]) -> List[float]:
-    """按 Transform2.ArrayData 把部件坐标点（米）换到装配体坐标。
+    """按组件变换 ArrayData（GetTotalTransform / Transform2）把部件坐标点（米）换到装配体坐标。
 
     约定同 list_components：[0:9] 行 i = 部件第 i 轴在装配体里的方向（行向量），
     [9:12] 平移（米），[12] 缩放。
@@ -122,39 +122,54 @@ def _to_asm_vec(data: Optional[Sequence[float]], v: Sequence[float]) -> List[flo
     return _unit(transform_vector(data, v) if data else v)
 
 
+def _with_warning(result: Dict[str, Any], warning: Optional[str]) -> Dict[str, Any]:
+    if warning:
+        result["warning"] = warning
+    return result
+
+
 def face_geometry(face: Any, data: Optional[Sequence[float]]) -> Dict[str, Any]:
     """面几何：圆柱 / 圆锥给轴线和半径，平面给法向和面上一点，其余只标 surface。
 
     真机待验证：ISurface.IsCylinder / IsCone / IsPlane，
     CylinderParams = [原点3, 轴3, 半径]，ConeParams = [原点3, 轴3, 半径, 半角, …]，
     PlaneParams = [法向3, 点3]；FaceInSurfaceSense 为 True 时平面法向取反成外法向
-    （同 sw_edge_select._face_outward_plane_normal，318 已实测），圆柱 / 圆锥 internal=该值。部件内几何用组件 Transform2 换到装配体坐标
+    （同 sw_edge_select._face_outward_plane_normal，318 已实测），圆柱 / 圆锥 internal=该值。
+    FaceInSurfaceSense 读失败时不当 False：平面 outward_normal=None、另给原始 surface_normal，
+    圆柱 / 圆锥 internal=None，并在返回值里带 warning。
+    部件内几何用组件总变换（见 _component_transform）换到装配体坐标
     （若 SW 在装配体上下文里已返回装配体坐标，会被二次变换，需真机核对）。
     """
     surface = _member(face, "GetSurface")
     if surface is None:
         return {"surface": None}
     # FaceInSurfaceSense 为 True：面法向与曲面法向相反（平面），圆柱 / 圆锥为内壁（孔）
-    sense = bool(_opt(face, "FaceInSurfaceSense"))
+    raw_sense = _opt(face, "FaceInSurfaceSense")
+    sense = None if raw_sense is None else bool(raw_sense)
+    warning = None if sense is not None else "FaceInSurfaceSense 读取失败，方向和内外壁未校正"
     if bool(_member(surface, "IsCylinder")):
         p = [float(v) for v in _member(surface, "CylinderParams")]
         return {"surface": "cylinder", "axis_point_mm": _to_asm_point(data, p[0:3]),
                 "axis_direction": _to_asm_vec(data, p[3:6]),
                 "radius_mm": round(p[6] * M_TO_MM * (data[12] if data and len(data) > 12 else 1.0), 6),
-                "internal": sense}
+                "internal": sense, **({"warning": warning} if warning else {})}
     if bool(_opt(surface, "IsCone")):
         p = [float(v) for v in _member(surface, "ConeParams")]
         return {"surface": "cone", "axis_point_mm": _to_asm_point(data, p[0:3]),
                 "axis_direction": _to_asm_vec(data, p[3:6]),
                 "radius_mm": round(p[6] * M_TO_MM * (data[12] if data and len(data) > 12 else 1.0), 6),
                 "half_angle_deg": round(math.degrees(p[7]), 6) if len(p) > 7 else None,
-                "internal": sense}
+                "internal": sense, **({"warning": warning} if warning else {})}
     if bool(_opt(surface, "IsPlane")):
         p = [float(v) for v in _member(surface, "PlaneParams")]
-        normal = [-v for v in p[0:3]] if sense else p[0:3]
-        return {"surface": "plane", "outward_normal": _to_asm_vec(data, normal),
-                "face_in_surface_sense": sense,
-                "point_mm": _to_asm_point(data, p[3:6])}
+        result = {"surface": "plane", "point_mm": _to_asm_point(data, p[3:6]),
+                  "face_in_surface_sense": sense}
+        if sense is None:
+            result["outward_normal"] = None
+            result["surface_normal"] = _to_asm_vec(data, p[0:3])
+        else:
+            result["outward_normal"] = _to_asm_vec(data, [-v for v in p[0:3]] if sense else p[0:3])
+        return _with_warning(result, warning)
     return {"surface": "other"}
 
 
@@ -241,7 +256,10 @@ def describe_item(mgr: Any, index: int, ops: SelectionOps) -> Dict[str, Any]:
             geometry = edge_geometry(obj, data)
         elif type_code == 3:
             geometry = vertex_geometry(obj, data)
+    warning = geometry.pop("warning", None) if geometry else None
     item["geometry"] = geometry or None
+    if warning:
+        item["warning"] = warning
     item["feature"] = _feature_name(obj, type_code) if obj is not None else None
     return item
 

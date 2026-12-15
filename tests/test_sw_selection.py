@@ -188,6 +188,24 @@ def test_zero_selection_point_is_null_and_feature_types():
     assert b["feature"] == "Sketch1"
 
 
+def test_face_in_surface_sense_read_failure_not_treated_as_false():
+    plane = plane_face()
+
+    class Bad(Obj):
+        @property
+        def FaceInSurfaceSense(self):
+            raise RuntimeError("no sense")
+    face = Bad(GetSurface=plane.GetSurface)
+    cyl = Bad(GetSurface=cyl_face().GetSurface)
+    model, ops = make_model([(2, face, component(), None), (2, cyl, None, None)])
+    a, b = sel.get_selection(model, ops=ops)["items"]
+    assert a["geometry"]["outward_normal"] is None
+    assert a["geometry"]["face_in_surface_sense"] is None
+    assert a["geometry"]["surface_normal"] == pytest.approx([0.0, 0.0, 1.0])
+    assert "FaceInSurfaceSense" in a["warning"] and "warning" not in a["geometry"]
+    assert b["geometry"]["internal"] is None and "warning" in b
+
+
 def test_policy_registers_read_only():
     effect, _reason = policy.classify("solidworks_get_selection")
     assert effect == policy.Effect.READ
