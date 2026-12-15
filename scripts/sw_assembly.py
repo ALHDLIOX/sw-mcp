@@ -10,9 +10,11 @@ import os
 try:
     from .sw_preflight import import_com_dependencies
     from .sw_connect import open_document, safe_get_com_member, get_com_member
+    from .sw_documents import activate_by_name, read_active_document, normalize_path
 except ImportError:
     from sw_preflight import import_com_dependencies
     from sw_connect import open_document, safe_get_com_member, get_com_member
+    from sw_documents import activate_by_name, read_active_document, normalize_path
 
 pythoncom, _win32com, VARIANT = import_com_dependencies()
 
@@ -81,22 +83,36 @@ def _active_solidworks_app():
         return None
 
 
-def _activate_model_document(sw, model):
-    """激活给定文档，兼容 ActivateDoc3 的 by-ref error 参数。"""
+def _is_active_document(sw, model, active=read_active_document):
+    """回读 ActiveDoc，核对是否就是 model：有路径比完整路径，未保存的比标题。"""
+    now = active(sw)
+    if now is None:
+        return False
+    path = safe_get_com_member(model, "GetPathName")
+    if path:
+        return normalize_path(safe_get_com_member(now, "GetPathName")) == normalize_path(path)
+    title = safe_get_com_member(model, "GetTitle")
+    return bool(title) and safe_get_com_member(now, "GetTitle") == title
+
+
+def _activate_model_document(sw, model, activate=activate_by_name, active=read_active_document):
+    """
+    激活给定文档并回读核对，写法与 sw_documents.activate_document 一致
+    （ActivateDoc3(name, True, 1, None)；先按标题，不行再按完整路径）。
+    不看 ActivateDoc3 的返回值（dynamic.Dispatch 下可能为 None），以回读 ActiveDoc 为准。
+    真机待验证：未保存装配体按标题激活。
+    """
     if sw is None or model is None:
         return False
-    title = safe_get_com_member(model, "GetTitle")
-    if not title:
-        return False
-    errors = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-    try:
-        return sw.ActivateDoc3(title, False, 0, errors) is not None
-    except Exception:
+    names = [safe_get_com_member(model, "GetTitle"), safe_get_com_member(model, "GetPathName")]
+    for name in dict.fromkeys(n for n in names if n):
         try:
-            sw.ActivateDoc2(title, False, errors)
-            return True
+            activate(sw, name)
         except Exception:
-            return False
+            continue
+        if _is_active_document(sw, model, active):
+            return True
+    return False
 
 
 def _add_component5(asm_model, component_path, config_name, x, y, z):
@@ -127,7 +143,7 @@ def _add_component4(asm_model, component_path, config_name, x, y, z):
     )
 
 
-def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
+def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None, error_sink=None):
     """
     向装配体添加零部件
 
@@ -137,6 +153,7 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
         x, y, z: 放置位置（米）
         config_name: 配置名称，空字符串使用默认配置
         sw: 可选 SolidWorks 应用对象；用于 AddComponent 失败后自动打开零件并切回装配体。
+        error_sink: 可选 list；失败时把各步骤的失败原因（含“打开零件”“切回装配体”“AddComponent 重试”）追加进去。
 
     返回:
         IComponent2 对象
@@ -167,7 +184,7 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
             try:
                 opened = open_document(sw, component_path, read_only=False, silent=True)
                 if opened is None:
-                    errors.append("OpenDoc6: 返回 None")
+                    errors.append("打开零件: OpenDoc6 返回 None")
                 elif _activate_model_document(sw, asm_model):
                     component = _add_component5(
                         asm_model,
@@ -178,11 +195,14 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
                         z,
                     )
                     if component is None:
-                        errors.append("open_then_AddComponent5: 返回 None")
+                        errors.append("AddComponent 重试: 返回 None")
                 else:
-                    errors.append("ActivateDoc: 无法重新激活装配体")
+                    errors.append("切回装配体: 回读活动文档不是原装配体")
             except Exception as exc:
-                errors.append(f"open_then_AddComponent5: {exc}")
+                errors.append(f"打开零件/重试: {exc}")
+            # 失败时尽量别把零件留在前台；零件是兜底时打开的，保持打开（沿用原行为），只切回装配体
+            if component is None and not _is_active_document(sw, asm_model):
+                _activate_model_document(sw, asm_model)
         else:
             errors.append("GetActiveObject(SldWorks.Application): 返回 None")
 
@@ -191,6 +211,8 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None):
     else:
         detail = "；".join(errors) if errors else "AddComponent5/AddComponent4 均返回 None"
         print(f"添加组件失败: {component_path} ({detail})")
+        if error_sink is not None:
+            error_sink.append(detail)
     return component
 
 
