@@ -9,6 +9,8 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from .drawing_section import DIRECTIONS
+
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = (
     ROOT
@@ -69,6 +71,27 @@ def load_recipe(source):
         x, y = item["positionMm"]
         if not (10 < x < 410 and 10 < y < 287):
             raise ValueError("Annotation anchor must be inside the A3 frame")
+    sections = recipe.get("section_views", [])
+    labels = [s["label"] for s in sections]
+    section_names = [s.get("name") or f"Section_{s['label']}" for s in sections]
+    if len(labels) != len(set(labels)) or len(section_names) != len(set(section_names)):
+        raise ValueError("Section view labels and names must be unique")
+    if set(section_names) & set(names):
+        raise ValueError("Section view name collides with a standard view")
+    for s in sections:
+        if s["parent"] not in names:
+            raise ValueError("Section view references an absent parent view")
+        if s["direction"] not in DIRECTIONS[s["cut"]["orientation"]]:
+            raise ValueError(
+                f"Section {s['label']}: direction {s['direction']} does not fit a "
+                f"{s['cut']['orientation']} cut line"
+            )
+        x, y = s["positionMm"]
+        if not (10 < x < 410 and 10 < y < 287):
+            raise ValueError("Section view anchor must be inside the A3 frame")
+    bounds = recipe.get("modelBoundsMm")
+    if bounds and any(a > b for a, b in zip(bounds["min"], bounds["max"])):
+        raise ValueError("modelBoundsMm min must not exceed max")
     return recipe
 
 

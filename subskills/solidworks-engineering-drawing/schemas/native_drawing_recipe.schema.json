@@ -23,6 +23,19 @@
         "positionMm": {"$ref": "#/$defs/point2"}, "expectedMm": {"type": "number", "exclusiveMinimum": 0},
         "prefix": {"type": "string"}, "suffix": {"type": "string"}}
     }},
+    "modelBoundsMm": {"type": "object", "additionalProperties": false, "required": ["min", "max"],
+      "properties": {"min": {"$ref": "#/$defs/point3"}, "max": {"$ref": "#/$defs/point3"}}},
+    "section_views": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false, "required": ["label", "parent", "cut", "direction", "positionMm"],
+      "properties": {"label": {"type": "string", "pattern": "^[A-Z]{1,2}$"},
+        "name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
+        "parent": {"enum": ["Front", "Top", "Right"]},
+        "cut": {"type": "object", "additionalProperties": false, "required": ["orientation", "positionMm"],
+          "properties": {"orientation": {"enum": ["vertical", "horizontal"]}, "positionMm": {"type": "number"}}},
+        "direction": {"enum": ["left", "right", "up", "down"]},
+        "positionMm": {"$ref": "#/$defs/point2"},
+        "scale": {"type": "number", "exclusiveMinimum": 0}}
+    }},
     "notes": {"type": "array", "items": {
       "type": "object", "additionalProperties": false, "required": ["text", "positionMm"],
       "properties": {"text": {"type": "string", "minLength": 1}, "positionMm": {"$ref": "#/$defs/point2"},

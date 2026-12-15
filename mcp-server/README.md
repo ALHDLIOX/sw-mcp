@@ -2,7 +2,7 @@
 
 ### Reusable drawing recipes
 
-`solidworks_generate_drawing_from_recipe` accepts `recipe_path`, `output_dir`, optional `source_model` and `version`. It uses the same validated runner as `python scripts/draw_from_recipe.py`: native associative dimensions, four standard views, a simple six-field A3 title block, save/reopen checks, PDF and PNG. Existing output files are protected. Start with `examples/peek_bracket_drawing.json`; see [the recipe workflow](../subskills/solidworks-engineering-drawing/references/recipe-workflow.md). The legacy `solidworks_generate_drawing` DrawingSpec contract is unchanged.
+`solidworks_generate_drawing_from_recipe` accepts `recipe_path`, `output_dir`, optional `source_model` and `version`. It uses the same validated runner as `python scripts/draw_from_recipe.py`: native associative dimensions, four standard views, optional `section_views` (cut line in model mm, projected onto the parent view), a simple six-field A3 title block, save/reopen checks, PDF and PNG. Existing output files are protected. Start with `examples/peek_bracket_drawing.json`; see [the recipe workflow](../subskills/solidworks-engineering-drawing/references/recipe-workflow.md). The legacy `solidworks_generate_drawing` DrawingSpec contract is unchanged.
 
 本目录提供一个本地 MCP Server，同时暴露无 CAD 开放格式工具和 SolidWorks COM 白名单工具。MCP 与 CAD Studio、Skill、CLI 共用能力清单和数据协议。
 
