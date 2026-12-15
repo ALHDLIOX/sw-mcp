@@ -430,6 +430,8 @@ def launch_solidworks(prog_id: str = PROG_ID, *, timeout_seconds: float | None =
 def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: str = "手动调用",
                        auto: bool = False, timeout_seconds: float | None = None,
                        only_pids: list[int] | None = None, unresponsive: bool = False,
+                       preempt: bool = False,
+                       after_kill: Callable[[list[int]], Mapping[str, Any] | None] | None = None,
                        platform: Platform | None = None,
                        environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     """@brief 重启 SolidWorks，返回结果字典（status 为 ok / blocked / error），预期内的失败不抛异常。
@@ -441,6 +443,13 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     ``unresponsive``：目标是“已注册但无响应”的实例。读文档清单在探活开着（SW_MCP_PROBE_TIMEOUT 大于 0）时
     一律走带超时的探活线程，手动重启也一样：实例卡死时读不到清单，按“读不到”处理，需要 ``force``
     才杀；不会在本线程上无限阻塞并一直占着全局锁。探活关闭时回到旧的直接读取。
+    ``preempt``（issue #69）：调用方没拿到全局锁、持锁线程卡在 COM 里时的抢占重启，要求 ``force``。
+    只结束一个目标：``only_pids`` 里仍存活的那个（服务连过的 PID），没有就取唯一的同会话实例，
+    多个同会话实例分不清时拒绝（SW_RESTART_PREEMPT_AMBIGUOUS）。文档清单一律走带超时的探活线程；
+    读得到未存盘（含状态读不出）时即使有 ``force`` 也拒绝；读不到（卡死）才凭 ``force`` 继续，
+    返回里 ``unsaved_check`` 为 ``unreadable``、``message`` 写明“无法确认未存盘文档”。
+    ``after_kill(killed_pids)`` 在进程确认退出后、启动前调用，返回字典表示中止并作为失败结果的附加字段
+    （抢占用它等持锁线程释放锁）；没有进程可杀时不调用。启动前若已有别的调用拉起了新实例，则不再重复启动。
     """
     plat = platform or Platform()
     log: list[str] = []
@@ -468,14 +477,27 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     all_pids = plat.list_pids()
     if all_pids is None:
         return failed("SW_PROCESS_STATE_UNAVAILABLE", "无法枚举 SolidWorks 进程（非 Windows 或枚举失败），已放弃重启。")
-    pids = [pid for pid in all_pids if only_pids is None or pid in only_pids]
-    # 只动和服务同会话的实例；别的会话或会话读不到的实例列出来但不碰。
-    untouched = [pid for pid in pids if plat.same_session(pid) is not True] if only_pids is None else []
-    pids = [pid for pid in pids if pid not in untouched]
+    if preempt:
+        if not force:
+            return blocked("SW_RESTART_PREEMPT_FORCE_REQUIRED", "抢占重启（不拿锁结束进程）需要 force=true。")
+        target = [pid for pid in (only_pids or []) if pid in all_pids]
+        if not target:
+            same = [pid for pid in all_pids if plat.same_session(pid) is True]
+            if len(same) > 1:
+                return blocked("SW_RESTART_PREEMPT_AMBIGUOUS",
+                               f"同会话有多个 SLDWORKS 进程 {same}，分不清服务用的是哪个；请手动结束要重启的那个进程。")
+            target = same
+        pids = target
+        untouched = [pid for pid in all_pids if pid not in pids]
+    else:
+        pids = [pid for pid in all_pids if only_pids is None or pid in only_pids]
+        # 只动和服务同会话的实例；别的会话或会话读不到的实例列出来但不碰。
+        untouched = [pid for pid in pids if plat.same_session(pid) is not True] if only_pids is None else []
+        pids = [pid for pid in pids if pid not in untouched]
     if untouched:
         note(logging.WARNING, f"另有 SLDWORKS 进程 {untouched} 不在本服务所在会话（或会话读不到），不会被重启")
 
-    documents = _snapshot_documents(plat, pids, timed=unresponsive or probe_timeout_seconds(environ) > 0)
+    documents = _snapshot_documents(plat, pids, timed=preempt or unresponsive or probe_timeout_seconds(environ) > 0)
     docs = documents["documents"]
     dirty = [d for d in docs if d["dirty"]]
     unknown = [d for d in docs if d["dirty"] is None]
@@ -495,10 +517,11 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
                            f"文档清单只覆盖 PID {doc_pid} 的实例，进程 {uncovered} 的未存盘状态读不到；"
                            "确认可丢弃后传 force=true。", uncovered_pids=uncovered, untouched_pids=untouched,
                            documents_before=documents)
-        if (dirty or unknown) and not force:
+        if (dirty or unknown) and (preempt or not force):
             return blocked("SW_RESTART_DIRTY_DOCUMENTS",
                            f"有 {len(dirty)} 个未存盘文档、{len(unknown)} 个未存盘状态读不出的文档；"
-                           "先保存，或确认可丢弃后传 force=true。",
+                           "先保存，或确认可丢弃后传 force=true。" if not preempt else
+                           "抢占重启不会丢弃未存盘修改：先保存，或等持锁操作结束后用普通重启。",
                            dirty_documents=dirty, unknown_documents=unknown, untouched_pids=untouched,
                            documents_before=documents)
     else:
@@ -533,9 +556,20 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     note(logging.INFO, f"已结束进程 {pids}，启动新实例")
     if shared_probe().abandon():  # 卡在旧实例上的探活线程不再有意义，换新线程服务新实例
         note(logging.INFO, "已丢弃卡在旧实例上的探活线程")
+    if after_kill is not None and pids:
+        stop = after_kill(list(pids))
+        if stop:
+            extra = dict(stop)
+            return failed(str(extra.pop("error_code", "SW_RESTART_AFTER_KILL_FAILED")),
+                          str(extra.pop("message", "结束进程后的收尾步骤失败")),
+                          killed_pids=pids, documents_before=documents, **extra)
 
+    already = [pid for pid in (plat.list_pids() or []) if pid not in all_pids] if preempt else []
     try:
-        plat.launch(executable)
+        if already:
+            note(logging.INFO, f"已有别的调用拉起了新实例 {already}，不再重复启动")
+        else:
+            plat.launch(executable)
     except Exception as exc:
         code = exc.code if isinstance(exc, RestartError) else "SW_RESTART_LAUNCH_FAILED"
         return failed(code, f"旧进程 {pids} 已结束，但启动新实例失败: {exc}；需要手动启动 SolidWorks。",
@@ -566,6 +600,11 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     }
     if auto:
         result["message"] = f"已自动重启 SolidWorks，原因：{reason}"
+    if preempt:
+        result["preempted"] = True
+        result["unsaved_check"] = "readable" if documents["readable"] else "unreadable"
+        if not documents["readable"]:
+            result["message"] = "已抢占重启：无法确认未存盘文档（SolidWorks 无响应，读不到文档清单），按 force=true 强杀。"
     return result
 
 

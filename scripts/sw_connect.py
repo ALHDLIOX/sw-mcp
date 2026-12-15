@@ -62,6 +62,9 @@ SW_ALWAYS_USE_DEFAULT_TEMPLATES = 111
 # Keep automation-started applications alive between MCP calls. COM proxies must
 # stay in their owning apartment, so this cache is local to the calling thread.
 _connection_state = threading.local()
+# 服务最近一次连上的 SolidWorks 进程号（跨线程可读；_connection_state 是线程本地的）。
+# solidworks_restart 抢占时只结束这个 PID，不误杀别的实例。
+last_connected_pid = None
 
 
 class SolidWorksConnectionError(RuntimeError):
@@ -453,6 +456,7 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
             processes = solidworks_processes()
             if processes is not None and pid in processes and (version is None or actual["year"] == int(version)):
                 model = _read_active_document(cached)
+                _remember_pid(pid)
                 metadata = {
                     "prog_id": prog_id, "requested_version": int(version) if version is not None else None,
                     "started_by_cad_studio": False, "actual_version": actual["year"],
@@ -556,7 +560,17 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
     if warnings:
         metadata["warnings"] = warnings
     _connection_state.application = sw
+    _remember_pid(metadata.get("process_id"))
     return (sw, model, metadata) if return_metadata else (sw, model)
+
+
+def _remember_pid(pid) -> None:
+    """记下最近连上的 SLDWORKS 进程号；读不到就不动。"""
+    global last_connected_pid
+    try:
+        last_connected_pid = int(pid) if pid else last_connected_pid
+    except (TypeError, ValueError):
+        pass
 
 
 def get_sw_version(sw):

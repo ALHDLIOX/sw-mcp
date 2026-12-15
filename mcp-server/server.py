@@ -503,6 +503,15 @@ class SolidWorksRestartInput(BaseInput):
         default=None, gt=0.0, le=600.0,
         description="Seconds to wait for the new instance to register with COM; default SW_MCP_RESTART_TIMEOUT or 120.",
     )
+    lock_timeout_seconds: Optional[float] = Field(
+        default=None, ge=0.0, le=600.0,
+        description="Seconds to wait for the SolidWorks lock. With force=true the default is SW_MCP_RESTART_LOCK_TIMEOUT or 5; "
+                    "if the lock is still held, SLDWORKS.exe is killed without it (preempt). Without force the default is the normal lock timeout.",
+    )
+    release_wait_seconds: float = Field(
+        default=30.0, ge=1.0, le=300.0,
+        description="Preempt only: seconds to wait for the stuck request to release the lock after the kill, before reporting it still running.",
+    )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -2025,7 +2034,7 @@ def _run_unlocked(operation, response_format: ResponseFormat, load_automation: b
 
 
 def _run_locked(operation, response_format: ResponseFormat, load_automation: bool = True,
-                timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS):
+                timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS, on_busy=None):
     """
     Run one SolidWorks COM operation under the global lock.
 
@@ -2046,6 +2055,11 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
     # 剩余时间用完时仍非阻塞试一次：锁正好空着就不该报超时。
     if not _acquire_sw_lock(max(remaining, 0.0)):
         holder = dict(_lock_state)
+        if on_busy is not None:  # 调用方愿意在锁被占时另走一条路（solidworks_restart 的抢占）
+            try:
+                return _finish_payload(on_busy(holder), response_format)
+            except Exception as exc:
+                return _tool_error(exc, response_format)
         payload = {
             "status": "error",
             "error_type": "SolidWorksBusyTimeout",
@@ -2570,7 +2584,7 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
     },
 )
 def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()) -> str:
-    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses without force=true when documents are unsaved or unreadable."""
+    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses without force=true when documents are unsaved or unreadable. With force=true and the SolidWorks lock held by a stuck request, kills the service's SLDWORKS.exe without the lock (refuses if unsaved documents are readable)."""
 
     def op():
         from scripts.sw_restart import restart_solidworks
@@ -2582,7 +2596,64 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
             _forget_restarted_instance()
         return result
 
-    return _run_locked(op, params.response_format, load_automation=False)
+    if not params.force:
+        timeout = DEFAULT_LOCK_TIMEOUT_SECONDS if params.lock_timeout_seconds is None else params.lock_timeout_seconds
+        return _run_locked(op, params.response_format, load_automation=False, timeout_seconds=timeout)
+    timeout = _restart_lock_timeout() if params.lock_timeout_seconds is None else params.lock_timeout_seconds
+    return _run_locked(op, params.response_format, load_automation=False, timeout_seconds=timeout,
+                       on_busy=lambda holder: _preempt_restart(params, holder))
+
+
+def _restart_lock_timeout() -> float:
+    """force 重启先试锁多久再抢占：SW_MCP_RESTART_LOCK_TIMEOUT，默认 5 秒。"""
+    try:
+        return max(0.0, float(os.environ.get("SW_MCP_RESTART_LOCK_TIMEOUT", "") or 5.0))
+    except ValueError:
+        return 5.0
+
+
+def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    锁被占时的抢占重启（#69）：不拿锁，直接结束服务连着的那个 SLDWORKS.exe。
+
+    结束进程后持锁线程的 COM 调用会抛 RPC 错误并释放锁；这里最多等 release_wait_seconds，
+    拿到锁后在持锁状态下拉起并附着新实例；等不到就返回“SW 已结束，但原请求的线程仍未退出”和 holder，
+    不拉起新实例（再调一次 force 重启，此时没有进程可杀、不再等锁，会直接拉起）。
+    杀进程的目标是服务最近连过的 PID（scripts.sw_connect.last_connected_pid）。
+    """
+    from scripts.sw_restart import restart_solidworks
+
+    held = {"value": False}
+
+    def after_kill(_killed):
+        if _acquire_sw_lock(params.release_wait_seconds):
+            held["value"] = True
+            _lock_state["operation"] = f"solidworks_restart（抢占后重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+            return None
+        return {
+            "error_code": "SW_RESTART_HOLDER_STILL_RUNNING",
+            "message": (f"SolidWorks 已结束，但原请求的线程仍未退出（等了 {params.release_wait_seconds:.0f} 秒仍占着锁）；"
+                        "未拉起新实例。线程退出后调用 solidworks_restart(confirm=true, force=true) 会直接拉起。"),
+            "holder": dict(_lock_state),
+        }
+
+    connect_module = sys.modules.get("scripts.sw_connect")
+    pid = getattr(connect_module, "last_connected_pid", None)
+    try:
+        result = restart_solidworks(
+            confirm=params.confirm, force=True, reason="solidworks_restart 抢占（锁被占用）",
+            timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+            only_pids=[pid] if pid else None, preempt=True, after_kill=after_kill)
+        result.setdefault("holder", holder)
+        if result.get("restarted"):
+            _forget_restarted_instance()
+        elif result.get("status") == "blocked" and result.get("error_code") == "SW_RESTART_CONFIRM_REQUIRED":
+            result["holder"] = holder
+            result["message"] += "（SW 操作锁正被占用，force 会抢占：不等锁直接结束进程。）"
+        return result
+    finally:
+        if held["value"]:
+            _release_sw_lock()
 
 
 @mcp.tool(

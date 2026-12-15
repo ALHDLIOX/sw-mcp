@@ -1,0 +1,179 @@
+"""solidworks_restart 抢占（#69）的离线测试：真线程制造持锁卡死，假进程表代替真实 SolidWorks。"""
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "mcp-server"))
+
+from scripts import sw_restart  # noqa: E402
+from scripts.sw_restart import restart_solidworks  # noqa: E402
+from tests.test_sw_restart import FakeDoc, FakeWorld  # noqa: E402
+
+import server  # noqa: E402
+
+
+class StuckHolder:
+    """一个持着 SW 锁、卡在“COM 调用”里的真线程；kill 后 COM 调用抛 RPC 错误并释放锁。"""
+
+    def __init__(self, tool="solidworks_list_documents"):
+        self.rpc_dead = threading.Event()
+        self.held = threading.Event()
+        self.error = None
+        self.tool = tool
+        self.thread = threading.Thread(target=self._run, name="stuck-holder")
+
+    def _run(self):
+        server._tool_context.name = self.tool
+        assert server._acquire_sw_lock(1)
+        self.held.set()
+        try:
+            self.rpc_dead.wait(20)  # 模态框里卡住的 COM 调用
+            if self.rpc_dead.is_set():
+                self.error = "RPC 服务器不可用"
+        finally:
+            server._release_sw_lock()
+
+    def start(self):
+        self.thread.start()
+        assert self.held.wait(5)
+        return self
+
+    def stop(self):
+        self.rpc_dead.set()
+        self.thread.join(5)
+
+
+@pytest.fixture
+def holder():
+    h = StuckHolder()
+    yield h
+    h.stop()
+    server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
+
+
+@pytest.fixture
+def world(monkeypatch):
+    w = FakeWorld(com_docs=None, register_after=0.0)  # 默认 COM 不可达：读不到文档（SW 卡死）
+    real_kill = w.kill
+
+    def kill(pid):
+        real_kill(pid)
+        if holder_ref:
+            holder_ref[0].rpc_dead.set()  # 进程没了，持锁线程的 COM 调用马上报 RPC 错误
+
+    holder_ref: list = []
+    w.kill_hook = holder_ref
+    w.kill = kill
+    monkeypatch.setattr(server, "_restart_platform", w.platform)
+    return w
+
+
+def fake_connect(monkeypatch, pid):
+    """不导入真实 sw_connect（会按需装 COM 依赖），只给服务一个“最近连过的 PID”。"""
+    monkeypatch.setitem(sys.modules, "scripts.sw_connect", types.SimpleNamespace(last_connected_pid=pid))
+
+
+def call(**kwargs):
+    return json.loads(server.solidworks_restart(server.SolidWorksRestartInput(**kwargs)))
+
+
+def test_without_force_busy_lock_returns_timeout_with_holder(holder, world):
+    holder.start()
+    payload = call(confirm=True, lock_timeout_seconds=0.05)
+    assert payload["error_type"] == "SolidWorksBusyTimeout"
+    assert payload["holder"]["tool"] == "solidworks_list_documents"
+    assert world.killed == [] and not holder.rpc_dead.is_set()
+
+
+def test_force_preempts_kills_and_reattaches(holder, world):
+    world.kill_hook.append(holder)
+    holder.start()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=5)
+    assert payload["status"] == "ok" and payload["restarted"] is True and payload["preempted"] is True
+    assert world.killed == [100] and payload["new_pid"] == 200
+    assert holder.error == "RPC 服务器不可用"          # 原持锁线程收到异常并释放了锁
+    assert payload["unsaved_check"] == "unreadable" and "无法确认未存盘文档" in payload["message"]
+    assert payload["holder"]["tool"] == "solidworks_list_documents"
+    assert "saved" not in payload
+    assert server._sw_lock.acquire(timeout=1)          # 抢占结束后锁已释放
+    server._sw_lock.release()
+
+
+def test_force_preempt_requires_confirm(holder, world):
+    holder.start()
+    payload = call(force=True, lock_timeout_seconds=0.05)
+    assert payload["status"] == "blocked" and payload["error_code"] == "SW_RESTART_CONFIRM_REQUIRED"
+    assert world.killed == []
+
+
+def test_preempt_refuses_readable_dirty_documents_even_with_force(holder, world):
+    world.com_docs = [FakeDoc("a.SLDPRT", True)]
+    holder.start()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
+    assert payload["status"] == "blocked" and payload["error_code"] == "SW_RESTART_DIRTY_DOCUMENTS"
+    assert world.killed == [] and not holder.rpc_dead.is_set()
+
+
+def test_preempt_with_readable_clean_documents_proceeds(holder, world):
+    world.com_docs = [FakeDoc("a.SLDPRT", False)]
+    world.kill_hook.append(holder)
+    holder.start()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=5)
+    assert payload["status"] == "ok" and payload["unsaved_check"] == "readable"
+
+
+def test_holder_never_releases_returns_within_cap(holder, world):
+    holder.start()  # 不挂 kill_hook：持锁线程对杀进程无反应
+    started = time.monotonic()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+    assert time.monotonic() - started < 5
+    assert payload["status"] == "error" and payload["error_code"] == "SW_RESTART_HOLDER_STILL_RUNNING"
+    assert "原请求的线程仍未退出" in payload["message"]
+    assert payload["holder"]["tool"] == "solidworks_list_documents"
+    assert payload["killed_pids"] == [100] and world.launched == []
+
+
+def test_retry_after_kill_launches_without_waiting_for_lock(holder, world):
+    holder.start()
+    call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+    assert world.pids == []
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+    assert payload["status"] == "ok" and world.launched == [world.exe]  # 没有进程可杀，不再等锁，直接拉起
+
+
+def test_preempt_kills_only_the_connected_pid(holder, world, monkeypatch):
+    fake_connect(monkeypatch, 101)
+    world.pids = [100, 101]
+    world.kill_hook.append(holder)
+    holder.start()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=5)
+    assert payload["status"] == "ok" and world.killed == [101]
+    assert 100 in world.pids and payload["untouched_pids"] == [100]
+
+
+def test_preempt_refuses_when_target_ambiguous(holder, world, monkeypatch):
+    fake_connect(monkeypatch, None)
+    world.pids = [100, 101]
+    holder.start()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
+    assert payload["error_code"] == "SW_RESTART_PREEMPT_AMBIGUOUS" and world.killed == []
+
+
+def test_preempt_requires_force_at_function_level(world):
+    result = restart_solidworks(confirm=True, preempt=True, platform=world.platform())
+    assert result["error_code"] == "SW_RESTART_PREEMPT_FORCE_REQUIRED" and world.killed == []
+
+
+def test_free_lock_with_force_keeps_normal_path(world):
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
+    assert payload["status"] == "ok" and "preempted" not in payload
+    assert world.killed == [100]
