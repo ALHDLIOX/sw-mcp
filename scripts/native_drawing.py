@@ -13,6 +13,14 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from .drawing_model_target import (
+    KIND_ANY,
+    ProjectionError,
+    read_view_values,
+    resolve_target,
+    summary,
+    uses_model_targets,
+)
 from .drawing_recipe import SIMPLE_TITLE_BOX, drawing_spec, load_recipe, resolve_entity
 
 
@@ -48,6 +56,7 @@ def _catalog(model, get):
                         "type": "circle",
                         "centerMm": [x * 1000 for x in data[:3]],
                         "radiusMm": data[6] * 1000,
+                        "axisMm": data[3:6],  # 单位向量，投影匹配时判断是否正对视图
                         "object": edge,
                     }
                 )
@@ -165,20 +174,84 @@ def _simple_sheet(drawing, recipe, get):
     }
 
 
-def _annotate(drawing, views, recipe, catalog, get):
+def _leader_attachment(note, views, recipe, catalog, bounds, crosscheck=None):
+    """指引线注释：箭头点投影到所在视图，附着到最近的实体；容差内找不到会抛错。"""
+    leader = note["leader"]
+    view = views[leader["view"]]
+    if crosscheck:
+        crosscheck(view, leader["view"])
+    center, scale = read_view_values(view)
+    target = {k: leader[k] for k in ("pointMm", "edge") if k in leader}
+    resolved = resolve_target(
+        target, leader["view"], recipe, catalog, bounds, center, scale,
+        recipe.get("projectionToleranceMm"),
+    )
+    return view, resolved
+
+
+# aligned 用智能尺寸 AddDimension2（真机待验证）；值由 expectedMm 回读校验兜底。
+DIMENSION_METHODS = {
+    "horizontal": "AddHorizontalDimension2",
+    "vertical": "AddVerticalDimension2",
+    "aligned": "AddDimension2",
+    "diameter": "AddDiameterDimension2",
+}
+
+
+def _precheck_entities(recipe, catalog):
+    """建图前先解析 entities 尺寸的实体；targets 尺寸按视图投影，到标注阶段再解析。"""
+    for d in recipe["dimensions"]:
+        for entity in d.get("entities", []):
+            resolve_entity(entity, catalog)
+
+
+def _same_model_entity(a, b):
+    if a["type"] != b["type"] or len(a["model"]) != len(b["model"]):
+        return False
+    pairs = [(a["model"], b["model"]), (a["model"], b["model"][::-1])]
+    return any(all(math.dist(p, q) < 1e-6 for p, q in zip(x, y)) for x, y in pairs)
+
+
+def _resolve_dimension_targets(dim, view, recipe, catalog, bounds, crosscheck=None):
+    """尺寸的模型坐标目标：点只认顶点，边认直线边；每个都做投影检查。"""
+    if crosscheck:
+        crosscheck(view, dim["view"])
+    center, scale = read_view_values(view)
+    resolved = []
+    for target in dim["targets"]:
+        try:
+            resolved.append(
+                resolve_target(
+                    target, dim["view"], recipe, catalog, bounds, center, scale,
+                    recipe.get("projectionToleranceMm"),
+                    kinds=("vertex",) if "pointMm" in target else KIND_ANY,
+                )
+            )
+        except ProjectionError as exc:
+            raise ProjectionError(f"尺寸 {dim['id']}：{exc}", exc.candidates) from exc
+    objects = [r["object"] for r in resolved]
+    # 不能用 is：同一个顶点经不同的边取到会是不同的 COM 包装对象；按类型和模型坐标判断。
+    if len(resolved) == 2 and _same_model_entity(resolved[0], resolved[1]):
+        raise ValueError(f"尺寸 {dim['id']}：两个目标落在同一个实体上")
+    return objects, resolved
+
+
+def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None, crosscheck=None):
     results = []
     for dim in recipe["dimensions"]:
         drawing.ClearSelection2(True)
         view = views[dim["view"]]
         drawing.ActivateView(view.Name)
-        for i, descriptor in enumerate(dim["entities"]):
-            if not view.SelectEntity(resolve_entity(descriptor, catalog), i > 0):
+        if "targets" in dim:
+            objects, resolved = _resolve_dimension_targets(
+                dim, view, recipe, catalog, bounds, crosscheck
+            )
+        else:
+            objects, resolved = [resolve_entity(d, catalog) for d in dim["entities"]], None
+        for i, entity in enumerate(objects):
+            if not view.SelectEntity(entity, i > 0):
                 raise RuntimeError("Dimension selection failed: " + dim["id"])
-        method = {
-            "horizontal": "AddHorizontalDimension2",
-            "vertical": "AddVerticalDimension2",
-            "diameter": "AddDiameterDimension2",
-        }[dim["kind"]]
+        method = DIMENSION_METHODS[dim["kind"]]
         x, y = [v / 1000 for v in dim["positionMm"]]
         dd = get(drawing, method, x, y, 0)
         if dd is None:
@@ -195,18 +268,21 @@ def _annotate(drawing, views, recipe, catalog, get):
             if key in dim:
                 dd.SetText(index, dim[key])
         _font(get(dd, "GetAnnotation"), get)
-        results.append({"id": dim["id"], "value_mm": actual})
+        item = {"id": dim["id"], "value_mm": actual}
+        if resolved:
+            item["targets"] = [summary(r) for r in resolved]
+        results.append(item)
     for note in recipe.get("notes", []):
         drawing.ActivateView("")
-        _note(
-            drawing,
-            get,
-            note["text"],
-            note["positionMm"],
-            note.get("heightMm", 3),
-            views.get(note.get("view")),
-            resolve_entity(note["entity"], catalog) if note.get("entity") else None,
-        )
+        view, entity = views.get(note.get("view")), None
+        if note.get("entity"):
+            entity = resolve_entity(note["entity"], catalog)
+        elif note.get("leader"):
+            view, resolved = _leader_attachment(note, views, recipe, catalog, bounds, crosscheck)
+            entity = resolved["object"]
+            if leader_out is not None:
+                leader_out.append({"text": note["text"], "attached": summary(resolved)})
+        _note(drawing, get, note["text"], note["positionMm"], note.get("heightMm", 3), view, entity)
     drawing.ActivateView("")
     drawing.ClearSelection2(True)
     return results
@@ -308,11 +384,9 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
             model = session.open(str(source), read_only=True, silent=True)
             catalog = _catalog(model, get)
             # Resolve geometry before creating the drawing; unsupported topology fails once.
-            for d in recipe["dimensions"]:
-                for entity in d["entities"]:
-                    resolve_entity(entity, catalog)
+            _precheck_entities(recipe, catalog)
             bounds = None
-            if recipe.get("section_views"):
+            if recipe.get("section_views") or uses_model_targets(recipe):
                 from .drawing_section import resolve_bounds
 
                 bounds = resolve_bounds(recipe, model)  # 切线越界在建图前报错
@@ -348,15 +422,30 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
                     view, [x / 1000 for x in item["positionMm"]]
                 )
                 views[item["name"]] = view
-            result["created_dimensions"] = _annotate(
-                drawing, views, recipe, catalog, get
-            )
             if recipe.get("section_views"):
+                # 先建剖视图：指引线注释可能落在剖视图里。
                 from .drawing_section import build_section_views
 
                 result["section_views"] = build_section_views(
                     drawing, views, recipe, bounds
                 )
+            leader_notes = []
+            crosscheck = None
+            if uses_model_targets(recipe):
+                from .drawing_model_target import default_transform_points, make_crosscheck
+
+                crosscheck = make_crosscheck(
+                    recipe, bounds,
+                    lambda v, pts: default_transform_points(session.sw, v, pts),
+                    recipe.get("projectionToleranceMm"),
+                )
+            result["created_dimensions"] = _annotate(
+                drawing, views, recipe, catalog, get, bounds, leader_notes, crosscheck
+            )
+            if crosscheck:
+                result["projection_crosscheck"] = crosscheck.report
+            if leader_notes:
+                result["leader_notes"] = leader_notes
             if not drawing.ForceRebuild3(False) or not session.save(drawing, str(drw)):
                 raise RuntimeError("Drawing rebuild/save failed")
             requirements = [

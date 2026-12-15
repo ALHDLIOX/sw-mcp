@@ -16,10 +16,12 @@
         "positionMm": {"$ref": "#/$defs/point2"}, "centerMarks": {"type": "integer", "minimum": 0}}
     }},
     "dimensions": {"type": "array", "minItems": 1, "items": {
-      "type": "object", "additionalProperties": false, "required": ["id", "view", "kind", "entities", "positionMm", "expectedMm"],
+      "type": "object", "additionalProperties": false, "required": ["id", "view", "kind", "positionMm", "expectedMm"],
+      "oneOf": [{"required": ["entities"]}, {"required": ["targets"]}],
       "properties": {"id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
-        "view": {"type": "string"}, "kind": {"enum": ["horizontal", "vertical", "diameter"]},
+        "view": {"type": "string"}, "kind": {"enum": ["horizontal", "vertical", "aligned", "diameter"]},
         "entities": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"$ref": "#/$defs/entity"}},
+        "targets": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"$ref": "#/$defs/modelTarget"}},
         "positionMm": {"$ref": "#/$defs/point2"}, "expectedMm": {"type": "number", "exclusiveMinimum": 0},
         "prefix": {"type": "string"}, "suffix": {"type": "string"}}
     }},
@@ -40,8 +42,12 @@
       "type": "object", "additionalProperties": false, "required": ["text", "positionMm"],
       "properties": {"text": {"type": "string", "minLength": 1}, "positionMm": {"$ref": "#/$defs/point2"},
         "view": {"type": "string"}, "entity": {"$ref": "#/$defs/entity"},
+        "leader": {"type": "object", "additionalProperties": false, "required": ["view"],
+          "properties": {"view": {"type": "string"}, "pointMm": {"$ref": "#/$defs/point3"}, "edge": {"$ref": "#/$defs/lineEdge"}},
+          "oneOf": [{"required": ["pointMm"]}, {"required": ["edge"]}]},
         "heightMm": {"type": "number", "minimum": 1.5, "maximum": 6}}
     }},
+    "projectionToleranceMm": {"type": "number", "exclusiveMinimum": 0, "default": 0.5},
     "titleBlock": {"type": "object", "additionalProperties": false, "required": ["title", "drawingNumber"],
       "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 45},
         "drawingNumber": {"type": "string", "minLength": 1, "maxLength": 24},
@@ -50,6 +56,12 @@
   "$defs": {
     "point2": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
     "point3": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "modelTarget": {"oneOf": [
+      {"type": "object", "additionalProperties": false, "required": ["pointMm"], "properties": {"pointMm": {"$ref": "#/$defs/point3"}}},
+      {"type": "object", "additionalProperties": false, "required": ["edge"], "properties": {"edge": {"$ref": "#/$defs/lineEdge"}}}
+    ]},
+    "lineEdge": {"type": "object", "additionalProperties": false, "required": ["startMm", "endMm"],
+      "properties": {"startMm": {"$ref": "#/$defs/point3"}, "endMm": {"$ref": "#/$defs/point3"}}},
     "entity": {"oneOf": [
       {"type": "object", "additionalProperties": false, "required": ["type", "pointMm"],
         "properties": {"type": {"const": "vertex"}, "pointMm": {"$ref": "#/$defs/point3"}}},
