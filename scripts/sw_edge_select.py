@@ -144,19 +144,35 @@ def _reverse_evaluate(curve, point_m):
 
 
 def _curve_end_params(curve):
-    """@brief 曲线自身的参数范围 (起, 止)；读不到返回 None。
+    """@brief 曲线自身的参数范围 (起, 止, 是否周期)；读不到返回 None。
 
     真机待验证：12-11 实测 IEdge.GetEndParams 报 "Parameter not optional"，
     ICurve.GetEndParams 在 dynamic.Dispatch 下能否取回 ByRef 输出还没验证。
+    返回布局按 [起, 止, isClosed, isPeriodic] 读；早绑定（makepy）会多一个前置返回值
+    (retval, 起, 止, isClosed, isPeriodic)，长度 >= 5 时跳过第一项。
     """
     try:
         values = list(get_com_member(curve, "GetEndParams") or [])
+        if len(values) >= 5:
+            values = values[1:]
         start, end = float(values[0]), float(values[1])
+        periodic = bool(values[3]) if len(values) >= 4 else False
     except Exception:
         return None
     if not (math.isfinite(start) and math.isfinite(end)) or end <= start:
         return None
-    return start, end
+    return start, end, periodic
+
+
+def _point_on_edge(edge, point_m, tolerance_m):
+    """@brief 点（米）是否在棱上：IEdge.GetClosestPointOn 求最近点看距离；读不到返回 None。真机待验证。"""
+    try:
+        closest = [float(v) for v in list(get_com_member(edge, "GetClosestPointOn", *point_m) or [])[:3]]
+    except Exception:
+        return None
+    if len(closest) != 3 or not all(math.isfinite(v) for v in closest):
+        return None
+    return math.dist(closest, point_m) <= tolerance_m
 
 
 def _evaluate_point_m(curve, parameter):
@@ -170,13 +186,17 @@ def _evaluate_point_m(curve, parameter):
 
 def _edge_length_and_mid(curve, start_m, end_m, is_circle, circle_radius_m=None,
                          reverse_evaluate=_reverse_evaluate, end_params=_curve_end_params,
-                         evaluate_point=_evaluate_point_m):
+                         evaluate_point=_evaluate_point_m, on_edge=None):
     """@brief 求棱长（米）、曲线上的中点（米，可为 None）、length_source。
 
     不用 GetCurveParams2 的 t0/t1（和 GetCurve 的参数空间对不上，见 #38），
     改用它给的起点、终点（准确），经 ReverseEvaluate 换算成曲线自己的参数再 GetLength3。
-    闭合棱：圆取 2πr，其他取曲线自身参数范围。ReverseEvaluate 失败或结果不合理时退回弦长，
-    length_source 记 "chord_fallback"（闭合棱无弦长可退，返回 (None, None, ...) 由调用方记错误）。
+    闭合棱：圆取 2πr，其他取曲线自身参数范围。
+    周期曲线（圆弧等）的棱可能跨参数接缝，[低, 高] 这段会是补弧：
+    用 on_edge(点) 判断两段弧的中点哪个在棱上，选对的那段（补弧长 = 一周长 - 另一段，
+    中点参数 = 高 + (周期 - (高 - 低)) / 2 再回绕）；判断不了就退回弦长。
+    ReverseEvaluate 失败或结果不合理时退回弦长，length_source 记 "chord_fallback"
+    （闭合棱无弦长可退，返回 (None, None, ...) 由调用方记错误）。
     COM 调用都可注入，真机待验证。
     """
     chord = math.dist(start_m, end_m)
@@ -186,24 +206,52 @@ def _edge_length_and_mid(curve, start_m, end_m, is_circle, circle_radius_m=None,
         span = end_params(curve)
         if span is None:
             return None, None, "closed_unavailable"
-        return float(get_com_member(curve, "GetLength3", *span)), None, "curve_span"
+        return float(get_com_member(curve, "GetLength3", span[0], span[1])), None, "curve_span"
 
     t0 = reverse_evaluate(curve, start_m)
     t1 = reverse_evaluate(curve, end_m)
-    if t0 is not None and t1 is not None and t0 != t1:
-        low, high = sorted((t0, t1))
-        length = float(get_com_member(curve, "GetLength3", low, high))
-        if not math.isfinite(length) or length <= 0:
-            raise ValueError("GetLength3 返回非有限或非正长度")
-        # 曲线长度不可能短于弦长；短了说明参数落错了位置（如周期曲线绕了反向）。
-        if length >= chord * (1 - 1e-6):
-            mid = evaluate_point(curve, (low + high) / 2.0)
-            if mid is not None:
-                d0, d1 = math.dist(mid, start_m), math.dist(mid, end_m)
-                limit = length * (1 + 1e-6)
-                if d0 <= limit and d1 <= limit and d0 + d1 >= chord * (1 - 1e-6):
-                    return length, mid, "reverse_evaluate"
-            return length, None, "reverse_evaluate"
+    if t0 is None or t1 is None:
+        return chord, None, "chord_fallback"
+    low, high = sorted((t0, t1))
+    if low == high:
+        return chord, None, "chord_fallback"
+    direct = float(get_com_member(curve, "GetLength3", low, high))
+    if not math.isfinite(direct) or direct <= 0:
+        raise ValueError("GetLength3 返回非有限或非正长度")
+
+    tolerance = max(1e-5, chord * 1e-4)
+    ends = end_params(curve)
+    periodic = ends is not None and ends[2]
+    candidates = [(direct, (low + high) / 2.0)]
+    if periodic:
+        start_t, stop_t, _ = ends
+        period = stop_t - start_t
+        total = float(get_com_member(curve, "GetLength3", start_t, stop_t))
+        if not math.isfinite(total) or total <= direct or high - low >= period:
+            return chord, None, "chord_fallback"
+        wrapped = high + (period - (high - low)) / 2.0
+        wrapped = start_t + (wrapped - start_t) % period
+        candidates.append((total - direct, wrapped))
+
+    for length, parameter in candidates:
+        # 曲线长度不可能短于弦长；短了说明参数落错了位置。
+        if length < chord * (1 - 1e-6):
+            continue
+        mid = evaluate_point(curve, parameter)
+        if on_edge is not None and mid is not None:
+            verdict = on_edge(mid)
+        else:
+            verdict = None
+        if periodic and verdict is not True:
+            continue  # 周期曲线必须确认中点在棱上，才能在两段弧里选
+        if mid is not None and verdict is not False:
+            d0, d1 = math.dist(mid, start_m), math.dist(mid, end_m)
+            limit = length * (1 + 1e-6)
+            if d0 <= limit and d1 <= limit and d0 + d1 >= chord * (1 - 1e-6):
+                return length, mid, "reverse_evaluate"
+        if periodic:
+            continue
+        return length, None, "reverse_evaluate"  # 非周期：长度可信，只是中点不合理，中点退回弦中点
     return chord, None, "chord_fallback"
 
 
@@ -300,17 +348,23 @@ def describe_edge(edge, index=0):
             try:
                 length_m, curve_mid_m, source = _edge_length_and_mid(
                     curve, [v / _MM_PER_M for v in start_mm], [v / _MM_PER_M for v in end_mm],
-                    bool(descriptor["is_circle"]), radius_m)
+                    bool(descriptor["is_circle"]), radius_m,
+                    on_edge=lambda point: _point_on_edge(edge, point, max(1e-5, math.dist(start_mm, end_mm) / 1000.0 * 1e-4)))
                 if length_m is None:
                     raise ValueError("闭合曲线取不到参数范围")
                 descriptor["length_mm"] = _positive_mm(length_m)
                 descriptor["length_source"] = source
+                if source == "chord_fallback" and descriptor["is_line"] is not True:
+                    descriptor["errors"].append(
+                        "读取边长：曲线棱参数反求失败，length_mm 是弦长近似（chord_fallback），不是弧长")
                 if curve_mid_m is not None:
                     chord_mid_mm = _to_mm(curve_mid_m)
+                    descriptor["mid_point_source"] = "curve"
             except Exception as exc:
                 descriptor["errors"].append(f"读取边长失败: {exc}")
     if chord_mid_mm is not None:
         descriptor["mid_point_mm"] = [round(v, 6) for v in chord_mid_mm]
+        descriptor.setdefault("mid_point_source", "chord")
 
     if descriptor["is_line"] is True and descriptor["direction"] is None and curve is not None:
         try:
@@ -635,7 +689,9 @@ def select_edges(model, edge_spec, clear_first=True, mark=0):
             {
                 "index": item["index"],
                 "length_mm": item.get("length_mm"),
+                "length_source": item.get("length_source"),
                 "mid_point_mm": item.get("mid_point_mm"),
+                "mid_point_source": item.get("mid_point_source"),
                 "is_circle": item.get("is_circle"),
                 "diameter_mm": item.get("diameter_mm"),
                 "convexity": item.get("convexity"),

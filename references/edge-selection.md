@@ -158,7 +158,7 @@ model.FeatureManager.FeatureFillet(195, radius, 0, 0)   # (Options, Radius, R1, 
 
 实现先取得 ICurve，再读取参数并校验官方布局和有限数值。反向边按打包的 SenseFlag 恢复曲线参数；未知布局、无效参数、NaN、Infinity 和非正长度均报告错误。短圆弧的直径可以远大于弧长，因此不能以“直径与弧长同量级”作为合法性条件。
 
-整圆可能没有起止顶点，此时使用已验证的曲线参数端点。直线方向使用端点差或 `LineParams` 的方向向量，不能把终点坐标直接当方向。`position_mm` 当前比较的是起止端点平均位置，不代表一般曲线的弧长中点；复杂曲线定位需要另外的几何证据。
+整圆可能没有起止顶点，此时使用已验证的曲线参数端点。直线方向使用端点差或 `LineParams` 的方向向量，不能把终点坐标直接当方向。`mid_point_mm` 优先取曲线上的参数中点（圆弧即弧中点），由起止点经 `ReverseEvaluate` 反求参数，并核对到两端点的距离；`Evaluate2` 失败或核对不过时退回起止端点的弦中点。`mid_point_source`（`curve` / `chord`）标明是哪一种，`position_mm` 比较的就是这个点，圆弧棱别按弦中点手算坐标。`length_source` 标明长度来源：`reverse_evaluate` / `circle` / `curve_span` / `chord_fallback`；曲线棱出现 `chord_fallback` 时 `length_mm` 只是弦长近似，同时在 `errors` 里提示。
 
 pywin32 成员绑定失败时，兼容路径从实际对象的名称绑定或类型信息取得 GetCurve 的成员 ID，再调用 COM；不硬编码 DISPID。SolidWorks 的部分实际边线对象不提供类型信息；如果名称绑定也不可用，就明确报错。真实执行错误不会被当作绑定失败盲目重试。获取失败时保留错误，不能以空 `errors` 冒充成功。
 

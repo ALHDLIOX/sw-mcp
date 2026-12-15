@@ -10,6 +10,7 @@ import pytest
 @pytest.fixture(autouse=True)
 def _stub_sw_connect(monkeypatch):
     """sw_edge_select 顶部会导入 sw_connect（Mac 上会去装 pywin32），换成桩。"""
+    import scripts  # noqa: F401  单独跑本文件时也要先把 scripts 包导入
     stub = types.ModuleType("scripts.sw_connect")
     stub.get_com_member = _gm
     stub.create_empty_dispatch_variant = lambda: None
@@ -81,6 +82,16 @@ class Edge:
     def GetEndVertex(self):
         return Vertex(self.end)
 
+    def GetClosestPointOn(self, x, y, z):
+        """棱上离 (x,y,z) 最近的点：在 [a0, a1] 弧上投影，超出取端点。"""
+        c = self.curve
+        ang = math.atan2(y, x) % (2 * math.pi)
+        a0, a1 = c.a0 % (2 * math.pi), c.a1 % (2 * math.pi)
+        inside = (a0 <= ang <= a1) if a0 <= a1 else (ang >= a0 or ang <= a1)
+        if inside:
+            return list(c._pt(ang))
+        return list(min((c._pt(a0), c._pt(a1)), key=lambda q: math.dist(q, (x, y, z))))
+
     def GetCurveParams2(self):  # t0/t1 故意对不上曲线参数空间
         return [*self.start, *self.end, 0.0, 1.0, 0.0, 0.0, struct.unpack("<d", struct.pack("<ii", 0, 1))[0]]
 
@@ -143,7 +154,59 @@ def test_implausible_length_falls_back_to_chord():
 def test_implausible_midpoint_keeps_length_but_uses_chord_mid():
     c = ArcCurve(0.05, 0.0, math.pi / 2)
     c.Evaluate2 = lambda t, n: (5.0, 5.0, 5.0)  # 离端点远得离谱
+    c.GetEndParams = lambda: (_ for _ in ()).throw(RuntimeError("非周期曲线，取不到"))
     a, b = c._pt(0.0), c._pt(math.pi / 2)
     d = _edge_select().describe_edge(Edge(c, a, b))
     assert d["length_source"] == "reverse_evaluate"
     assert d["mid_point_mm"] == pytest.approx([(a[i] + b[i]) * 500 for i in range(3)])
+
+
+def _seam_edge(a0, a1, r=0.05):
+    c = ArcCurve(r, a0, a1)
+    return c, Edge(c, c._pt(a0), c._pt(a1))
+
+
+def test_arc_crossing_parameter_seam_uses_short_arc():
+    """审查复现：r=50 mm、-45°→45° 的圆弧跨参数接缝，真长 78.54 mm，不能算成补弧 235.62。"""
+    r = 0.05
+    c, e = _seam_edge(-math.pi / 4, math.pi / 4, r)
+    d = _edge_select().describe_edge(e)
+    assert d["length_mm"] == pytest.approx(r * math.pi / 2 * 1000, rel=1e-6)
+    assert d["length_source"] == "reverse_evaluate"
+    assert d["mid_point_mm"] == pytest.approx([r * 1000, 0.0, 0.0], abs=1e-3)
+    assert d["mid_point_source"] == "curve"
+    assert not d["errors"]
+
+
+def test_arc_ending_on_seam():
+    """终点落在接缝上：ReverseEvaluate 返回 0 而不是整圈，仍取棱所在的那段。"""
+    r = 0.05
+    c, e = _seam_edge(math.pi * 1.5, 2 * math.pi, r)
+    d = _edge_select().describe_edge(e)
+    assert d["length_mm"] == pytest.approx(r * math.pi / 2 * 1000, rel=1e-6)
+    assert d["mid_point_mm"] == pytest.approx(
+        [r * math.cos(math.pi * 1.75) * 1000, r * math.sin(math.pi * 1.75) * 1000, 0.0], abs=1e-3)
+
+
+def test_periodic_arc_without_on_edge_check_falls_back_and_warns():
+    """周期曲线又无法确认中点在棱上：不猜，退回弦长并在 errors 里说明。"""
+    c, e = _seam_edge(-math.pi / 4, math.pi / 4)
+    e.GetClosestPointOn = lambda x, y, z: (_ for _ in ()).throw(RuntimeError("x"))
+    d = _edge_select().describe_edge(e)
+    assert d["length_source"] == "chord_fallback"
+    assert any("chord_fallback" in err for err in d["errors"])
+
+
+def test_chord_fallback_on_curve_is_reported_in_errors():
+    c = ArcCurve(0.05, 0.0, math.pi / 2, reverse_fails=True)
+    d = _edge_select().describe_edge(Edge(c, c._pt(0.0), c._pt(math.pi / 2)))
+    assert d["length_source"] == "chord_fallback"
+    assert d["mid_point_source"] == "chord"
+    assert any("chord_fallback" in err for err in d["errors"])
+
+
+def test_end_params_byref_layout_with_return_value():
+    from scripts import sw_edge_select as m
+    class C:
+        GetEndParams = staticmethod(lambda: (True, 1.0, 5.0, False, True))
+    assert m._curve_end_params(C()) == (1.0, 5.0, True)
