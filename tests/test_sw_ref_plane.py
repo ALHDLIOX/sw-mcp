@@ -922,3 +922,79 @@ def test_sketch_slot_passes_full_width_to_create_sketch_slot() -> None:
     assert args[1] == 0          # CenterCenter
     assert args[2] == pytest.approx(0.006)
     assert args[3:9] == (0.0, 0.03, 0, 0.02, 0.03, 0)
+
+
+# ---- issue #52：凸台建好后核对体积 ----
+
+def _volume_pipeline(server_mod, monkeypatch, volumes, deleted):
+    """volumes：依次返回的体积（mm³），None 代表读不到；deleted 收集被删的特征名。"""
+    _fake_sketch_pipeline(server_mod, monkeypatch, FakeOps(), {})
+    seq = iter(volumes)
+    monkeypatch.setattr(server_mod, "read_volume_mm3", lambda model: next(seq), raising=False)
+    monkeypatch.setattr(server_mod, "delete_feature",
+                        lambda model, name, **kw: deleted.append(name) or {"status": "ok"}, raising=False)
+
+
+def _boss(server_mod, **kw):
+    return server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+        shape="circle", radius_mm=5.0, depth_mm=3.0, **kw))
+
+
+def test_boss_volume_unchanged_returns_warning_with_delta(server_mod, monkeypatch):
+    deleted = []
+    _volume_pipeline(server_mod, monkeypatch, [1000.0, 1000.0], deleted)
+    payload = _boss(server_mod)
+    assert payload["status"] == "warning" and payload["feature_created"] is True
+    assert payload["volume_delta_mm3"] == 0.0 and payload["volume_check"] == "no_change"
+    assert any("direction" in w for w in payload["warnings"]) and deleted == []
+
+
+def test_boss_volume_grows_returns_ok_with_delta(server_mod, monkeypatch):
+    _volume_pipeline(server_mod, monkeypatch, [1000.0, 1000.0 + 3.141592653589793 * 25 * 3], [])
+    payload = _boss(server_mod)
+    assert payload["status"] == "ok" and payload["volume_check"] == "ok"
+    assert payload["volume_delta_mm3"] == pytest.approx(235.619449, abs=1e-3)
+    assert "warnings" not in payload
+
+
+def test_boss_volume_small_fraction_of_theory_is_flagged(server_mod, monkeypatch):
+    _volume_pipeline(server_mod, monkeypatch, [1000.0, 1000.5], [])  # 理论 235.6，只增 0.5 < 1%
+    assert _boss(server_mod)["status"] == "warning"
+
+
+def test_boss_fail_on_no_volume_change_errors_and_deletes_feature(server_mod, monkeypatch):
+    deleted = []
+    _volume_pipeline(server_mod, monkeypatch, [1000.0, 1000.0], deleted)
+    payload = _boss(server_mod, fail_on_no_volume_change=True)
+    assert payload["status"] == "error" and payload["feature_deleted"] is True
+    assert payload["feature_created"] is False and deleted == ["凸台-拉伸1"]
+    assert payload["volume_delta_mm3"] == 0.0
+
+
+def test_boss_volume_unreadable_is_unavailable_and_keeps_ok(server_mod, monkeypatch):
+    deleted = []
+    _volume_pipeline(server_mod, monkeypatch, [None, None], deleted)
+    payload = _boss(server_mod, fail_on_no_volume_change=True)
+    assert payload["status"] == "ok" and payload["volume_check"] == "unavailable"
+    assert "volume_delta_mm3" not in payload and deleted == []
+
+
+def test_cut_skips_volume_check(server_mod, monkeypatch):
+    _volume_pipeline(server_mod, monkeypatch, [], [])  # 一旦读体积就 StopIteration
+    payload = _boss(server_mod, cut=True)
+    assert payload["status"] == "ok" and "volume_check" not in payload
+
+
+def test_extrude_sketch_boss_warns_when_volume_unchanged(server_mod, monkeypatch):
+    seq = iter([500.0, 500.0])
+    monkeypatch.setattr(server_mod, "read_volume_mm3", lambda model: next(seq), raising=False)
+    monkeypatch.setattr(server_mod, "_active_edit_model", lambda component: (None, object(), "part"), raising=False)
+    monkeypatch.setattr(server_mod, "mm", lambda v: v / 1000.0, raising=False)
+    monkeypatch.setattr(server_mod, "get_com_member", gm, raising=False)
+    monkeypatch.setattr(server_mod, "extrude_boss",
+                        lambda *a, **k: types.SimpleNamespace(Name="凸台-拉伸2"), raising=False)
+    monkeypatch.setattr(server_mod, "list_feature_dimensions", lambda model, name: [], raising=False)
+    monkeypatch.setattr(server_mod, "_model_summary", lambda model: {}, raising=False)
+    payload = server_mod.solidworks_extrude_sketch(
+        server_mod.SolidWorksExtrudeSketchInput(sketch_name="草图2", depth_mm=3.0))
+    assert payload["status"] == "warning" and payload["volume_delta_mm3"] == 0.0

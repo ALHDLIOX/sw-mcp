@@ -182,6 +182,7 @@ def _load_automation_modules_locked() -> None:
         "describe_convexity": edge_select.describe_convexity,
         "collect_mass_properties": measure.collect_mass_properties,
         "collect_bounding_box": measure.collect_bounding_box,
+        "read_volume_mm3": measure.read_volume_mm3,
         "inspect_interference": measure.inspect_interference,
         "load_design_spec": design_spec.load_design_spec,
         "validate_design_spec": design_spec.validate_design_spec,
@@ -875,6 +876,11 @@ class SolidWorksSketchOnPlaneInput(BaseInput):
         description="Fully define the sketch and return its driving dimension names for later in-place edits.",
     )
     feature_name: Optional[str] = Field(default=None, max_length=120)
+    fail_on_no_volume_change: bool = Field(
+        default=False,
+        description="Boss only: when the part volume does not grow (the boss sits entirely inside existing "
+                    "material), return an error and delete the new feature instead of returning a warning.",
+    )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -891,6 +897,11 @@ class SolidWorksExtrudeSketchInput(BaseInput):
         default="",
         max_length=512,
         description="Optional component name or path inside the active assembly.",
+    )
+    fail_on_no_volume_change: bool = Field(
+        default=False,
+        description="Boss only: when the part volume does not grow (the boss sits entirely inside existing "
+                    "material), return an error and delete the new feature instead of returning a warning.",
     )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
@@ -1801,6 +1812,73 @@ def _active_edit_model(component_ref=""):
     if component_model is None:
         raise RuntimeError(f"无法读取组件文档: {reference}")
     return sw, component_model, "component"
+
+
+def _safe_volume_mm3(model):
+    """读零件体积（mm³），读不到返回 None；读取函数异常也不外抛。"""
+    try:
+        return read_volume_mm3(model)
+    except Exception:
+        return None
+
+
+def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_change):
+    """凸台建好后核对体积是否增加（issue #52）。
+
+    返回 (fields, error_payload)：fields 并入正常返回；error_payload 非 None 表示
+    fail_on_no_change 触发，已尝试删除刚建的特征，调用方直接返回它。
+    理论增量已知时阈值取其 1%，未知时只认“几乎没变”（< 1e-3 mm³）。
+    """
+    after = _safe_volume_mm3(model)
+    if volume_before is None or after is None:
+        return {"volume_check": "unavailable"}, None
+    delta = after - volume_before
+    threshold = 0.01 * theory_mm3 if theory_mm3 else 1e-3
+    fields = {"volume_check": "ok", "volume_delta_mm3": round(delta, 6)}
+    if theory_mm3:
+        fields["expected_volume_mm3"] = round(theory_mm3, 6)
+    if delta >= threshold:
+        return fields, None
+    hint = "凸台可能整个落在已有材料里，换 direction 或 reverse。"
+    fields["volume_check"] = "no_change"
+    name = str(get_com_member(feature, "Name") or "")
+    if not fail_on_no_change:
+        fields["status"] = "warning"
+        fields["warnings"] = [hint]
+        return fields, None
+    deleted, delete_error = False, None
+    try:
+        delete_feature(model, name, allow_sketch=False)
+        deleted = True
+    except Exception as error:
+        delete_error = str(error)
+    err = {
+        "status": "error",
+        "feature_created": not deleted,
+        "feature_name": name,
+        "feature_deleted": deleted,
+        "message": hint + (" 已删除刚建的特征。" if deleted else f" 删除特征失败：{delete_error}，请手动 delete_feature。"),
+        **{k: v for k, v in fields.items() if k != "status"},
+    }
+    return fields, err
+
+
+def _boss_theory_volume_mm3(params, sketch_xy):
+    """凸台理论体积增量（mm³）；形状无法精确算时返回 None。"""
+    d = params.depth_mm
+    if params.shape == "circle":
+        return math.pi * params.radius_mm ** 2 * d
+    if params.shape == "rectangle":
+        return params.width_mm * params.height_mm * d
+    if params.shape == "corner_rectangle":
+        (x1, y1), (x2, y2) = sketch_xy[0], sketch_xy[1]
+        return abs(x2 - x1) * abs(y2 - y1) * 1e6 * d  # 草图坐标是米
+    if params.shape == "slot":
+        (x1, y1), (x2, y2) = sketch_xy[0], sketch_xy[1]
+        length = math.hypot(x2 - x1, y2 - y1) * 1000.0
+        r = params.radius_mm
+        return (2 * r * length + math.pi * r * r) * d
+    return None
 
 
 def _model_summary(model) -> Dict[str, Any]:
@@ -3168,6 +3246,8 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
 
         # 318 实测：direction=True 时凸台逆草图法向、切除顺草图法向；面上草图法向朝外，默认取 False
         direction = _face_cut_into_material(params, "direction", False)
+        check_boss = not params.cut
+        volume_before = _safe_volume_mm3(model) if check_boss else None
         if params.midplane and params.cut:
             feature = extrude_cut_midplane(model, sketch_ref, mm(params.depth_mm))
         elif params.midplane:
@@ -3206,17 +3286,27 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         if params.shape in ("circle", "slot"):
             checks = sw_ref_plane.check_feature_axes(
                 feature, placement, mm(params.radius_mm), str(get_com_member(feature, "Name")))
+        volume_fields = {}
+        if check_boss:
+            volume_fields, volume_error = _boss_volume_check(
+                model, volume_before, _boss_theory_volume_mm3(params, sketch_xy), feature,
+                params.fail_on_no_volume_change)
+            if volume_error is not None:
+                volume_error.update(shape=params.shape, sketch_name=str(sketch_ref))
+                return volume_error
         sketch_plane = sw_ref_plane.public_placement(placement)
         if sketch_plane is not None:
             if params.face_point_mm is not None:
                 sketch_plane["face_point_mm"] = list(params.face_point_mm)
             if checks is not None:
                 sketch_plane["axis_check"] = checks
+        warnings = warnings + volume_fields.pop("warnings", [])
         return {
-            "status": "ok",
+            "status": volume_fields.pop("status", "ok"),
             "shape": params.shape,
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
+            **volume_fields,
             **({"warnings": warnings} if warnings else {}),
             "sketch_name": str(sketch_ref),
             "depth_mm": params.depth_mm,
@@ -3243,6 +3333,8 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
     def op():
         _sw, model, scope = _active_edit_model(params.component)
         depth = mm(params.depth_mm)
+        check_boss = not params.cut
+        volume_before = _safe_volume_mm3(model) if check_boss else None
         if params.cut and params.midplane:
             feature = extrude_cut_midplane(model, params.sketch_name, depth, direction=params.direction, flip=params.flip)
         elif params.cut:
@@ -3261,10 +3353,19 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
                 "document": _model_summary(model),
             }
         feature_name = str(get_com_member(feature, "Name") or "")
+        volume_fields = {}
+        if check_boss:
+            # 已有草图的形状未知，没有理论增量，只认体积几乎没变
+            volume_fields, volume_error = _boss_volume_check(
+                model, volume_before, None, feature, params.fail_on_no_volume_change)
+            if volume_error is not None:
+                volume_error.update(sketch_name=params.sketch_name, scope=scope)
+                return volume_error
         return {
-            "status": "ok",
+            "status": volume_fields.pop("status", "ok"),
             "feature_created": True,
             "feature_name": feature_name,
+            **volume_fields,
             "sketch_name": params.sketch_name,
             "operation": "cut" if params.cut else ("midplane" if params.midplane else "boss"),
             "dimensions": list_feature_dimensions(model, feature_name),
