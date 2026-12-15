@@ -126,3 +126,67 @@ def test_real_save_failure_is_still_an_error(monkeypatch):
     assert result["status"] == "error"
     assert result["error_code"] == "TOOL_OPERATION_FAILED"
     assert "saved" in result["failed_fields"]
+
+
+def _fake_inspect(n):
+    """@brief 生成 n 个假实体（含曲面体、一个出错实体）和同数量特征。"""
+    bodies = [
+        {"name": f"Part{i % 5}-{i}", "type": 1 if i % 10 == 0 else 0, "color": None,
+         "bounds_mm": [i, 0, 0, i + 1, 2, 3], "volume_mm3": 1.0, "face_count": 6}
+        for i in range(n)
+    ]
+    if n > 3:
+        bodies[2]["error"] = "bad"
+    return {"status": "ok", "process_id": 1, "save_requested": False, "manual_review_required": True,
+            "bodies": bodies, "features": [{"name": f"F{i}", "type": "Boss"} for i in range(n)]}
+
+
+def test_inspect_default_is_summary_when_many_bodies():
+    """@brief 199 个实体默认只返回汇总，且小于 10k 字符。"""
+    out = native.paginate_inspect(_fake_inspect(199))
+    assert len(json.dumps(out, ensure_ascii=False)) < 10000
+    assert out["total_bodies"] == 199 and out["returned"] == 0 and "bodies" not in out
+    s = out["summary"]
+    assert s["solid_bodies"] + s["surface_bodies"] == 199 and s["surface_bodies"] == 20
+    assert s["bounds_mm"] == [0, 0, 0, 199, 2, 3]
+    assert s["error_items"] == ["Part2-2"] and sum(s["by_group"].values()) == 199
+    assert out["feature_count"] == 199 and "offset" in out["hint"]
+
+
+def test_inspect_paging_collects_every_body():
+    """@brief 逐页取明细能拿全 199 个实体，不重不漏。"""
+    names, offset = [], 0
+    while offset is not None:
+        out = native.paginate_inspect(_fake_inspect(199), max_bodies=60, offset=offset)
+        assert out["returned"] == len(out["bodies"]) and out["total_bodies"] == 199
+        names += [b["name"] for b in out["bodies"]]
+        offset = out["next_offset"]
+    assert names == [b["name"] for b in _fake_inspect(199)["bodies"]]
+
+
+def test_inspect_name_filter_and_summary_only():
+    """@brief name_filter 按子串生效；少量实体也可强制汇总。"""
+    out = native.paginate_inspect(_fake_inspect(199), name_filter="part3-")
+    assert out["total_bodies"] == 40 and all("Part3-" in b["name"] for b in out["bodies"])
+    assert native.paginate_inspect(_fake_inspect(3), summary_only=True)["summary"]["solid_bodies"] == 2
+
+
+def test_inspect_small_result_unchanged():
+    """@brief 3 个实体、未指定参数时输出与原来完全一致。"""
+    raw = _fake_inspect(3)
+    assert native.paginate_inspect(raw) is raw
+
+
+def test_inspect_tool_pages_through_mcp(monkeypatch, tmp_path):
+    """@brief 经 MCP 注册的工具：199 个实体默认汇总，指定 max_bodies 返回明细。"""
+    monkeypatch.setattr(server, "_load_automation_modules", lambda: None)
+    monkeypatch.setattr(server, "pythoncom", None)
+    monkeypatch.setattr(server, "connect_solidworks", lambda **kw: (object(), None), raising=False)
+    monkeypatch.setattr(server, "_artifact_access", lambda: SimpleNamespace(publish=lambda payload: []))
+    monkeypatch.setattr(native, "invoke_native", lambda *a, **k: _fake_inspect(199))
+    fn = server.mcp._tool_manager._tools["solidworks_inspect_native_geometry"].fn
+    target = str(tmp_path / "t.sldprt")
+    full = asyncio.run(fn(native.InspectInput(expected_document_path=target)))
+    assert len(full) < 10000 and json.loads(full)["total_bodies"] == 199
+    page = json.loads(asyncio.run(fn(native.InspectInput(expected_document_path=target, max_bodies=10))))
+    assert page["returned"] == 10 and page["next_offset"] == 10
