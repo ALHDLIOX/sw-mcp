@@ -451,8 +451,9 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     读得到未存盘（含状态读不出）时即使有 ``force`` 也拒绝；读不到（卡死）才凭 ``force`` 继续，
     返回里 ``unsaved_check`` 为 ``unreadable``、``message`` 写明“无法确认未存盘文档”。
     文档清单读到的实例 PID 必须等于目标 PID，对不上按读不到处理（``unsaved_check: "unreadable"``）。
-    ``rebuild_dirty_paths``（只用于抢占）：持锁的 review 开始前是干净、只因 review 重建才变脏的文档路径，
-    这些文档不算用户修改、不拦；返回里 ``review_dirty_documents`` 列出它们。
+    ``rebuild_dirty_paths``（只用于抢占）：持锁的 review 开始前干净的文档路径（含装配体子件）；它们现在变脏
+    只可能是 review 重建造成的，不算用户修改、不拦，返回里 ``review_dirty_documents`` 列出它们。
+    review 前就脏的、快照里没有的（review 期间新开的）照样拦。
     ``before_kill(pids)`` 在杀进程前一刻调用，返回字典则放弃并返回 blocked（抢占用它复核持锁者没换）。
     ``after_kill(killed_pids)`` 在进程确认退出后、启动前调用（没有进程可杀时 killed_pids 为空，也调用），
     返回字典表示中止并作为失败结果的附加字段（抢占用它等持锁线程释放锁、拿到锁才拉起）。启动前若已有别的调用拉起了新实例，则不再重复启动。

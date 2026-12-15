@@ -321,60 +321,69 @@ def test_free_lock_with_force_keeps_normal_path(world):
     assert world.killed == [100]
 
 
-# #87 真机：review_active 的重建会把文档标脏，抢占时只放行“review 开始前干净、只因重建变脏”的那一份。
-REVIEW_PATH = r"C:\out\b86_many.SLDPRT"
+# #87 真机：review_active 的重建会把文档（含装配体子件）标脏；抢占时放行 review 开始前干净的文档。
+ASM = r"C:\out\b84_asm.SLDASM"
+SUB1 = r"C:\out\b92_asm.SLDASM"
+SUB2 = r"C:\out\b91_boss.SLDPRT"
 
 
-def _review_holder(dirty_before):
-    h = StuckHolder("solidworks_review_active")
+def _review_holder(clean_paths, tool="solidworks_review_active"):
+    h = StuckHolder(tool)
     h.start()
-    server._lock_state["review_doc"] = {"path": REVIEW_PATH, "dirty_before": dirty_before}
+    server._lock_state["review_clean_paths"] = clean_paths
     return h
 
 
 def _stop(h):
     h.stop()
-    server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None, "review_doc": None})
+    server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None,
+                               "review_clean_paths": None})
 
 
-def test_preempt_review_allows_doc_dirtied_only_by_rebuild(world):
-    world.com_docs = [FakeDoc("b86_many.SLDPRT", True, REVIEW_PATH.lower()), FakeDoc("b.SLDPRT", False, r"C:\out\b.SLDPRT")]
-    h = _review_holder(False)
+def _asm_docs():
+    return [FakeDoc("b84_asm.SLDASM", True, ASM.lower()), FakeDoc("b92_asm.SLDASM", True, SUB1),
+            FakeDoc("b91_boss.SLDPRT", True, SUB2)]
+
+
+def test_preempt_review_allows_assembly_and_subparts_clean_before_review(world):
+    world.com_docs = _asm_docs()
+    h = _review_holder([ASM, SUB1, SUB2])
     world.kill_hook.append(h)
     try:
         payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=5)
         assert payload["status"] == "ok" and payload["preempted"] is True
-        assert [d["title"] for d in payload["review_dirty_documents"]] == ["b86_many.SLDPRT"]
+        assert [d["title"] for d in payload["review_dirty_documents"]] == ["b84_asm.SLDASM", "b92_asm.SLDASM",
+                                                                           "b91_boss.SLDPRT"]
         assert "review 重建" in payload["review_dirty_note"]
     finally:
         _stop(h)
 
 
-def test_preempt_review_refuses_doc_dirty_before_review(world):
-    world.com_docs = [FakeDoc("b86_many.SLDPRT", True, REVIEW_PATH)]
-    h = _review_holder(True)
+def test_preempt_review_refuses_subpart_dirty_before_review(world):
+    world.com_docs = _asm_docs()
+    h = _review_holder([ASM, SUB1])  # b91_boss 在 review 前就脏，不在干净快照里
     try:
         payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
         assert payload["error_code"] == "SW_RESTART_DIRTY_DOCUMENTS" and world.killed == []
+        assert [d["title"] for d in payload["dirty_documents"]] == ["b91_boss.SLDPRT"]
     finally:
         _stop(h)
 
 
-def test_preempt_review_refuses_other_dirty_document(world):
-    world.com_docs = [FakeDoc("b86_many.SLDPRT", True, REVIEW_PATH), FakeDoc("b.SLDPRT", True, r"C:\out\b.SLDPRT")]
-    h = _review_holder(False)
+def test_preempt_review_refuses_document_opened_during_review(world):
+    world.com_docs = _asm_docs() + [FakeDoc("new.SLDPRT", True, r"C:\out\new.SLDPRT")]
+    h = _review_holder([ASM, SUB1, SUB2])
     try:
         payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
         assert payload["error_code"] == "SW_RESTART_DIRTY_DOCUMENTS" and world.killed == []
-        assert [d["title"] for d in payload["dirty_documents"]] == ["b.SLDPRT"]
+        assert [d["title"] for d in payload["dirty_documents"]] == ["new.SLDPRT"]
     finally:
         _stop(h)
 
 
-def test_review_doc_ignored_for_other_holder_tools(world):
-    world.com_docs = [FakeDoc("b86_many.SLDPRT", True, REVIEW_PATH)]
-    h = StuckHolder("solidworks_list_edges").start()
-    server._lock_state["review_doc"] = {"path": REVIEW_PATH, "dirty_before": False}
+def test_review_clean_paths_ignored_for_other_holder_tools(world):
+    world.com_docs = _asm_docs()
+    h = _review_holder([ASM, SUB1, SUB2], tool="solidworks_list_edges")
     try:
         payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
         assert payload["error_code"] == "SW_RESTART_DIRTY_DOCUMENTS" and world.killed == []

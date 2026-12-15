@@ -448,7 +448,7 @@ _lock_state: Dict[str, Any] = {
     "thread": None,
     "operation": None,
     "tool": None,  # 持锁的工具名（线程池包装登记），operation 没写时用它说明“谁占着”
-    "review_doc": None,  # review_active 开始前本文档的 {"path", "dirty_before"}，抢占时区分“重建标脏”和用户修改
+    "review_clean_paths": None,  # review_active 开始前干净的已打开文档路径，抢占时区分“重建标脏”和用户修改
 }
 
 
@@ -2231,13 +2231,13 @@ def _acquire_sw_lock(timeout_seconds: float) -> bool:
         "thread": threading.current_thread().name,
         "operation": None,
         "tool": getattr(_tool_context, "name", None),
-        "review_doc": None,
+        "review_clean_paths": None,
     })
     return True
 
 
 def _release_sw_lock() -> None:
-    _lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None, "review_doc": None})
+    _lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None, "review_clean_paths": None})
     _sw_lock.release()
 
 
@@ -2956,9 +2956,7 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
 
     connect_module = sys.modules.get("scripts.sw_connect")
     pid = getattr(connect_module, "last_connected_pid", None)
-    review_doc = holder.get("review_doc") or {}
-    rebuild_dirty = ([review_doc.get("path")] if holder.get("tool") == "solidworks_review_active"
-                     and review_doc.get("path") and review_doc.get("dirty_before") is False else None)
+    rebuild_dirty = holder.get("review_clean_paths") if holder.get("tool") == "solidworks_review_active" else None
     try:
         result = restart_solidworks(
             confirm=params.confirm, force=True, reason="solidworks_restart 抢占（锁被占用）",
@@ -4906,11 +4904,17 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
 
     def op():
         sw, model = _active_model_required()
-        try:  # 抢占重启用：review 开始前本文档是否干净（#87；review 的重建会把它标脏）
-            _lock_state["review_doc"] = {"path": str(sw_documents.get_com_member(model, "GetPathName") or ""),
-                                         "dirty_before": sw_documents.read_save_flag(model)}
+        clean = []  # 抢占重启用（#87）：review 开始前干净的已打开文档（含装配体子件），review 的重建会把它们标脏
+        try:
+            for doc in sw_documents.read_open_documents(sw):
+                try:
+                    if sw_documents.read_save_flag(doc) is False:
+                        clean.append(str(sw_documents.get_com_member(doc, "GetPathName") or ""))
+                except Exception:
+                    pass  # 读不到的不算干净：抢占时照样拦
         except Exception:
             pass
+        _lock_state["review_clean_paths"] = clean
         now = datetime.now()
         output_dir = params.output_dir or str(
             SERVER_DIR.parent / "output" / "review" / f"{now:%Y%m%d-%H%M%S}-{now.microsecond // 1000:03d}"
