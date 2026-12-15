@@ -159,10 +159,13 @@ def default_create_cut_line(drawing, parent_view, start_mm, end_mm):
 
     drawing.ActivateView(parent_view.Name)
     sketch = drawing.SketchManager
+    # 12-16 真机（SW 2024）：激活视图后草图原点在视图 Position，不是图纸原点；
+    # 按图纸绝对坐标画会整体偏出一个 Position，切线落到别的视图里。
+    origin = [float(v) * 1000 for v in get(parent_view, "Position")[:2]]
+    a = [start_mm[0] - origin[0], start_mm[1] - origin[1]]
+    b = [end_mm[0] - origin[0], end_mm[1] - origin[1]]
     sketch.InsertSketch(True)
-    segment = sketch.CreateLine(
-        start_mm[0] / 1000, start_mm[1] / 1000, 0, end_mm[0] / 1000, end_mm[1] / 1000, 0
-    )
+    segment = sketch.CreateLine(a[0] / 1000, a[1] / 1000, 0, b[0] / 1000, b[1] / 1000, 0)
     sketch.InsertSketch(True)
     if segment is None:
         raise RuntimeError("切线创建失败")
