@@ -45,6 +45,7 @@ _READ: frozenset[str] = frozenset({
     "design_spec_validate",
     "solidworks_list_documents",
     "solidworks_list_components",
+    "solidworks_get_selection",
     "solidworks_inspect_features",
 })
 

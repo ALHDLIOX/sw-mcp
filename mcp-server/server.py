@@ -60,6 +60,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
+from scripts import sw_selection  # noqa: E402
 from scripts import sw_import_step  # noqa: E402
 from scripts import sw_documents  # noqa: E402
 from scripts import sw_feature_tree  # noqa: E402
@@ -1194,6 +1195,13 @@ class SolidWorksListComponentsInput(BaseInput):
     name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of component name.")
     recursive: bool = Field(default=False, description="Include components inside sub-assemblies.")
     limit: int = Field(default=200, ge=1, le=2000, description="Max components returned; extra marks truncated=true.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SolidWorksGetSelectionInput(BaseInput):
+    """Input for reading the current selection."""
+
+    max_items: int = Field(default=50, ge=1, le=500, description="Max selected items returned; extra marks truncated=true.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -3863,6 +3871,22 @@ def solidworks_list_components(params: SolidWorksListComponentsInput = SolidWork
         result = sw_component_state.list_components(
             asm, sw_component_state.ComponentOps(), params.name_filter, params.recursive, params.limit)
         return {"status": "ok", **result, "document": _model_summary(asm)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_get_selection",
+    title="Get Current Selection",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_get_selection(params: SolidWorksGetSelectionInput = SolidWorksGetSelectionInput()) -> str:
+    """Read the active document's current selection: type, owning component, selection point (mm), face/edge geometry, feature (read-only)."""
+
+    def op():
+        _sw, model = _active_model_required()
+        result = sw_selection.get_selection(model, params.max_items)
+        return {"status": "ok", **result, "document": _model_summary(model)}
 
     return _run_locked(op, params.response_format)
 
