@@ -4107,18 +4107,20 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
     },
 )
 def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
-    """Open a SolidWorks document by absolute path and make it available for later MCP tools."""
+    """Open a SolidWorks document by absolute path and make it the active document. reused=true means it was already open; fails if it cannot be activated."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
+        state: Dict[str, Any] = {}
         model = open_document(
             sw,
             params.path,
             read_only=params.read_only,
             silent=params.silent,
             raise_on_error=True,
+            state=state,
         )
-        return {"status": "ok", "document": _model_summary(model)}
+        return {"status": "ok", "document": _model_summary(model), **state}
 
     return _run_locked(op, params.response_format)
 

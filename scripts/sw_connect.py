@@ -20,6 +20,10 @@ except ImportError:
 
 pythoncom, win32com_client, VARIANT = import_com_dependencies()
 try:
+    from . import sw_documents
+except ImportError:
+    import sw_documents
+try:
     from .sw_process import solidworks_processes
 except ImportError:
     from sw_process import solidworks_processes
@@ -819,7 +823,8 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
     return model
 
 
-def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=False, configure_import=None):
+def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=False, configure_import=None,
+                  state=None):
     """
     打开已有文档。
 
@@ -830,9 +835,10 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         silent: 是否静默打开
         raise_on_error: 打开失败时是否抛出异常
         configure_import: 可选回调，仅外来 CAD 文件用：LoadFile4 前拿到导入数据对象，可改其属性
+        state: 可选字典，成功时写入 reused（复用了已打开文档）和 active（回读确认是活动文档）
 
     返回:
-        IModelDoc2 对象
+        IModelDoc2 对象；返回的文档一定是活动文档，切不过去时抛 ActivationMismatchError（不受 raise_on_error 影响）
     """
     file_path = _expand_path(file_path)
     if not os.path.exists(file_path):
@@ -849,6 +855,9 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
     except Exception:
         existing_model = None
     if existing_model is not None:
+        sw_documents.ensure_active(sw, existing_model)
+        if state is not None:
+            state.update(reused=True, active=True)
         print(f"已复用打开文档: {file_path}")
         return existing_model
 
@@ -919,6 +928,9 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
             if len(values) > 2 and values[2] is not None:
                 warnings.value = int(values[2])
     if model:
+        sw_documents.ensure_active(sw, model)
+        if state is not None:
+            state.update(reused=False, active=True)
         print(f"已打开: {file_path}")
     else:
         message = f"打开失败, 错误码: {errors.value} ({classify_sw_file_load_errors(errors.value)}), 警告码: {warnings.value} ({classify_sw_file_load_warnings(warnings.value)})"
