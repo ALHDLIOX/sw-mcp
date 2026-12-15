@@ -1,6 +1,6 @@
 """带显式目标与证据的原生圆截面路径、STEP 导入和组件替换。"""
 from __future__ import annotations
-import json, math, os, subprocess
+import json, math, os, re, subprocess
 from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -47,6 +47,17 @@ class Target(Strict):
     expected_document_path: str = Field(min_length=1)
     response_format: Literal['json','markdown'] = 'json'
 
+# @brief 实体（或组件）超过该数量且调用方未指定分页参数时，inspect 默认只返回汇总。
+INSPECT_SUMMARY_THRESHOLD = 30
+# @brief 分页未指定 max_bodies 时每页条数。
+INSPECT_DEFAULT_PAGE = 50
+
+class InspectInput(Target):
+    summary_only: bool = False
+    max_bodies: int | None = Field(default=None, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+    name_filter: str = ''
+
 class BuildInput(Target):
     spec_path: str = Field(min_length=1)
     dry_run: bool = True
@@ -83,6 +94,70 @@ def invoke_native(sw, target, action, **values):
     proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(Path(__file__).with_suffix('.ps1')),'-InteropRoot',str(interop)],input=request,capture_output=True,encoding='utf-8',errors='replace',timeout=240,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if proc.returncode: raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
     return json.loads(proc.stdout.lstrip('\ufeff'))
+
+
+def _group_key(name):
+    """@brief 取顶层组件/特征名：去掉子装配路径和结尾的序号（Body-3、Part<2>、Boss[4]）。"""
+    top = str(name or '').split('/')[0]
+    return re.sub(r'[-_ ]?[<\[(]?\d+[>\])]?$', '', top) or top or '(未命名)'
+
+
+def paginate_inspect(result, summary_only=False, max_bodies=None, offset=0, name_filter=''):
+    """
+    @brief 对 inspect 结果做汇总或分页；实体少且未指定参数时原样返回。
+    纯 Python 后处理，不碰 COM；实体多时 features 只给数量，避免结果过大。
+    """
+    key = 'bodies' if 'bodies' in result else 'components' if 'components' in result else None
+    if key is None:
+        return result
+    rows = result[key]
+    if name_filter:
+        needle = name_filter.lower()
+        rows = [r for r in rows if needle in str(r.get('name', '')).lower()]
+    paged = max_bodies is not None or offset > 0 or bool(name_filter)
+    if not summary_only and not paged and len(rows) <= INSPECT_SUMMARY_THRESHOLD:
+        return result
+    out = {k: v for k, v in result.items() if k not in (key, 'features')}
+    out['total_bodies'] = len(rows)
+    out['item_kind'] = key
+    if 'features' in result:
+        out['feature_count'] = len(result['features'])
+    if name_filter:
+        out['name_filter'] = name_filter
+    if summary_only or not paged:
+        groups = {}
+        for r in rows:
+            g = _group_key(r.get('name'))
+            groups[g] = groups.get(g, 0) + 1
+        top = sorted(groups.items(), key=lambda kv: (-kv[1], kv[0]))
+        summary = {
+            'by_group': dict(top[:30]),
+            'group_count': len(groups),
+        }
+        if len(top) > 30:
+            summary['by_group_other'] = sum(n for _, n in top[30:])
+        if key == 'bodies':
+            summary['solid_bodies'] = sum(1 for r in rows if r.get('type') == 0)
+            summary['surface_bodies'] = sum(1 for r in rows if r.get('type') == 1)
+            boxes = [r['bounds_mm'] for r in rows if isinstance(r.get('bounds_mm'), list) and len(r['bounds_mm']) == 6]
+            if boxes:
+                summary['bounds_mm'] = [min(b[i] for b in boxes) for i in range(3)] + [max(b[i] for b in boxes) for i in range(3, 6)]
+        out['summary'] = summary
+        out['returned'] = 0
+        out['next_offset'] = None
+        args = {'max_bodies': INSPECT_DEFAULT_PAGE, 'offset': 0}
+        if name_filter:
+            args['name_filter'] = name_filter
+        out['detail_args'] = args
+        out['hint'] = '实体较多，仅返回汇总；取明细请带上 detail_args 的参数（max_bodies 必须带），再按返回的 next_offset 翻页。'
+        return out
+    size = max_bodies or INSPECT_DEFAULT_PAGE
+    page = rows[offset:offset + size]
+    out[key] = page
+    out['returned'] = len(page)
+    out['offset'] = offset
+    out['next_offset'] = offset + size if offset + size < len(rows) else None
+    return out
 
 
 def _unverified_host_payload(sw):
@@ -126,9 +201,16 @@ def register_tools(mcp, connect, run_locked, response_enum):
         return run_locked(op,response_enum(params.response_format))
 
     @mcp.tool(name='solidworks_inspect_native_geometry',annotations={'readOnlyHint':True,'destructiveHint':False})
-    def inspect(params:Target)->str:
-        """读取实体名称、包围盒、体积、错误和组件变换，不保存。"""
-        return run(params,'inspect')
+    def inspect(params:InspectInput)->str:
+        """读取实体名称、包围盒、体积、错误和组件变换，不保存。超过 30 个实体且未指定分页参数时只返回汇总（实体数、分组统计、总包围盒、出错实体）；用 max_bodies/offset 分页取明细，name_filter 按名称子串筛选；返回 total_bodies、returned、next_offset。"""
+        def op():
+            sw,_=connect(wait_seconds=1)
+            blocked=_unverified_host_payload(sw)
+            if blocked:
+                return blocked
+            result=invoke_native(sw,params.expected_document_path,'inspect')
+            return paginate_inspect(result,getattr(params,'summary_only',False),getattr(params,'max_bodies',None),getattr(params,'offset',0),getattr(params,'name_filter',''))
+        return run_locked(op,response_enum(params.response_format))
 
     @mcp.tool(name='solidworks_build_round_sweeps',annotations={'readOnlyHint':False,'destructiveHint':False})
     def build(params:BuildInput)->str:
