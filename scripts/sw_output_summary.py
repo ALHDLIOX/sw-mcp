@@ -28,6 +28,9 @@ FAILED_LIMIT = 20
 ERRORS_LIMIT = 10
 # 指定了 offset 或 name_filter 但没给 limit 时的默认页大小
 DEFAULT_PAGE = 50
+# 单条较大的明细用更小的页：文档带长路径、孔带坐标和轴
+DOCUMENTS_PAGE = 30
+HOLES_PAGE = 30
 
 HOLE_SECTIONS = ("holes", "hole_groups", "slot_arc_candidates", "cylindrical_faces")
 
@@ -46,6 +49,14 @@ def paginate(items: List[Any], limit: Optional[int], offset: Optional[int],
         "limit": size,
         "next_offset": end if end < len(items) else None,
     }
+
+
+def detail_args(limit: int, name_filter: str = "", **extra: Any) -> Dict[str, Any]:
+    """汇总里给调用方的“取第一页明细要带的参数”（与 #85 的 detail_args 同一约定）。"""
+    args: Dict[str, Any] = {**extra, "limit": limit, "offset": 0}
+    if name_filter:
+        args["name_filter"] = name_filter
+    return args
 
 
 def is_default_call(*, summary_only: Optional[bool] = None, limit: Optional[int] = None,
@@ -89,10 +100,12 @@ def shape_documents(result: Dict[str, Any], *, summary_only: Optional[bool] = No
             "dirty_count": sum(1 for d in docs if d.get("dirty")),
             "hidden_count": sum(1 for d in docs if d.get("visible") is False),
             "titles": [d["title"] for d in compact[:BY_FILE_LIMIT]],
-            "hint": "去掉 summary_only 或加 limit/offset 取明细；detail=true 取完整字段。",
+            "next_offset": None,
+            "detail_args": detail_args(DOCUMENTS_PAGE, name_filter),
+            "hint": "取明细请带上 detail_args 的参数，再按返回的 next_offset 翻页；detail=true 取完整字段。",
         }
     rows = docs if detail else [{k: d.get(k) for k in keep} for d in docs]
-    page, meta = paginate(rows, limit, offset)
+    page, meta = paginate(rows, limit, offset, DOCUMENTS_PAGE)
     out = {"active_path": result.get("active_path"), "documents": page, **meta}
     if meta["next_offset"] is not None:
         out["hint"] = f"还有 {meta['total'] - meta['next_offset']} 项，用 offset={meta['next_offset']} 取下一页。"
@@ -101,7 +114,7 @@ def shape_documents(result: Dict[str, Any], *, summary_only: Optional[bool] = No
 
 # ---- list_components（汇总部分；明细仍在 sw_component_state） ---------------
 
-def summarize_components(rows: Iterable[Dict[str, Any]], total: int) -> Dict[str, Any]:
+def summarize_components(rows: Iterable[Dict[str, Any]], total: int, name_filter: str = "") -> Dict[str, Any]:
     """组件汇总。``rows`` 每项至少含 path / suppressed / hidden。"""
     rows = list(rows)
     by_file = Counter(file_name(r.get("path")) for r in rows)
@@ -115,7 +128,9 @@ def summarize_components(rows: Iterable[Dict[str, Any]], total: int) -> Dict[str
         "file_count": len(ranked),
         "by_file": [{"file": name, "count": count} for name, count in shown],
         "other_files": max(len(ranked) - len(shown), 0),
-        "hint": "加 limit/offset 分页取明细，name_filter 按组件名过滤，summary_only=false 强制明细。",
+        "next_offset": None,
+        "detail_args": detail_args(DEFAULT_PAGE, name_filter),
+        "hint": "取明细请带上 detail_args 的参数（recursive 照原样），再按返回的 next_offset 翻页；name_filter 按组件名过滤。",
     }
 
 
@@ -149,7 +164,9 @@ def shape_interference(result: Dict[str, Any], *, summary_only: Optional[bool] =
             "total": len(items),
             "top_by_volume": ranked[:SUMMARY_TOP_N],
             "top_components": [{"name": n, "pairs": c} for n, c in involved.most_common(SUMMARY_TOP_N)],
-            "hint": "加 limit/offset 分页取全部干涉对（按检测顺序），name_filter 按组件名过滤。",
+            "next_offset": None,
+            "detail_args": detail_args(DEFAULT_PAGE, name_filter),
+            "hint": "top_by_volume 不是全部；取全部干涉对请带上 detail_args 的参数（按检测顺序），再按 next_offset 翻页；查某个组件用 name_filter。",
         }
     page, meta = paginate(items, limit, offset)
     return {**base, "items": page, **meta}
@@ -199,8 +216,10 @@ def summarize_holes(measurements: Dict[str, Any]) -> Dict[str, Any]:
         "cylindrical_face_count": len(measurements.get("cylindrical_faces") or []),
         "error_count": len(errors),
         "errors": errors[:ERRORS_LIMIT],
-        "hint": "加 section(holes/hole_groups/slot_arc_candidates/cylindrical_faces) 与 limit/offset 分页取明细，"
-                "summary_only=false 或 detail=true 取完整测量。",
+        "next_offset": None,
+        "detail_args": detail_args(HOLES_PAGE, section="holes"),
+        "hint": "取明细请带上 detail_args 的参数（section 可换 hole_groups/slot_arc_candidates/cylindrical_faces），"
+                "再按 next_offset 翻页；summary_only=false 或 detail=true 取完整测量，大零件可能很大。",
     }
 
 
@@ -235,10 +254,12 @@ def shape_hole_result(measurements: Dict[str, Any], position_checks: Optional[Di
     if limit or offset:
         if section not in HOLE_SECTIONS:
             raise ValueError(f"section 只能是 {', '.join(HOLE_SECTIONS)}")
-        page, meta = paginate(list(measurements.get(section) or []), limit, offset)
+        page, meta = paginate(list(measurements.get(section) or []), limit, offset, HOLES_PAGE)
         out = summarize_holes(measurements)
         out.pop("summary")
         out.pop("hint")
+        out.pop("detail_args")
+        out.pop("next_offset")
         out.update(section=section, items=page, **meta)
         return {"measurements": out, "position_checks": position_checks}
     return {"measurements": measurements, "position_checks": position_checks}

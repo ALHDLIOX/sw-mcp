@@ -251,7 +251,7 @@ def list_components(asm: Any, ops: ComponentOps, name_filter: str = "", recursiv
     if summary_only is True or (default_call and len(matched) > summary.COMPONENTS_THRESHOLD):
         rows = [{"path": _opt_member(c, "GetPathName"), "suppressed": bool(_member(c, "IsSuppressed")),
                  "hidden": _hidden(c)} for c in matched]
-        return summary.summarize_components(rows, len(matched))
+        return summary.summarize_components(rows, len(matched), name_filter)
     start = max(int(offset or 0), 0)
     size = int(limit or 200)
     shown = matched[start:start + size]

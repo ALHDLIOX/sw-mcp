@@ -20,7 +20,7 @@ LIMIT_BYTES = 10 * 1024
 
 
 def size(obj) -> int:
-    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+    return len(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 def walk(fetch, **kw):
@@ -36,10 +36,10 @@ def walk(fetch, **kw):
 # ---- list_documents ---------------------------------------------------------
 
 def doc_result(n):
-    docs = [{"title": f"零件{i}.SLDPRT", "path": f"C:/work/proj/零件{i}.SLDPRT", "type": 1,
+    docs = [{"title": f"零件{i}.SLDPRT", "path": f"C:/Users/someone/Documents/Projects/glassfish/assemblies/mechanism/sub-assembly-{i}/零件{i}.SLDPRT", "type": 1,
              "dirty": i % 7 == 0, "read_only": False, "top_level": i % 2 == 0, "active": i == 0,
              "visible": i % 5 != 0} for i in range(n)]
-    return {"documents": docs, "active_path": "C:/work/proj/零件0.SLDPRT"}
+    return {"documents": docs, "active_path": "C:/work/零件0.SLDPRT"}
 
 
 def test_documents_small_unchanged():
@@ -54,7 +54,7 @@ def test_documents_large_default_is_compact_and_pages_cover_all():
     shaped = osum.shape_documents(result)
     assert size(shaped) < LIMIT_BYTES
     assert set(shaped["documents"][0]) == {"title", "path", "dirty", "visible"}
-    assert shaped["total"] == 400 and shaped["next_offset"] == 50
+    assert shaped["total"] == 400 and shaped["next_offset"] == 30
     rows = walk(lambda offset: {**(p := osum.shape_documents(result, limit=50, offset=offset)),
                                 "_rows": p["documents"]})
     assert [d["title"] for d in rows] == [d["title"] for d in result["documents"]]
@@ -298,3 +298,37 @@ def test_server_interference_tool_default_summary(monkeypatch):
     assert out["summary"] is True and out["interference_count"] == 300 and out["document"] == {"title": "x"}
     page = json.loads(server.solidworks_interference_check(server.SolidWorksInterferenceInput(limit=100, offset=200)))
     assert page["returned"] == 100 and page["next_offset"] is None
+
+
+# ---- detail_args：照它调用必须拿到第一页明细（与 #85 一致） -----------------
+
+def test_documents_detail_args_gives_first_page():
+    result = doc_result(100)
+    s = osum.shape_documents(result, summary_only=True)
+    assert s["next_offset"] is None
+    page = osum.shape_documents(result, **s["detail_args"])
+    assert page["returned"] == len(page["documents"]) > 0 and page["offset"] == 0 and size(page) < LIMIT_BYTES
+
+
+def test_components_detail_args_gives_first_page():
+    asm = Asm(100)
+    s = cs.list_components(asm, ops(), name_filter="plate", summary_only=True)
+    assert s["summary"] is True and s["next_offset"] is None and s["detail_args"]["name_filter"] == "plate"
+    page = cs.list_components(asm, ops(), **s["detail_args"])
+    assert "components" in page and page["returned"] > 0 and page["total"] == s["total"]
+
+
+def test_interference_detail_args_gives_first_page():
+    result = interference_result(300)
+    s = osum.shape_interference(result)
+    assert s["next_offset"] is None
+    page = osum.shape_interference(result, **s["detail_args"])
+    assert page["returned"] == 50 and page["next_offset"] == 50 and "items" in page
+
+
+def test_holes_detail_args_gives_first_page():
+    m = hole_measurements(1500)
+    s = osum.shape_hole_result(m, None)["measurements"]
+    assert s["next_offset"] is None
+    page = osum.shape_hole_result(m, None, **s["detail_args"])["measurements"]
+    assert page["returned"] == 30 and page["next_offset"] == 30 and page["items"][0] == m["holes"][0]
