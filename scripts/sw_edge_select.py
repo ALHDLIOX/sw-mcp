@@ -837,13 +837,27 @@ def _edge_bounds_mm(edge, segments=_BOUNDS_SEGMENTS):
     points = []
     try:
         curve = _edge_curve(edge)
-        start, end = _curve_span(list(get_com_member(edge, "GetCurveParams2") or []))
-        for i in range(segments + 1):
-            value = get_com_member(curve, "Evaluate2", start + (end - start) * i / segments, 0)
-            point = _to_mm(list(value)[:3])
+        params = list(get_com_member(edge, "GetCurveParams2") or [])
+        start, end = _curve_span(params)
+        ends = [_to_mm(params[0:3]), _to_mm(params[3:6])]
+
+        def evaluate(t):
+            point = _to_mm(list(get_com_member(curve, "Evaluate2", t, 0))[:3])
             if len(point) != 3 or not all(math.isfinite(v) for v in point):
                 raise ValueError("Evaluate2 返回无效坐标")
-            points.append(point)
+            return point
+
+        # SW 2024 真机：部分直边 Sense 为 True 却给出取反的参数区间（如 [-0.4, 0]），
+        # 按它取点会偏出边外。用 GetCurveParams2 的起止点核对，两种区间都对不上就退回顶点。
+        tol = max(0.01, 1e-6 * math.dist(*ends))
+        for lo, hi in ((start, end), (-end, -start)):
+            first, last = evaluate(lo), evaluate(hi)
+            if min(math.dist(first, ends[0]) + math.dist(last, ends[1]),
+                   math.dist(first, ends[1]) + math.dist(last, ends[0])) <= 2 * tol:
+                break
+        else:
+            raise ValueError("Evaluate2 取点与边的起止点对不上")
+        points = [first] + [evaluate(lo + (hi - lo) * i / segments) for i in range(1, segments)] + [last]
     except Exception:
         points = []
     if not points:

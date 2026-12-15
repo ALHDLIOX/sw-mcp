@@ -191,3 +191,41 @@ def test_face_filter():
 def test_face_filter_unknown_type():
     with pytest.raises(ValueError):
         ses.list_model_edges(FakeModel(plate_edges()), face_type="nurbs")
+
+
+class _ReversedLineCurve:
+    """SW 2024 真机现象：Sense 为 True，参数区间却是取反的 [-L, 0]，Evaluate2(t) = 起点 + t·方向。"""
+
+    def __init__(self, edge):
+        self.edge = edge
+
+    def IsLine(self):
+        return True
+
+    def IsCircle(self):
+        return False
+
+    def Evaluate2(self, t, order):
+        a, b = self.edge._start, self.edge._end
+        length = math.dist(a, b)
+        return [a[i] + t * (b[i] - a[i]) / length for i in range(3)]
+
+
+class ReversedParamEdge(FakeEdge):
+    def GetCurve(self):
+        return _ReversedLineCurve(self)
+
+    def GetCurveParams2(self):
+        params = super().GetCurveParams2()
+        params[6:8] = [-math.dist(self._start, self._end), 0.0]
+        return params
+
+
+def test_long_edge_with_negated_param_range_is_kept():
+    # 真机 b86：y=200 的上边线 (300,200)→(-300,200)，参数 [-0.6, 0]；框住它的中段应选中
+    edge = ReversedParamEdge((0.3, 0.2, 0), (-0.3, 0.2, 0))
+    far = ReversedParamEdge((0.3, -0.2, 0), (-0.3, -0.2, 0))
+    out = ses.list_model_edges(FakeModel([edge, far]), bbox_mm=[-5, 195, -1, 5, 205, 1], include_convexity=False)
+    assert [e["index"] for e in out["edges"]] == [0]
+    bounds = ses._edge_bounds_mm(edge)
+    assert bounds[0] < -299 and bounds[3] > 299 and bounds[1] > 190 and bounds[4] < 210
