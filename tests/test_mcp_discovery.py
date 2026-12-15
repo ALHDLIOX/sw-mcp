@@ -96,7 +96,8 @@ def test_api_lookup_input_requires_exactly_one_request_form():
     from pydantic import ValidationError
     assert server.SolidWorksApiLookupInput(task="画圆").task == "画圆"
     assert server.SolidWorksApiLookupInput(interface="ISketchManager", member="CreateCircleByRadius").member
-    for value in ({}, {"interface": "ISketchManager"}, {"task": "画圆", "interface": "ITest", "member": "Method"}):
+    assert server.SolidWorksApiLookupInput(interface="ISketchManager").member is None  # 只给接口：列出全部成员
+    for value in ({}, {"member": "Method"}, {"task": "画圆", "interface": "ITest", "member": "Method"}):
         with pytest.raises(ValidationError):
             server.SolidWorksApiLookupInput(**value)
 
@@ -638,3 +639,14 @@ def test_cli_lists_pending_and_refuses_non_interactive_approval(tmp_path):
     assert "拒绝" in refused.stderr
     assert len(gate.ledger.pending()) == 1  # 没有产生任何批准记录
     assert not list((tmp_path / "approvals" / "grants").glob("*.json"))
+
+
+def test_flat_arguments_get_params_wrapper_hint():
+    """不包 params 的扁平调用：报错写清格式和可用字段，不泄露成框架的 'Field required'。"""
+    import asyncio
+    import server
+    from mcp.server.fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(server._gate.call_tool("solidworks_lookup_api", {"query": "x", "version": "2024"}))
+    text = str(exc.value)
+    assert "params" in text and "interface" in text and "task" in text and "query" in text

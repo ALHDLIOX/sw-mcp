@@ -514,6 +514,7 @@ class SolidWorksApiLookupInput(BaseInput):
     task: Optional[str] = Field(default=None, min_length=1, max_length=10000, description="Natural-language task, processed locally to identify API candidates.")
     version: Optional[int] = Field(default=None, ge=2010, le=2035, description="Target SolidWorks year; otherwise identify the current instance or unique installation.")
     process_id: Optional[int] = Field(default=None, gt=0, description="Optional target running SolidWorks process ID.")
+    name_filter: Optional[str] = Field(default=None, min_length=1, max_length=128, description="Only with interface (no member): keep members whose name contains this text.")
     offline: bool = Field(default=False, strict=True, description="Do not access the network; local help and previously retrieved document cache may still be used.")
     parallel_fallback: bool = Field(default=True, strict=True, description="Use anonymous Parallel MCP when direct retrieval fails and no cached document is available.")
     auto_install: bool = Field(default=True, strict=True, description="Automatically install missing lookup dependencies and recover verified local API Help when online.")
@@ -521,8 +522,10 @@ class SolidWorksApiLookupInput(BaseInput):
 
     @model_validator(mode="after")
     def validate_lookup_request(self):
-        if bool(self.task) == bool(self.interface or self.member) or (not self.task and not (self.interface and self.member)):
-            raise ValueError("Provide either task, or both interface and member.")
+        if bool(self.task) == bool(self.interface or self.member) or (not self.task and not self.interface):
+            raise ValueError("Provide either task, or interface (optionally with member).")
+        if self.name_filter and not (self.interface and not self.member):
+            raise ValueError("name_filter only applies when interface is given without member.")
         return self
 
 
@@ -2591,8 +2594,8 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 async def solidworks_lookup_api(params: SolidWorksApiLookupInput) -> str:
-    """按接口或自然语言任务查证目标版本 API；默认按需配置依赖，可关闭自动安装和联网。"""
-    from scripts.sw_api_lookup import lookup_api, lookup_task
+    """按接口或自然语言任务查证目标版本 API；只给 interface 时列出全部成员；默认按需配置依赖，可关闭自动安装和联网。"""
+    from scripts.sw_api_lookup import list_members, lookup_api, lookup_task
 
     cancelled = threading.Event()
     try:
@@ -2601,6 +2604,10 @@ async def solidworks_lookup_api(params: SolidWorksApiLookupInput) -> str:
                   "cancelled": cancelled.is_set}
         if params.task:
             result = await asyncio.to_thread(lookup_task, params.task, params.version, **kwargs)
+        elif not params.member:
+            result = await asyncio.to_thread(list_members, params.interface, params.version,
+                                             name_filter=params.name_filter, process_id=params.process_id,
+                                             cancelled=cancelled.is_set)
         else:
             result = await asyncio.to_thread(lookup_api, params.interface, params.member, params.version, **kwargs)
         return _result(result, params.response_format)
