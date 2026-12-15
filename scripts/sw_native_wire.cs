@@ -97,18 +97,6 @@ public static class NativeWireTools {
    d.ClearSelection2(true);foreach(var b in selected)if(!b.Select2(true,null))throw new Exception("Body selection failed");
    var f=(IFeature)d.FeatureManager.InsertDeleteBody2(false);if(f==null)throw new Exception("Body exclusion failed");f.Name=r.feature_name;d.ClearSelection2(true);d.ForceRebuild3(false);
    if(Bodies(d).Length!=all.Length-selected.Length)throw new Exception("Body exclusion count mismatch");result["excluded"]=selected.Select(b=>b.Name).ToArray();result["bodies"]=Bodies(d).Select(BodyRow).ToArray();
-  }else if(r.action=="replace"){
-   if(d.GetType()!=2)throw new Exception("Assembly required");var before=Components(d);var old=before.Single(c=>c.Name2==r.component_name);if(!old.IsFixed())throw new Exception("Only fixed components supported");var matrix=(double[])old.Transform2.ArrayData;string oldPath=old.GetPathName();
-   if(before.Count(c=>Same(c.GetPathName(),oldPath))!=1||before.Any(c=>Same(c.GetPathName(),r.replacement_path)))throw new Exception("Unique source and new replacement required");
-   var other=before.Where(c=>c.Name2!=r.component_name).ToDictionary(c=>c.Name2,c=>new{path=c.GetPathName(),transform=(double[])c.Transform2.ArrayData});
-   d.ClearSelection2(true);if(!old.Select4(false,null,false)||!((IAssemblyDoc)d).ReplaceComponents2(r.replacement_path,r.configuration,false,1,false))throw new Exception("Component replacement failed");d.ClearSelection2(true);
-   var after=Components(d);if(after.Length!=before.Length)throw new Exception("Component count changed");var current=after.Single(c=>Same(c.GetPathName(),r.replacement_path));
-   current.Transform2=(MathTransform)((IMathUtility)sw.GetMathUtility()).CreateTransform(matrix);
-   if(!current.IsFixed()){current.Select4(false,null,false);((IAssemblyDoc)d).FixComponent();d.ClearSelection2(true);}
-   if(!d.ForceRebuild3(false))throw new Exception("Rebuild failed");
-   if(((double[])current.Transform2.ArrayData).Zip(matrix,(a,b)=>Math.Abs(a-b)).Max()>1e-10)throw new Exception("Replacement transform mismatch");
-   foreach(var c in after.Where(c=>c.Name2!=current.Name2)){var b=other[c.Name2];if(!Same(c.GetPathName(),b.path)||((double[])c.Transform2.ArrayData).Zip(b.transform,(a,z)=>Math.Abs(a-z)).Max()>1e-10)throw new Exception("Unrelated component changed");}
-   result["components"]=after.Select(ComponentRow).ToArray();result["transform_preserved"]=true;
   }else throw new Exception("Unsupported operation");
   if(r.action!="import")Guard(sw,r.source);result["document"]=Document(d);return json.Serialize(result);
  }
