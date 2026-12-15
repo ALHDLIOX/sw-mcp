@@ -431,6 +431,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
                        auto: bool = False, timeout_seconds: float | None = None,
                        only_pids: list[int] | None = None, unresponsive: bool = False,
                        preempt: bool = False,
+                       before_kill: Callable[[list[int]], Mapping[str, Any] | None] | None = None,
                        after_kill: Callable[[list[int]], Mapping[str, Any] | None] | None = None,
                        platform: Platform | None = None,
                        environ: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -449,6 +450,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     读得到未存盘（含状态读不出）时即使有 ``force`` 也拒绝；读不到（卡死）才凭 ``force`` 继续，
     返回里 ``unsaved_check`` 为 ``unreadable``、``message`` 写明“无法确认未存盘文档”。
     文档清单读到的实例 PID 必须等于目标 PID，对不上按读不到处理（``unsaved_check: "unreadable"``）。
+    ``before_kill(pids)`` 在杀进程前一刻调用，返回字典则放弃并返回 blocked（抢占用它复核持锁者没换）。
     ``after_kill(killed_pids)`` 在进程确认退出后、启动前调用（没有进程可杀时 killed_pids 为空，也调用），
     返回字典表示中止并作为失败结果的附加字段（抢占用它等持锁线程释放锁、拿到锁才拉起）。启动前若已有别的调用拉起了新实例，则不再重复启动。
     """
@@ -554,6 +556,13 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     note(logging.WARNING, f"重启 SolidWorks（{'自动' if auto else '手动'}）：原因={reason}；"
          f"进程 PID={pids}；exe={executable}；force={force}")
 
+    if before_kill is not None and pids:  # 杀进程前一刻的最后核对：返回字典就放弃，什么都没杀
+        stop = before_kill(list(pids))
+        if stop:
+            extra = dict(stop)
+            return blocked(str(extra.pop("error_code", "SW_RESTART_BEFORE_KILL_REFUSED")),
+                           str(extra.pop("message", "杀进程前的核对未通过，未结束进程")),
+                           documents_before=documents, **extra)
     for pid in pids:
         plat.kill(pid)
     deadline = plat.clock() + KILL_WAIT_SECONDS

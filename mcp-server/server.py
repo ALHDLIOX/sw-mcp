@@ -2612,12 +2612,26 @@ def _restart_lock_timeout() -> float:
         return 60.0
 
 
-# 持锁时不能抢占的操作：保存/导出类在写盘，被杀会留下残缺文件或丢掉正在写的内容。
-_PREEMPT_PROTECTED_TOOLS = frozenset({
-    "solidworks_save_document", "solidworks_export_active", "solidworks_batch_export_files",
-    "solidworks_export_assembly_bom", "solidworks_pack_and_go", "solidworks_generate_drawing",
-    "solidworks_generate_drawing_from_recipe", "solidworks_import_step_into_active", "solidworks_import_step_part",
-})
+# 持锁工具只有明确是只读类才允许抢占（白名单，按 policy.py 的分级）；写操作一律不抢占：
+# 保存、导出、关闭并保存、改单位等都可能在写盘，被杀会留下残缺文件或丢掉正在写的内容。
+# solidworks_connect 在 policy 里算写（可能拉起实例），但没有冷启动标记的 connect 只是连接/探活，
+# 不写文档，卡在这里正是抢占要救的场景，所以单独放行；冷启动的 connect 由 LAUNCHING_PREFIX 挡住。
+_PREEMPT_EXTRA_ALLOWED_TOOLS = frozenset({"solidworks_connect"})
+
+
+def _holder_preemptable(tool: str) -> bool:
+    """持锁工具是否允许被抢占：只读类（policy 分级为 READ）或 solidworks_connect；工具名未知按写处理。"""
+    if not tool:
+        return False
+    if tool in _PREEMPT_EXTRA_ALLOWED_TOOLS:
+        return True
+    try:
+        from policy import Effect, classify
+    except ImportError:
+        from .policy import Effect, classify
+    return classify(tool)[0] is Effect.READ
+
+
 # 最近一次抢占：{"until": 单调时钟截止, "pids": 被杀的 PID}。冷启动窗口内，再次抢占不杀窗口内起来的新实例。
 _preempt_state: Dict[str, Any] = {"until": 0.0, "pids": []}
 
@@ -2626,9 +2640,7 @@ def _preempt_refusal(holder: Dict[str, Any], params: "SolidWorksRestartInput") -
     """不该抢占时返回 blocked 结果：持锁的是保存/导出类、冷启动或另一次重启，或刚抢占过且新实例还在冷启动窗口内。"""
     operation = str(holder.get("operation") or "")
     tool = str(holder.get("tool") or "")
-    if tool in _PREEMPT_PROTECTED_TOOLS:
-        reason = f"持锁的是 {tool}（可能正在写盘），抢占会打断它；等它结束，或确认卡死后稍后再试"
-    elif operation.startswith(LAUNCHING_PREFIX):
+    if operation.startswith(LAUNCHING_PREFIX):
         reason = f"持锁的是冷启动（{operation}），不要结束进程，等它启动完成"
     elif operation.startswith("solidworks_restart"):
         reason = "另一次重启正在进行，等它结束"
@@ -2637,6 +2649,12 @@ def _preempt_refusal(holder: Dict[str, Any], params: "SolidWorksRestartInput") -
     if reason:
         return {"status": "blocked", "error_code": "SW_RESTART_PREEMPT_REFUSED", "restarted": False,
                 "message": f"锁被占用，不抢占：{reason}。", "holder": holder}
+    if not _holder_preemptable(tool):
+        return {"status": "blocked", "error_code": "SW_RESTART_HOLDER_IS_WRITE", "restarted": False,
+                "holder_tool": tool or None,
+                "message": (f"持锁的是 {tool or '未知操作'}，不是只读类工具，可能正在写盘（保存/导出/改文档），"
+                            "抢占会打断它，已拒绝。等它结束，或到 SolidWorks 里处理对话框后再试。"),
+                "holder": holder}
     if time.monotonic() < float(_preempt_state["until"]):
         killed = set(_preempt_state["pids"])
         alive = _restart_platform().list_pids() or []
@@ -2664,6 +2682,16 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
     if refusal:
         return refusal
     held = {"value": False}
+
+    def before_kill(_pids):
+        """杀进程前一刻再核对：持锁者的工具名和代次没变，且仍是只读类；否则放弃（探活读文档可能已过去几秒）。"""
+        now_holder = dict(_lock_state)
+        if now_holder.get("acquired_at") != holder.get("acquired_at") or now_holder.get("tool") != holder.get("tool"):
+            return {"error_code": "SW_RESTART_HOLDER_CHANGED",
+                    "message": ("探活期间持锁的请求已经换了（原卡住的操作结束，排队的请求接手）；"
+                                "未结束进程，请稍后确认 SolidWorks 状态后再试。"),
+                    "holder": now_holder}
+        return None
     window = float((params.start_timeout_seconds or 120) + 30 + params.release_wait_seconds)
 
     def after_kill(killed):
@@ -2692,7 +2720,8 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
         result = restart_solidworks(
             confirm=params.confirm, force=True, reason="solidworks_restart 抢占（锁被占用）",
             timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
-            only_pids=[pid] if pid else None, preempt=True, after_kill=after_kill)
+            only_pids=[pid] if pid else None, preempt=True, before_kill=before_kill,
+            after_kill=after_kill)
         result.setdefault("holder", holder)
         if result.get("restarted"):
             _forget_restarted_instance()

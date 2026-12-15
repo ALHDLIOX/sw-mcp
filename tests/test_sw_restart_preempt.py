@@ -164,16 +164,78 @@ def test_failure_after_kill_still_reports_preempt_and_unsaved_check(holder, worl
     assert payload["target_source"] == "only_same_session"
 
 
-@pytest.mark.parametrize("tool", ["solidworks_save_document", "solidworks_export_active", "solidworks_pack_and_go"])
-def test_preempt_refused_while_holder_is_saving_or_exporting(world, tool):
+@pytest.mark.parametrize("tool", [
+    "solidworks_save_document", "solidworks_export_active", "solidworks_pack_and_go",
+    "solidworks_close_documents", "solidworks_create_basic_part", "solidworks_document_units",
+    "solidworks_replace_imported_body", "solidworks_set_custom_properties", "some_future_tool",
+])
+def test_preempt_refused_unless_holder_is_read_only(world, tool):
+    """白名单：持锁工具不是 policy 里的只读类（含未登记的新工具）一律不抢占，返回持锁工具名。"""
     h = StuckHolder(tool).start()
     try:
         payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
-        assert payload["error_code"] == "SW_RESTART_PREEMPT_REFUSED" and tool in payload["message"]
-        assert payload["holder"]["tool"] == tool and world.killed == [] and not h.rpc_dead.is_set()
+        assert payload["error_code"] == "SW_RESTART_HOLDER_IS_WRITE" and tool in payload["message"]
+        assert payload["holder"]["tool"] == tool and payload["holder_tool"] == tool
+        assert world.killed == [] and not h.rpc_dead.is_set()
     finally:
         h.stop()
         server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
+
+
+@pytest.mark.parametrize("tool", ["solidworks_review_active"])
+def test_review_active_writes_preview_so_is_not_preemptable(world, tool):
+    h = StuckHolder(tool).start()
+    try:
+        assert call(confirm=True, force=True, lock_timeout_seconds=0.05)["error_code"] == "SW_RESTART_HOLDER_IS_WRITE"
+    finally:
+        h.stop()
+
+
+@pytest.mark.parametrize("tool", ["solidworks_list_edges", "solidworks_inspect_features", "solidworks_mass_properties",
+                                  "solidworks_interference_check", "solidworks_connect"])
+def test_preempt_allowed_for_read_only_holders(world, tool):
+    h = StuckHolder(tool)
+    world.kill_hook.append(h)
+    h.start()
+    try:
+        payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=5)
+        assert payload["status"] == "ok" and payload["preempted"] is True
+    finally:
+        h.stop()
+        server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
+
+
+def test_holder_swapped_during_probe_aborts_before_kill(holder, world):
+    """探活读文档期间原持锁者结束、排队的保存接手：杀进程前复核发现换人，放弃，什么都不杀。"""
+    saving, release = threading.Event(), threading.Event()
+
+    def saver():
+        holder.thread.join(5)
+        server._tool_context.name = "solidworks_save_document"
+        assert server._acquire_sw_lock(5)
+        saving.set()
+        release.wait(10)
+        server._release_sw_lock()
+
+    saver_thread = threading.Thread(target=saver)
+
+    def get_active_object(prog_id):   # 在探活线程里被调用：此刻持锁者换人
+        if not saver_thread.is_alive() and not saving.is_set():
+            saver_thread.start()
+            holder.rpc_dead.set()
+            assert saving.wait(5)
+        raise OSError("MK_E_UNAVAILABLE")
+
+    plat = world.platform()
+    plat.get_active_object = get_active_object
+    server._restart_platform = lambda: plat
+    holder.start()
+    try:
+        payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+        assert payload["error_code"] == "SW_RESTART_HOLDER_CHANGED" and world.killed == [] and world.pids == [100]
+    finally:
+        release.set()
+        saver_thread.join(5)
 
 
 def test_preempt_refused_while_holder_is_cold_starting(holder, world):
@@ -207,6 +269,7 @@ def test_queued_request_takes_lock_then_second_restart_does_not_kill_new_instanc
 
     def queued():
         holder.thread.join(5)            # 等原持锁线程退出再拿锁，模拟排队请求抢先
+        server._tool_context.name = "solidworks_list_documents"   # 只读类：不被白名单挡，才能走到冷启动窗口标记
         assert server._acquire_sw_lock(5)
         world.pids.append(200)           # 它冷启动起了新实例
         got_lock.set()
