@@ -69,7 +69,7 @@ def slow(review, monkeypatch, tmp_path):
     clock = Clock()
     calls = []
 
-    def save_preview(model, path, view="isometric", width=1600, height=1000):
+    def save_preview(model, path, view="isometric", width=1600, height=1000, zoom_fn=None):
         calls.append(("preview", view, width, height))
         clock.now += 100
         Path(path).write_bytes(b"BM")
@@ -149,8 +149,8 @@ def test_cancel_stops_following_steps_and_logs(review, slow):
     logs = []
     original = review.save_preview
 
-    def cancel_after_first(model, path, view="isometric", width=1600, height=1000):
-        result = original(model, path, view, width, height)
+    def cancel_after_first(model, path, view="isometric", width=1600, height=1000, zoom_fn=None):
+        result = original(model, path, view, width, height, zoom_fn)
         cancelled.set()
         return result
 
@@ -202,7 +202,6 @@ def test_server_tool_wires_budget_cancel_and_default(review, slow, monkeypatch):
     monkeypatch.setattr(server, "_active_model_required", lambda: (None, model), raising=False)
     monkeypatch.setattr(server, "_model_summary", lambda m: {"title": "x"}, raising=False)
     monkeypatch.setattr(server, "run_review", review.run_review, raising=False)
-    monkeypatch.setattr(server, "ReviewBudget", ReviewBudget, raising=False)
 
     params = server.SolidWorksReviewInput(output_dir=str(slow.out))
     assert params.timeout_s == 240
@@ -211,8 +210,8 @@ def test_server_tool_wires_budget_cancel_and_default(review, slow, monkeypatch):
     server._tool_context.cancelled = cancelled
     original = review.save_preview
 
-    def cancel_after_first(model, path, view="isometric", width=1600, height=1000):
-        result = original(model, path, view, width, height)
+    def cancel_after_first(model, path, view="isometric", width=1600, height=1000, zoom_fn=None):
+        result = original(model, path, view, width, height, zoom_fn)
         cancelled.set()  # 模拟客户端在第一张图之后断开
         return result
 
@@ -251,3 +250,78 @@ def test_report_progress_from_pool_thread(monkeypatch):
         loop.call_soon_threadsafe(loop.stop)
         thread.join()
     assert got == [(1, 2, "rebuild")]
+
+
+class FakeGuard:
+    """替身 ReviewStateGuard：只记录 snapshot / restore 是否被调用。"""
+
+    instances = []
+
+    def __init__(self, sw, model, ops):
+        self.calls = []
+        FakeGuard.instances.append(self)
+
+    def snapshot(self):
+        self.calls.append("snapshot")
+
+    def restore(self):
+        self.calls.append("restore")
+        return {"failures": [], "view": "restored"}
+
+
+@pytest.fixture
+def guarded(review, slow, monkeypatch):
+    from scripts import sw_review_views
+
+    FakeGuard.instances = []
+    monkeypatch.setattr(sw_review_views, "ReviewStateGuard", FakeGuard)
+    monkeypatch.setattr(sw_review_views, "validate_views", lambda model, views: None)
+
+    def run(model, **kwargs):
+        return sw_review_views.run_review_with_state_guard(
+            None, model, slow.out, "g", run_review=review.run_review, **kwargs)
+
+    return run
+
+
+def test_state_guard_path_honours_timeout_and_restores(guarded, slow):
+    budget = ReviewBudget(timeout_s=150, clock=slow.clock)
+    out = guarded(FakeModel(), budget=budget)
+    assert out["report"]["partial"] is True and out["report"]["stop_reason"] == "timeout"
+    assert [c[1] for c in slow.calls] == ["isometric", "front"]
+    assert FakeGuard.instances[0].calls == ["snapshot", "restore"]
+
+
+def test_state_guard_path_degrades_large_part(guarded, slow):
+    model = FakeModel(body_count=budget_mod.LARGE_BODY_THRESHOLD + 1)
+    out = guarded(model, views=["front", "isometric"], image_width=1200, image_height=900,
+                  budget=ReviewBudget(clock=slow.clock))
+    assert [c[1:] for c in slow.calls if c[0] == "preview"] == [("isometric", 800, 500)]
+    assert out["report"]["degraded"]["entity_count"] == budget_mod.LARGE_BODY_THRESHOLD + 1
+    assert FakeGuard.instances[0].calls == ["snapshot", "restore"]
+
+
+def test_state_guard_path_without_budget_unchanged(guarded, slow):
+    out = guarded(FakeModel(), views=["front", "top"], image_width=900, image_height=700)
+    assert [c[1:] for c in slow.calls] == [("front", 900, 700), ("top", 900, 700)] or \
+        [c[1:] for c in slow.calls if c[0] == "preview"] == [("front", 900, 700), ("top", 900, 700)]
+    assert "partial" not in out["report"] and "degraded" not in out["report"]
+
+
+def test_state_guard_path_cancel_still_restores(guarded, slow):
+    cancelled = threading.Event()
+    cancelled.set()
+    out = guarded(FakeModel(), budget=ReviewBudget(cancelled=cancelled.is_set))
+    assert out["report"]["stop_reason"] == "cancelled" and slow.calls == []
+    assert FakeGuard.instances[0].calls == ["snapshot", "restore"]
+
+
+def test_timeout_counts_from_queue_time():
+    """排队等锁的时间算进时限：started_at 早于现在时，剩余时间相应减少。"""
+    clock = Clock()
+    clock.now = 100.0
+    budget = ReviewBudget(timeout_s=240, clock=clock, started_at=10.0)  # 已排队 90 秒
+    clock.now = 249.0
+    assert budget.should_run("a") is True
+    clock.now = 250.0
+    assert budget.should_run("b") is False and budget.stop_reason == "timeout"

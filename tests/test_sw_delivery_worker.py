@@ -90,3 +90,43 @@ def test_child_invalid_payload_is_json_failure_before_com_import():
         input=b'{"target":"fixture","expected_pid":0}', capture_output=True)
     assert result.returncode == 1
     assert "error" in json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("revision,major", [("32.5.0", 32), ("34.1.1", 34)])
+def test_child_attaches_only_same_major_as_parent(monkeypatch, revision, major):
+    """@brief 子进程附着的实例必须与父实例同主版本，2024 和 2026 各自成立（#46）。"""
+    target = app(7, revision)
+    client = constructor_fixture(monkeypatch, {7: 2000 + major - 8}, target)
+    connected, owned, _ = sw_delivery._connect_comtypes_solidworks(
+        client, ["fixture"], expected_pid=7, expected_major=major)
+    assert connected is target and owned is False
+
+
+@pytest.mark.parametrize("revision,major", [("34.1.1", 32), ("32.5.0", 34)])
+def test_child_blocks_major_different_from_parent(monkeypatch, revision, major):
+    client = constructor_fixture(monkeypatch, {7: 2026}, app(7, revision))
+    with pytest.raises(SolidWorksConnectionError, match="SW_VERSION_MISMATCH"):
+        sw_delivery._connect_comtypes_solidworks(client, ["fixture"], expected_pid=7, expected_major=major)
+
+
+@pytest.mark.parametrize("revision,major", [("32.5.0", 32), ("34.1.1", 34)])
+def test_child_payload_carries_parent_major(monkeypatch, tmp_path, revision, major):
+    def run(_command, **options):
+        payload = json.loads(options["input"])
+        assert payload["expected_pid"] == 7 and payload["expected_major"] == major
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"result": {"process_id": 7, "backend": "comtypes"}}))
+
+    monkeypatch.setattr(sw_delivery.subprocess, "run", run)
+    sw = app(7, revision)
+    result = sw_delivery._comtypes_pack_and_go("a.sldasm", tmp_path, {}, include_drawings=False,
+        include_simulation_results=False, include_toolbox_components=False, include_suppressed=False,
+        flatten=False, sw=sw)
+    assert result["backend"] == "comtypes"
+
+
+def test_child_rejects_payload_without_major():
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, str(root / "scripts/sw_delivery_comtypes_worker.py")],
+        input=b'{"target":"fixture","expected_pid":7}', capture_output=True)
+    assert result.returncode == 1
+    assert "主版本" in json.loads(result.stdout)["error"]

@@ -60,11 +60,13 @@ class ReviewBudget:
         progress: 可选回调 progress(已完成步数, 总步数, 步骤名)；回调出错不影响 review
         clock: 单调时钟，测试可注入
         log: 可选回调 log(消息)，取消时写一行日志
+        started_at: 计时起点（与 clock 同一时钟），默认现在；传工具排队时刻即把等锁时间算进时限
     """
 
-    def __init__(self, timeout_s=None, cancelled=None, progress=None, clock=time.monotonic, log=None):
+    def __init__(self, timeout_s=None, cancelled=None, progress=None, clock=time.monotonic, log=None, started_at=None):
         self._clock = clock
-        self._deadline = clock() + timeout_s if timeout_s and timeout_s > 0 else None
+        start = clock() if started_at is None else started_at
+        self._deadline = start + timeout_s if timeout_s and timeout_s > 0 else None
         self._cancelled = cancelled
         self._progress = progress
         self._log = log

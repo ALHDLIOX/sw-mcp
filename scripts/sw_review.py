@@ -569,22 +569,24 @@ def activate_model_for_preview(model):
     return active is not None
 
 
-def set_standard_view(model, view_name="isometric"):
+def set_standard_view(model, view_name="isometric", fit=True):
     """
     设置标准视图方向。
 
     参数:
         view_name: "isometric"、"front"、"top"、"right"，也可传 SolidWorks 视图名。
+        fit: 是否随后缩放到适合窗口；False 时由调用方自己缩放（如缩放到选中组件）。
     """
     view_id = STANDARD_VIEWS.get(str(view_name).lower())
     if view_id is None:
         model.ShowNamedView2(str(view_name), -1)
     else:
         model.ShowNamedView2("", view_id)
-    zoom_to_fit(model)
+    if fit:
+        zoom_to_fit(model)
 
 
-def save_preview(model, output_path, view_name="isometric", width=1600, height=1000):
+def save_preview(model, output_path, view_name="isometric", width=1600, height=1000, zoom_fn=None):
     """
     导出当前模型预览图。
 
@@ -594,6 +596,7 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
         view_name: 标准视图方向
         width: 导出图片宽度
         height: 导出图片高度
+        zoom_fn: 可选；给了就不再缩放到适合窗口，改由 zoom_fn(model) 缩放（如缩放到选中组件）
 
     返回:
         输出路径字符串
@@ -604,7 +607,9 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
     output_path.parent.mkdir(parents=True, exist_ok=True)
     activate_model_for_preview(model)
     clear_selection_for_preview(model)
-    set_standard_view(model, view_name)
+    set_standard_view(model, view_name, fit=zoom_fn is None)
+    if zoom_fn is not None:
+        zoom_fn(model)
     clear_selection_for_preview(model)
     ok = model.SaveBMP(str(output_path), int(width), int(height))
     if not ok or not output_path.exists():
@@ -612,7 +617,12 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
     return str(output_path)
 
 
-def save_review_previews(model, output_dir, basename="review", views=None, size=DEFAULT_PREVIEW_SIZE,
+def _safe_view_filename(view):
+    """视图名转文件名片段：Windows 不允许的字符（如 *Front 里的 *）和空白换成下划线。"""
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", str(view)).strip("_") or "view"
+
+
+def save_review_previews(model, output_dir, basename="review", views=None, width=1600, height=1000, zoom_fn=None,
                          budget=None):
     """
     导出多视角预览图。
@@ -622,7 +632,8 @@ def save_review_previews(model, output_dir, basename="review", views=None, size=
         output_dir: 输出目录
         basename: 文件名前缀
         views: 视图列表，默认导出等轴测、前视、俯视、右视
-        size: 预览分辨率 (宽, 高)
+        width / height: 图片尺寸
+        zoom_fn: 见 save_preview
         budget: 可选 ReviewBudget，每张图之前检查是否到时或被取消
 
     返回:
@@ -630,13 +641,20 @@ def save_review_previews(model, output_dir, basename="review", views=None, size=
     """
     views = views or ("isometric", "front", "top", "right")
     output_dir = _expand_path(output_dir)
+    used = set()
     paths = []
     for view in views:
         step = f"preview:{view}"
         if budget is not None and not budget.should_run(step):
             continue
-        paths.append(save_preview(model, output_dir / f"{basename}_{view}.bmp", view,
-                                  width=size[0], height=size[1]))
+        stem = f"{basename}_{_safe_view_filename(view)}"
+        unique, index = stem, 1
+        # Windows 文件名不区分大小写：清洗后重名（如 front 和 *Front）加序号后缀，避免互相覆盖
+        while unique.lower() in used:
+            index += 1
+            unique = f"{stem}_{index}"
+        used.add(unique.lower())
+        paths.append(save_preview(model, output_dir / f"{unique}.bmp", view, width, height, zoom_fn))
         if budget is not None:
             budget.done(step)
     return paths
@@ -926,7 +944,7 @@ def collect_geometry_measurements(model):
 
 
 def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None,
-                        budget=None, restore=None):
+                        preview_saver=None, budget=None, restore=None):
     """
     生成结构化审查报告数据。
 
@@ -936,6 +954,9 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
         basename: 输出文件名前缀
         views: 需要导出的视图列表
         expected_outputs: 期望存在的输出文件列表，如 sldprt、step、stl
+        preview_saver: 可选，``(model, output_dir, basename, budget=, [views=, size=]) -> 路径列表``；给了就替换
+            默认的预览导出，并且不再预先缩放到适合窗口（缩放方式由它决定）；saver 应在每张图之前问 budget，
+            大件降级时才会带 views / size（降级后的上限，saver 取自己请求的视角与之交集、分辨率取较小值）
         budget: 可选 ReviewBudget；每一步之前检查到时/取消，跳过的步骤写进 skipped_steps，报告带 partial
         restore: 可选无参回调，所有步骤结束（含被跳过、出错）后一定调用，用于恢复视图、显隐、偏好
 
@@ -956,10 +977,15 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
         rebuild_ok = None
         if budget.should_run("rebuild"):
             rebuild_ok = bool(get_com_member(model, "ForceRebuild3", False))
-            zoom_to_fit(model)
+            if preview_saver is None:
+                zoom_to_fit(model)
             budget.done("rebuild")
-        preview_paths = save_review_previews(model, output_dir, basename=basename, views=views,
-                                             size=size, budget=budget)
+        if preview_saver is None:
+            preview_paths = save_review_previews(model, output_dir, basename=basename, views=views,
+                                                 width=size[0], height=size[1], budget=budget)
+        else:
+            preview_paths = preview_saver(model, output_dir, basename, budget=budget,
+                                          **({"views": views, "size": size} if degraded else {}))
         previews = [inspect_bmp_preview(path) for path in preview_paths]
         expected = [_file_info(path) for path in (expected_outputs or [])]
         summary = {}
@@ -1288,7 +1314,7 @@ def write_markdown_summary(report, output_path):
     return str(output_path)
 
 
-def run_review(model, output_dir, basename="review", views=None, expected_outputs=None,
+def run_review(model, output_dir, basename="review", views=None, expected_outputs=None, preview_saver=None,
                budget=None, restore=None):
     """
     一站式运行自审查并写入 `review_report.json`。
@@ -1305,6 +1331,7 @@ def run_review(model, output_dir, basename="review", views=None, expected_output
         basename=basename,
         views=views,
         expected_outputs=expected_outputs,
+        preview_saver=preview_saver,
         budget=budget,
         restore=restore,
     )

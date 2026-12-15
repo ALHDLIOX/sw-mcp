@@ -24,6 +24,7 @@ import platform
 import sys
 import threading
 import time
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import contextvars
@@ -31,7 +32,7 @@ import functools
 import inspect
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -65,6 +66,8 @@ from scripts import sw_import_step  # noqa: E402
 from scripts import sw_documents  # noqa: E402
 from scripts import sw_feature_tree  # noqa: E402
 from scripts import sw_ref_plane  # noqa: E402
+from scripts import sw_review_views  # noqa: E402
+from scripts.sw_review_budget import ReviewBudget  # noqa: E402
 from scripts import sw_replace_body  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
 from document_identity import has_bound_document, verify_bound_document  # noqa: E402
@@ -211,7 +214,6 @@ def _load_automation_modules_locked() -> None:
         "export_assembly_bom_csv": delivery.export_assembly_bom_csv,
         "pack_and_go": delivery.pack_and_go,
         "run_review": review.run_review,
-        "ReviewBudget": importlib.import_module("scripts.sw_review_budget").ReviewBudget,
         "collect_geometry_measurements": review.collect_geometry_measurements,
         "validate_hole_positions": review.validate_hole_positions,
         "drawing_generate_from_spec": drawing.generate_drawing_from_spec,
@@ -1436,14 +1438,40 @@ class SolidWorksPackAndGoInput(BaseInput):
 class SolidWorksReviewInput(BaseInput):
     """Input for exporting previews and a review report."""
 
-    output_dir: str = Field(..., min_length=1, description="Directory for BMP previews and JSON report.")
+    output_dir: Optional[str] = Field(
+        default=None, min_length=1,
+        description="Directory for BMP previews and JSON report. Default: <repo>/output/review/<timestamp>.",
+    )
     basename: str = Field(default="mcp_review", min_length=1, max_length=80, description="Output filename prefix.")
     timeout_s: float = Field(
         default=240.0, ge=1, le=3600,
         description="Time budget in seconds, checked between steps. When exceeded, remaining steps are skipped "
                     "and the partial result is returned with partial=true. Keep it below the MCP client idle timeout.",
     )
+    views: Optional[List[str]] = Field(
+        default=None, min_length=1, max_length=12,
+        description="Standard view names (front/back/left/right/top/bottom/isometric/trimetric/dimetric) "
+                    "or named views, one preview each. Default: isometric, front, top, right.",
+    )
+    zoom_to_components: List[str] = Field(
+        default_factory=list, max_length=20,
+        description="Assembly component names (Name2, e.g. 'WRENCH-1' or 'SUB-1/PART-2'). Each preview selects them "
+                    "and zooms to the selection instead of zoom-to-fit. Unknown names fail with nearest candidates.",
+    )
+    hide_others: bool = Field(
+        default=False,
+        description="Hide the other top-level components while capturing (needs zoom_to_components); visibility is "
+                    "restored afterwards, but the document may stay flagged as modified (see restore.save_flag).",
+    )
+    image_width: Optional[int] = Field(default=None, ge=200, le=8000, description="Preview width in px. Default 1600.")
+    image_height: Optional[int] = Field(default=None, ge=200, le=8000, description="Preview height in px. Default 1000.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def _hide_others_needs_targets(self):
+        if self.hide_others and not self.zoom_to_components:
+            raise ValueError("hide_others requires zoom_to_components")
+        return self
 
 
 class SolidWorksDrawingRecipeInput(BaseInput):
@@ -1943,7 +1971,7 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
                 "确认已卡死且没有未存盘文档后调用 solidworks_restart（卡死时读不到未存盘清单，需要 confirm=true 加 force=true 才会杀）。"
                 "不要连续重试，探活线程仍卡着时调用会立即失败。"
             )
-        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_INSTANCE_NOT_RESPONDING", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_RESTART_RATE_LIMITED"}:
+        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_INSTANCE_NOT_RESPONDING", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_TYPELIB_UNAVAILABLE", "SW_RESTART_RATE_LIMITED"}:
             payload["status"] = "blocked"
     return _result(payload, response_format)
 
@@ -4472,10 +4500,11 @@ def solidworks_pack_and_go_tool(params: SolidWorksPackAndGoInput) -> str:
     """Run the native Pack and Go API into a protected output directory."""
 
     def op():
-        _sw, model = _active_model_required()
+        sw, model = _active_model_required()
         result = pack_and_go(
             model,
             params.output_dir,
+            sw=sw,
             include_drawings=params.include_drawings,
             include_simulation_results=params.include_simulation_results,
             include_toolbox_components=params.include_toolbox_components,
@@ -4500,22 +4529,54 @@ def solidworks_pack_and_go_tool(params: SolidWorksPackAndGoInput) -> str:
         "openWorldHint": False,
     },
 )
-def solidworks_review_active(params: SolidWorksReviewInput) -> str:
-    """Export preview BMPs and a JSON review report for the active SolidWorks document."""
+def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInput()) -> str:
+    """Export preview BMPs and a JSON review report for the active SolidWorks document.
+
+    All parameters are optional. Pick views, zoom to given components (optionally hiding the rest);
+    view orientation/zoom, component visibility and user preferences are restored afterwards, and anything that
+    could not be restored is listed in ``restore_failures``.
+    """
 
     def op():
-        _sw, model = _active_model_required()
+        sw, model = _active_model_required()
+        now = datetime.now()
+        output_dir = params.output_dir or str(
+            SERVER_DIR.parent / "output" / "review" / f"{now:%Y%m%d-%H%M%S}-{now.microsecond // 1000:03d}"
+        )
         cancelled = getattr(_tool_context, "cancelled", None)
+        # 计时从进入工具（含排队等锁）开始，客户端的空闲超时也是从发出请求算起
         budget = ReviewBudget(
             timeout_s=params.timeout_s,
             cancelled=cancelled.is_set if cancelled is not None else None,
             progress=_report_progress,
             log=lambda message: print(f"[solidworks_review_active] {message}", file=sys.stderr, flush=True),
+            started_at=getattr(_tool_context, "queued_at", None),
         )
-        report, report_path = run_review(model, params.output_dir, basename=params.basename, budget=budget)
+        # 视角、显隐、偏好由 ReviewStateGuard 包在 run_review 外面恢复：到时或取消时 run_review 照常返回，
+        # 恢复照做；预算和降级通过 run_review 的 budget 参数透传给 preview_saver。
+        outcome = sw_review_views.run_review_with_state_guard(
+            sw, model, output_dir, params.basename,
+            views=params.views,
+            zoom_to_components=params.zoom_to_components,
+            hide_others=params.hide_others,
+            image_width=params.image_width,
+            image_height=params.image_height,
+            run_review=run_review,
+            budget=budget,
+        )
+        report, report_path = outcome["report"], outcome["report_path"]
+        restore = outcome["restore"]
         evaluation = report.get("evaluation") or {}
+        status = "failed" if evaluation.get("status") == "fail" else "review_required" if evaluation.get("manual_review_required") else "ok"
         result = {
-            "status": "failed" if evaluation.get("status") == "fail" else "review_required" if evaluation.get("manual_review_required") else "ok",
+            # 审查结论 fail 时保持 failed；恢复失败此时只体现在 restore_failures
+            "status": "restore_failed" if restore["failures"] and status != "failed" else status,
+            "output_dir": output_dir,
+            "views": list(params.views) if params.views else None,
+            "zoomed_components": outcome["zoomed_components"],
+            "hidden_components": outcome["hidden_components"],
+            "restore": {key: value for key, value in restore.items() if key != "failures"},
+            "restore_failures": restore["failures"],
             "report_path": report_path,
             "evaluation": report.get("evaluation"),
             "checks": report.get("checks"),

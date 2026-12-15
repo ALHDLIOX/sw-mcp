@@ -28,6 +28,8 @@ def main() -> int:
         existing = payload.get("existing_files") or {}
         if not isinstance(payload.get("expected_pid"), int) or payload["expected_pid"] <= 0:
             raise ValueError("回退必须明确父实例 PID")
+        if not isinstance(payload.get("expected_major"), int) or payload["expected_major"] <= 0:
+            raise ValueError("回退必须明确父实例主版本")
         import pythoncom
         pythoncom.CoInitialize()
         initialized = True
@@ -43,6 +45,7 @@ def main() -> int:
                 include_suppressed=bool(payload["include_suppressed"]),
                 flatten=bool(payload["flatten"]), dependencies=payload.get("dependencies"),
                 expected_pid=payload["expected_pid"],
+                expected_major=payload["expected_major"],
             )
         print(json.dumps({"result": result}, ensure_ascii=True))
         return 0
