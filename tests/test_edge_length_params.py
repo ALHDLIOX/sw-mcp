@@ -155,8 +155,10 @@ def test_implausible_midpoint_keeps_length_but_uses_chord_mid():
     c = ArcCurve(0.05, 0.0, math.pi / 2)
     c.Evaluate2 = lambda t, n: (5.0, 5.0, 5.0)  # 离端点远得离谱
     c.GetEndParams = lambda: (_ for _ in ()).throw(RuntimeError("非周期曲线，取不到"))
+    e0 = Edge(c, c._pt(0.0), c._pt(math.pi / 2))
+    e0.GetClosestPointOn = lambda x, y, z: (_ for _ in ()).throw(RuntimeError("不可用"))
     a, b = c._pt(0.0), c._pt(math.pi / 2)
-    d = _edge_select().describe_edge(Edge(c, a, b))
+    d = _edge_select().describe_edge(e0)
     assert d["length_source"] == "reverse_evaluate"
     assert d["mid_point_mm"] == pytest.approx([(a[i] + b[i]) * 500 for i in range(3)])
 
@@ -210,3 +212,68 @@ def test_end_params_byref_layout_with_return_value():
     class C:
         GetEndParams = staticmethod(lambda: (True, 1.0, 5.0, False, True))
     assert m._curve_end_params(C()) == (1.0, 5.0, True)
+
+
+# ---- 第二轮审查：两个 COM 前提不成立时不能静默给出补弧 ----
+
+R = 0.05
+TRUE_MM = R * math.pi / 2 * 1000  # 78.54 mm
+
+
+def _circle_seam_edge(**kw):
+    c = ArcCurve(R, -math.pi / 4, math.pi / 4, circle=True, **kw)
+    return c, Edge(c, c._pt(-math.pi / 4), c._pt(math.pi / 4))
+
+
+def _unavailable(*a):
+    raise RuntimeError("不可用")
+
+
+def test_circle_arc_does_not_need_get_end_params():
+    """GetEndParams 读不到：圆照样用 2πr 和圆心对称点选对弧，不再静默给 235.62。"""
+    c, e = _circle_seam_edge()
+    c.GetEndParams = _unavailable
+    d = _edge_select().describe_edge(e)
+    assert d["length_mm"] == pytest.approx(TRUE_MM, rel=1e-6)
+    assert d["mid_point_mm"] == pytest.approx([R * 1000, 0.0, 0.0], abs=1e-3)
+    assert not d["errors"]
+
+
+def test_non_circle_without_end_params_and_wrong_direct_arc_falls_back():
+    """非圆、GetEndParams 读不到、直接段中点不在棱上：退回弦长并报错，不给补弧。"""
+    c = ArcCurve(R, -math.pi / 4, math.pi / 4)
+    c.GetEndParams = _unavailable
+    e = Edge(c, c._pt(-math.pi / 4), c._pt(math.pi / 4))
+    d = _edge_select().describe_edge(e)
+    assert d["length_source"] == "chord_fallback"
+    assert d["length_mm"] == pytest.approx(math.dist(e.start, e.end) * 1000)
+    assert any("chord_fallback" in err for err in d["errors"])
+
+
+def test_get_closest_point_on_projecting_to_whole_curve_does_not_pick_first():
+    """GetClosestPointOn 投到整条圆而不是棱：两段都判在棱上，不取第一个（补弧），退回弦长并报错。"""
+    c, e = _circle_seam_edge()
+    e.GetClosestPointOn = lambda x, y, z: list(c._pt(math.atan2(y, x)))
+    d = _edge_select().describe_edge(e)
+    assert d["length_source"] == "chord_fallback"
+    assert d["length_mm"] != pytest.approx(2 * math.pi * R * 1000 - TRUE_MM)
+    assert any("chord_fallback" in err for err in d["errors"])
+
+
+def test_edge_own_interval_selects_arc_when_closest_point_unavailable():
+    """GetClosestPointOn 不可用：用棱自身参数区间的中点（Evaluate2）选弧。"""
+    c, e = _circle_seam_edge()
+    e.GetClosestPointOn = _unavailable
+    # 棱自身区间在曲线参数里有序且跨过一个接缝：OFFSET + r*[-pi/4, pi/4]
+    e.GetCurveParams2 = lambda: [*e.start, *e.end, OFFSET + R * -math.pi / 4, OFFSET + R * math.pi / 4,
+                                 0.0, 0.0, 0.0]
+    d = _edge_select().describe_edge(e)
+    assert d["length_mm"] == pytest.approx(TRUE_MM, rel=1e-6)
+    assert d["mid_point_mm"] == pytest.approx([R * 1000, 0.0, 0.0], abs=1e-3)
+
+
+def test_nothing_can_decide_falls_back_with_error():
+    c, e = _circle_seam_edge()
+    e.GetClosestPointOn = _unavailable
+    d = _edge_select().describe_edge(e)  # 区间是垃圾值 (0,1)，无结论
+    assert d["length_source"] == "chord_fallback" and d["errors"]
