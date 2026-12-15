@@ -351,16 +351,26 @@ def make_preview_saver(views: Optional[Sequence[str]], targets: Sequence[Any], w
     """
     from scripts import sw_review  # noqa: PLC0415  延迟导入：sw_review 导入时要 pywin32 依赖检查
 
+    requested_views = list(views) if views else []
     zoom_fn = None
     if targets:
         def zoom_fn(model: Any) -> None:
             ops.select_components(model, list(targets))
             ops.zoom_to_selection(model)
 
-    def saver(model: Any, output_dir: Any, basename: str) -> List[str]:
+    def saver(model: Any, output_dir: Any, basename: str, budget: Any = None,
+              views: Optional[Sequence[str]] = None, size: Optional[Sequence[int]] = None) -> List[str]:
+        # 只有大件降级时 build_review_report 才传 views / size：视角取自己请求的与之交集（没有交集留第一个），
+        # 分辨率取较小值；没降级就完全按创建 saver 时的参数。
+        use_views = requested_views
+        if views is not None:
+            use_views = [v for v in requested_views if v in views] or (requested_views[:1] or list(views))
+        use_w, use_h = width or 1600, height or 1000
+        if size:
+            use_w, use_h = min(use_w, size[0]), min(use_h, size[1])
         return sw_review.save_review_previews(
-            model, output_dir, basename=basename, views=list(views) if views else None,
-            width=width or 1600, height=height or 1000, zoom_fn=zoom_fn,
+            model, output_dir, basename=basename, views=use_views or None,
+            width=use_w, height=use_h, zoom_fn=zoom_fn, budget=budget,
         )
 
     return saver
@@ -379,6 +389,7 @@ def run_review_with_state_guard(
     image_height: Optional[int] = None,
     ops: Optional[ViewOps] = None,
     run_review: Optional[Callable[..., Any]] = None,
+    budget: Any = None,
 ) -> Dict[str, Any]:
     """跑审查并在前后保存 / 恢复视图、显隐、偏好。
 
@@ -403,7 +414,13 @@ def run_review_with_state_guard(
         if hide_others:
             hidden = guard.hide_all_except({top_level_name(name) for name, _ in resolved})
         saver = make_preview_saver(views, targets, image_width, image_height, ops)
-        report, report_path = run_review(model, output_dir, basename=basename, preview_saver=saver)
+        extra = {"budget": budget} if budget is not None else {}
+        if views:
+            # 按用户请求的视角判断降级，返回的 degraded 才和实际导出的一致，进度分母也对
+            extra["views"] = list(views)
+        if image_width or image_height:
+            extra["preview_size"] = (image_width or 1600, image_height or 1000)
+        report, report_path = run_review(model, output_dir, basename=basename, preview_saver=saver, **extra)
     except Exception as exc:
         restore = guard.restore()
         if restore["failures"]:

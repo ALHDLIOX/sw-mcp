@@ -69,6 +69,7 @@ from scripts import sw_output_summary  # noqa: E402
 from scripts import sw_feature_tree  # noqa: E402
 from scripts import sw_ref_plane  # noqa: E402
 from scripts import sw_review_views  # noqa: E402
+from scripts.sw_review_budget import ReviewBudget  # noqa: E402
 from scripts import sw_replace_body  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
 from document_identity import has_bound_document, verify_bound_document  # noqa: E402
@@ -343,6 +344,23 @@ def _stdout_to_stderr():
         proxy._local.depth -= 1
 
 
+def _report_progress(done: int, total: int, message: str) -> None:
+    """
+    从线程池里的同步工具向客户端发 MCP progress 通知（尽力而为，失败不影响工具）。
+
+    线程池调用带着请求的 contextvars，``mcp.get_context()`` 能取到当前请求；通知是协程，
+    用事件循环线程上登记的 loop 线程安全地投递。客户端没带 progressToken 时 report_progress 直接返回。
+    """
+    loop = getattr(_tool_context, "loop", None)
+    if loop is None:
+        return
+    try:
+        ctx = mcp.get_context()
+        asyncio.run_coroutine_threadsafe(ctx.report_progress(done, total, message), loop)
+    except Exception:
+        pass
+
+
 def _offload_to_pool(fn, tool_name: str):
     """把同步工具函数包成 async：主体在专用线程池里执行，事件循环不被占用。
 
@@ -354,10 +372,12 @@ def _offload_to_pool(fn, tool_name: str):
     async def wrapper(*args, **kwargs):
         cancelled = threading.Event()
         queued_at = time.monotonic()
+        loop = asyncio.get_running_loop()
 
         def call():
             _tool_context.name = tool_name
             _tool_context.cancelled = cancelled
+            _tool_context.loop = loop
             _tool_context.queued_at = queued_at
             try:
                 with _stdout_to_stderr():
@@ -365,6 +385,7 @@ def _offload_to_pool(fn, tool_name: str):
             finally:
                 _tool_context.name = None
                 _tool_context.cancelled = None
+                _tool_context.loop = None
                 _tool_context.queued_at = None
 
         context = contextvars.copy_context()
@@ -1529,6 +1550,11 @@ class SolidWorksReviewInput(BaseInput):
         description="Directory for BMP previews and JSON report. Default: <repo>/output/review/<timestamp>.",
     )
     basename: str = Field(default="mcp_review", min_length=1, max_length=80, description="Output filename prefix.")
+    timeout_s: float = Field(
+        default=240.0, ge=1, le=3600,
+        description="Time budget in seconds, checked between steps. When exceeded, remaining steps are skipped "
+                    "and the partial result is returned with partial=true. Keep it below the MCP client idle timeout.",
+    )
     views: Optional[List[str]] = Field(
         default=None, min_length=1, max_length=12,
         description="Standard view names (front/back/left/right/top/bottom/isometric/trimetric/dimetric) "
@@ -4879,6 +4905,29 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
         output_dir = params.output_dir or str(
             SERVER_DIR.parent / "output" / "review" / f"{now:%Y%m%d-%H%M%S}-{now.microsecond // 1000:03d}"
         )
+        cancelled = getattr(_tool_context, "cancelled", None)
+        # 计时从进入工具（含排队等锁）开始，客户端的空闲超时也是从发出请求算起
+        budget = ReviewBudget(
+            timeout_s=params.timeout_s,
+            cancelled=cancelled.is_set if cancelled is not None else None,
+            progress=_report_progress,
+            log=lambda message: print(f"[solidworks_review_active] {message}", file=sys.stderr, flush=True),
+            started_at=getattr(_tool_context, "queued_at", None),
+        )
+        if budget.expired():
+            # 排队等锁就用完了时限：什么都没截，别让调用方以为截过了；也省掉隐藏、恢复组件的白忙
+            waited = round(time.monotonic() - getattr(_tool_context, "queued_at", time.monotonic()), 1)
+            return {
+                "status": "not_run",
+                "reason": "queued_past_budget",
+                "message": f"排队等 SolidWorks 就用掉了 {waited} 秒，超过 timeout_s={params.timeout_s:g}（或请求已取消），"
+                           "没有执行任何审查步骤，也没有截图。加大 timeout_s，或等前一个操作结束后再调。",
+                "waited_s": waited,
+                "timeout_s": params.timeout_s,
+                "output_dir": output_dir,
+            }
+        # 视角、显隐、偏好由 ReviewStateGuard 包在 run_review 外面恢复：到时或取消时 run_review 照常返回，
+        # 恢复照做；预算和降级通过 run_review 的 budget 参数透传给 preview_saver。
         outcome = sw_review_views.run_review_with_state_guard(
             sw, model, output_dir, params.basename,
             views=params.views,
@@ -4887,12 +4936,13 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
             image_width=params.image_width,
             image_height=params.image_height,
             run_review=run_review,
+            budget=budget,
         )
         report, report_path = outcome["report"], outcome["report_path"]
         restore = outcome["restore"]
         evaluation = report.get("evaluation") or {}
         status = "failed" if evaluation.get("status") == "fail" else "review_required" if evaluation.get("manual_review_required") else "ok"
-        return {
+        result = {
             # 审查结论 fail 时保持 failed；恢复失败此时只体现在 restore_failures
             "status": "restore_failed" if restore["failures"] and status != "failed" else status,
             "output_dir": output_dir,
@@ -4909,6 +4959,10 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
             "manual_review_required": bool(evaluation.get("manual_review_required")),
             "document": _model_summary(model),
         }
+        for key in ("partial", "stop_reason", "skipped_steps", "completed_steps", "degraded"):
+            if key in report:
+                result[key] = report[key]
+        return result
 
     return _run_locked(op, params.response_format)
 
