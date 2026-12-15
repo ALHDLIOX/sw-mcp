@@ -368,3 +368,63 @@ def test_restore_failure_message_contains_original_transform():
     with pytest.raises(RuntimeError, match=r"xyz_mm=\[12\.0, 0\.0, 0\.0\], rot3x3=\[1\.0, 0\.0, 0\.0, 0\.0, 1\.0"):
         cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1",
                              poses=[{"xyz_mm": [10, 0, 0]}], ops=measure_ops(None))
+
+
+def _fake_pywin32(monkeypatch):
+    import types
+
+    pc = types.SimpleNamespace(VT_BYREF=0x4000, VT_VARIANT=12, VT_ARRAY=0x2000, VT_DISPATCH=9)
+
+    class VARIANT:
+        def __init__(self, vt, value):
+            self.varianttype, self.value = vt, value
+
+    monkeypatch.setattr(cl, "_pywin32", lambda: (pc, VARIANT))
+    return pc, VARIANT
+
+
+def test_closest_distance_uses_byref_out_points(monkeypatch):
+    """318 真机：ClosestDistance 的两个 out 点要传 VT_BYREF|VT_VARIANT，SW 写回装配体坐标（米）。"""
+    pc, _ = _fake_pywin32(monkeypatch)
+    flagged = []
+
+    class Model:
+        def _FlagAsMethod(self, name):
+            flagged.append(name)
+
+        def ClosestDistance(self, a, b, p1, p2):
+            assert p1.varianttype == p2.varianttype == pc.VT_BYREF | pc.VT_VARIANT
+            p1.value, p2.value = (0.01, 0.0, 0.0), (0.04, 0.0, 0.0)
+            return 0.03
+
+    dist, pa, pb = cl._closest_via_model(Model(), object(), object())
+    assert flagged == ["ClosestDistance"]
+    assert dist == pytest.approx(0.03) and pa == [0.01, 0.0, 0.0] and pb == [0.04, 0.0, 0.0]
+
+
+def test_measure_calculate_flagged_and_gets_dispatch_array(monkeypatch):
+    """318 真机：Calculate 不先标成方法会被读成 bool；实体要包成 VT_ARRAY|VT_DISPATCH。"""
+    pc, _ = _fake_pywin32(monkeypatch)
+    seen = {}
+
+    class Measure:
+        Distance = 0.03
+        ArcOption = 0
+
+        def _FlagAsMethod(self, name):
+            seen["flag"] = name
+
+        def Calculate(self, ents):
+            seen["vt"] = ents.varianttype
+            return True
+
+    class Ext:
+        def CreateMeasure(self):
+            return Measure()
+
+    class Model:
+        Extension = Ext()
+
+    dist, _, _ = cl._closest_via_measure(Model(), object(), object())
+    assert dist == pytest.approx(0.03)
+    assert seen == {"flag": "Calculate", "vt": pc.VT_ARRAY | pc.VT_DISPATCH}

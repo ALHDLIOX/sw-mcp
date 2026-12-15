@@ -25,7 +25,7 @@ MAX_PAIRS = 200  # 单次测量允许的 (实体A, 实体B) 对数上限，防�
 
 # swBodyType_e：实体
 SW_SOLID_BODY = 0
-# swMeasureArcOption_e：最小距离（真机待验证）
+# swMeasureArcOption_e：最小距离
 SW_MEASURE_ARC_MINIMUM = 1
 
 def _opt(obj: Any, name: str) -> Any:
@@ -44,23 +44,57 @@ def _bodies_of_component(comp: Any) -> List[Any]:
     return list(bodies or [])
 
 
-def _closest_via_model(model: Any, ent_a: Any, ent_b: Any) -> Tuple[float, Optional[List[float]], Optional[List[float]]]:
-    """做法 1。真机待验证：IModelDoc2.ClosestDistance(ent1, ent2, out pt1, out pt2) 的 dynamic.Dispatch 调用形态。
+def _pywin32() -> Tuple[Any, Any]:
+    """(pythoncom, VARIANT)；没装 pywin32（离线测试）时返回 (None, None)。"""
+    try:
+        import pythoncom
+        from win32com.client import VARIANT
+    except ImportError:
+        return None, None
+    return pythoncom, VARIANT
 
-    这里按“返回数组 [距离, x1, y1, z1, x2, y2, z2]（米）”解析；真机返回形态不同时只需改这一个函数。
+
+def _flag_method(obj: Any, name: str) -> None:
+    """dynamic.Dispatch 会把无类型信息的方法当属性读（318 真机：IMeasure.Calculate 被读成 bool）。"""
+    flag = getattr(obj, "_FlagAsMethod", None)
+    if callable(flag):
+        flag(name)
+
+
+def _closest_via_model(model: Any, ent_a: Any, ent_b: Any) -> Tuple[float, Optional[List[float]], Optional[List[float]]]:
+    """做法 1：IModelDoc2.ClosestDistance(ent1, ent2, out pt1, out pt2)。
+
+    318 真机（2024 SP5）：两个 out 参数必须传 VT_BYREF|VT_VARIANT，否则报 Parameter not optional；
+    传 None 或 VT_R8 数组报 Type mismatch。返回距离（米），两点（米）是装配体坐标。
     """
-    result = cs._member(model, "ClosestDistance", ent_a, ent_b)
-    return parse_closest_result(result)
+    pythoncom, VARIANT = _pywin32()
+    if VARIANT is None:
+        raise RuntimeError("ClosestDistance 需要 pywin32 传 out 参数")
+    _flag_method(model, "ClosestDistance")
+    pt_a = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_VARIANT, None)
+    pt_b = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_VARIANT, None)
+    dist = model.ClosestDistance(ent_a, ent_b, pt_a, pt_b)
+    if pt_a.value is None or pt_b.value is None:
+        return parse_closest_result(dist)
+    return parse_closest_result((dist, pt_a.value, pt_b.value))
 
 
 def _closest_via_measure(model: Any, ent_a: Any, ent_b: Any) -> Tuple[float, Optional[List[float]], Optional[List[float]]]:
-    """做法 2。真机待验证：Extension.CreateMeasure → Calculate([a, b]) → Distance（米）；拿不到最近点。"""
+    """做法 2：Extension.CreateMeasure → Calculate(实体数组) → Distance（米）；拿不到最近点。
+
+    318 真机：Calculate 要先标成方法，实体数组要包成 VT_ARRAY|VT_DISPATCH；直接传 list 返回 False、Distance=-1。
+    """
+    pythoncom, VARIANT = _pywin32()
     measure = cs._member(model.Extension, "CreateMeasure")
     if measure is None:
         raise RuntimeError("CreateMeasure 返回空")
     # 真机待验证：ArcOption 默认可能是圆心距；设成 swMeasureArcOption_Minimum(1) 量最小距离
     measure.ArcOption = SW_MEASURE_ARC_MINIMUM
-    ok = cs._member(measure, "Calculate", [ent_a, ent_b])
+    _flag_method(measure, "Calculate")
+    entities: Any = [ent_a, ent_b]
+    if VARIANT is not None:
+        entities = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, entities)
+    ok = measure.Calculate(entities)
     if ok is False:
         raise RuntimeError("IMeasure.Calculate 返回 False")
     return float(cs._member(measure, "Distance")), None, None
