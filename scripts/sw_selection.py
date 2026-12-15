@@ -99,15 +99,19 @@ class SelectionOps:
 
 
 def _component_transform(component: Any) -> Optional[List[float]]:
-    """组件 Transform2.ArrayData；读不到返回 None。"""
-    transform = _opt(component, "Transform2")
-    if transform is None:
-        return None
-    data = _opt(transform, "ArrayData")
-    if data is None:
-        return None
-    data = [float(v) for v in data]
-    return data if len(data) >= 12 else None
+    """组件到顶层装配体的变换 ArrayData；读不到返回 None。
+
+    先读 GetTotalTransform(False)（按定义是到顶层的总变换，子装配体里的组件也对），
+    读不到再回退 Transform2。真机待验证。
+    """
+    for name, args in (("GetTotalTransform", (False,)), ("Transform2", ())):
+        transform = _opt(component, name, *args)
+        data = _opt(transform, "ArrayData") if transform is not None else None
+        if data is not None:
+            data = [float(v) for v in data]
+            if len(data) >= 12:
+                return data
+    return None
 
 
 def _to_asm_point(data: Optional[Sequence[float]], p: Sequence[float]) -> List[float]:
@@ -123,26 +127,33 @@ def face_geometry(face: Any, data: Optional[Sequence[float]]) -> Dict[str, Any]:
 
     真机待验证：ISurface.IsCylinder / IsCone / IsPlane，
     CylinderParams = [原点3, 轴3, 半径]，ConeParams = [原点3, 轴3, 半径, 半角, …]，
-    PlaneParams = [法向3, 点3]。部件内几何用组件 Transform2 换到装配体坐标
+    PlaneParams = [法向3, 点3]；FaceInSurfaceSense 为 True 时平面法向取反成外法向
+    （同 sw_edge_select._face_outward_plane_normal，318 已实测），圆柱 / 圆锥 internal=该值。部件内几何用组件 Transform2 换到装配体坐标
     （若 SW 在装配体上下文里已返回装配体坐标，会被二次变换，需真机核对）。
     """
     surface = _member(face, "GetSurface")
     if surface is None:
         return {"surface": None}
+    # FaceInSurfaceSense 为 True：面法向与曲面法向相反（平面），圆柱 / 圆锥为内壁（孔）
+    sense = bool(_opt(face, "FaceInSurfaceSense"))
     if bool(_member(surface, "IsCylinder")):
         p = [float(v) for v in _member(surface, "CylinderParams")]
         return {"surface": "cylinder", "axis_point_mm": _to_asm_point(data, p[0:3]),
                 "axis_direction": _to_asm_vec(data, p[3:6]),
-                "radius_mm": round(p[6] * M_TO_MM * (data[12] if data and len(data) > 12 else 1.0), 6)}
+                "radius_mm": round(p[6] * M_TO_MM * (data[12] if data and len(data) > 12 else 1.0), 6),
+                "internal": sense}
     if bool(_opt(surface, "IsCone")):
         p = [float(v) for v in _member(surface, "ConeParams")]
         return {"surface": "cone", "axis_point_mm": _to_asm_point(data, p[0:3]),
                 "axis_direction": _to_asm_vec(data, p[3:6]),
                 "radius_mm": round(p[6] * M_TO_MM * (data[12] if data and len(data) > 12 else 1.0), 6),
-                "half_angle_deg": round(math.degrees(p[7]), 6) if len(p) > 7 else None}
+                "half_angle_deg": round(math.degrees(p[7]), 6) if len(p) > 7 else None,
+                "internal": sense}
     if bool(_opt(surface, "IsPlane")):
         p = [float(v) for v in _member(surface, "PlaneParams")]
-        return {"surface": "plane", "normal": _to_asm_vec(data, p[0:3]),
+        normal = [-v for v in p[0:3]] if sense else p[0:3]
+        return {"surface": "plane", "outward_normal": _to_asm_vec(data, normal),
+                "face_in_surface_sense": sense,
                 "point_mm": _to_asm_point(data, p[3:6])}
     return {"surface": "other"}
 
@@ -184,11 +195,21 @@ def vertex_geometry(vertex: Any, data: Optional[Sequence[float]]) -> Dict[str, A
 
 
 def _feature_name(obj: Any, type_code: int) -> Optional[str]:
-    """所属特征名，拿不到给 None。真机待验证：IFace2.GetFeature / IEdge.GetFeature → IFeature.Name；
+    """所属特征名，拿不到给 None。真机待验证：IFace2.GetFeature → IFeature.Name，边用 GetTwoAdjacentFaces2 第一个面；
     选中项本身是特征时直接读 Name。"""
     try:
-        if type_code in (22, 4):
+        if type_code in (22, 4, 5, 6, 9):
             return _opt(obj, "Name")
+        if type_code in (1, 3):
+            # 边 / 顶点没有 GetFeature：取相邻面（顶点先取其第一条边）的特征
+            edge = obj
+            if type_code == 3:
+                edges = _opt(obj, "GetEdges")
+                edge = list(edges)[0] if edges else None
+            faces = _opt(edge, "GetTwoAdjacentFaces2") if edge is not None else None
+            obj = list(faces)[0] if faces else None
+            if obj is None:
+                return None
         feature = _opt(obj, "GetFeature")
         return _opt(feature, "Name") if feature is not None else None
     except Exception:  # noqa: BLE001
@@ -207,7 +228,8 @@ def describe_item(mgr: Any, index: int, ops: SelectionOps) -> Dict[str, Any]:
         item["component"] = None
     point = ops.point_of(mgr, index)
     point = [float(v) for v in point] if point is not None and len(point) >= 3 else None
-    item["selection_point_mm"] = _mm(point[:3]) if point else None
+    # 从 FeatureManager 树里选的项没有有效选择点，SW 返回全零，按 null 处理
+    item["selection_point_mm"] = _mm(point[:3]) if point and any(point[:3]) else None
     obj = ops.object_of(mgr, index)
     # 组件内的实体几何是部件坐标；组件本身被选中时没有几何
     data = _component_transform(component) if component is not None and type_code != 20 else None

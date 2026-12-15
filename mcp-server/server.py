@@ -3881,7 +3881,7 @@ def solidworks_list_components(params: SolidWorksListComponentsInput = SolidWork
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_get_selection(params: SolidWorksGetSelectionInput = SolidWorksGetSelectionInput()) -> str:
-    """Read the active document's current selection: type, owning component, selection point (mm), face/edge geometry, feature (read-only)."""
+    """Read the active document's current selection: type, owning component, selection point (mm), face/edge geometry, feature (read-only). Items picked in the FeatureManager tree have no valid selection point (null)."""
 
     def op():
         _sw, model = _active_model_required()

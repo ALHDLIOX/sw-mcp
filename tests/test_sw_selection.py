@@ -32,19 +32,22 @@ def component(name="Part-1<1>"):
 def cyl_face():
     surface = Obj(IsCylinder=lambda: True, IsCone=lambda: False, IsPlane=lambda: False,
                   CylinderParams=lambda: [0.01, 0.0, 0.0, 1.0, 0.0, 0.0, 0.005])
-    return Obj(GetSurface=lambda: surface, GetFeature=lambda: Obj(Name="Boss-Extrude1"))
+    return Obj(GetSurface=lambda: surface, GetFeature=lambda: Obj(Name="Boss-Extrude1"),
+               FaceInSurfaceSense=False)
 
 
 def plane_face():
     surface = Obj(IsCylinder=lambda: False, IsCone=lambda: False, IsPlane=lambda: True,
                   PlaneParams=lambda: [0.0, 0.0, 1.0, 0.0, 0.0, 0.02])
-    return Obj(GetSurface=lambda: surface, GetFeature=lambda: Obj(Name="Cut-Extrude1"))
+    return Obj(GetSurface=lambda: surface, GetFeature=lambda: Obj(Name="Cut-Extrude1"),
+               FaceInSurfaceSense=False)
 
 
 def line_edge():
     curve = Obj(IsLine=lambda: True, IsCircle=lambda: False)
     return Obj(GetCurve=lambda: curve, GetStartVertex=lambda: Obj(GetPoint=lambda: [0.0, 0.0, 0.0]),
-               GetEndVertex=lambda: Obj(GetPoint=lambda: [0.05, 0.0, 0.0]), GetFeature=lambda: None)
+               GetEndVertex=lambda: Obj(GetPoint=lambda: [0.05, 0.0, 0.0]),
+               GetTwoAdjacentFaces2=lambda: [plane_face(), cyl_face()])
 
 
 def arc_edge():
@@ -81,20 +84,21 @@ def test_mixed_selection_fields_and_units():
     assert cyl["component"] == {"name": "Part-1<1>", "path": "C:/Part-1<1>.SLDPRT"}
     assert cyl["selection_point_mm"] == [100.0, 250.0, 300.0]
     g = cyl["geometry"]
-    assert g["surface"] == "cylinder" and g["radius_mm"] == 5.0
+    assert g["surface"] == "cylinder" and g["radius_mm"] == 5.0 and g["internal"] is False
     # 点 (10,0,0)mm 绕 Z 转 90° 得 (0,10,0)，再平移 (100,200,300)
     assert g["axis_point_mm"] == pytest.approx([100.0, 210.0, 300.0])
     # 轴向 +X 转成 +Y
     assert g["axis_direction"] == pytest.approx([0.0, 1.0, 0.0])
     assert cyl["feature"] == "Boss-Extrude1"
     assert plane["geometry"]["surface"] == "plane"
-    assert plane["geometry"]["normal"] == pytest.approx([0.0, 0.0, 1.0])
+    assert plane["geometry"]["outward_normal"] == pytest.approx([0.0, 0.0, 1.0])
+    assert plane["geometry"]["face_in_surface_sense"] is False
     assert plane["geometry"]["point_mm"] == pytest.approx([100.0, 200.0, 320.0])
     assert plane["selection_point_mm"] is None
     assert edge["type_name"] == "edge" and edge["geometry"]["curve"] == "line"
     assert edge["geometry"]["start_mm"] == pytest.approx([100.0, 200.0, 300.0])
     assert edge["geometry"]["end_mm"] == pytest.approx([100.0, 250.0, 300.0])
-    assert edge["feature"] is None
+    assert edge["feature"] == "Cut-Extrude1"
     assert whole["type_name"] == "component" and whole["geometry"] is None
     assert whole["component"]["name"] == "Part-1<1>"
 
@@ -140,6 +144,48 @@ def test_transform_helpers():
     assert sel.transform_point(ARRAY, [1.0, 0.0, 0.0]) == pytest.approx([0.1, 1.2, 0.3])
     assert sel.transform_vector(ARRAY, [0.0, 1.0, 0.0]) == pytest.approx([-1.0, 0.0, 0.0])
     assert math.isclose(sel.transform_point([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2.0], [1, 1, 1])[0], 2.0)
+
+
+def test_plane_normal_flipped_when_face_in_surface_sense():
+    face = plane_face()
+    face.FaceInSurfaceSense = True
+    model, ops = make_model([(2, face, component(), None)])
+    g = sel.get_selection(model, ops=ops)["items"][0]["geometry"]
+    assert g["face_in_surface_sense"] is True
+    assert g["outward_normal"] == pytest.approx([0.0, 0.0, -1.0])
+
+
+def test_cone_face_and_internal_flags():
+    surface = Obj(IsCylinder=lambda: False, IsCone=lambda: True, IsPlane=lambda: False,
+                  ConeParams=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.004, math.radians(30)])
+    cone = Obj(GetSurface=lambda: surface, FaceInSurfaceSense=True)
+    cyl = cyl_face()
+    cyl.FaceInSurfaceSense = True
+    model, ops = make_model([(2, cone, None, None), (2, cyl, None, None)])
+    a, b = sel.get_selection(model, ops=ops)["items"]
+    assert a["geometry"] == {"surface": "cone", "axis_point_mm": [0.0, 0.0, 0.0],
+                             "axis_direction": [0.0, 0.0, 1.0], "radius_mm": 4.0,
+                             "half_angle_deg": pytest.approx(30.0), "internal": True}
+    assert b["geometry"]["internal"] is True
+
+
+def test_component_transform_prefers_total_and_falls_back():
+    total = Obj(GetTotalTransform=lambda is_default: Obj(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, 1.0, 0.0, 0.0, 1.0]),
+                Transform2=Obj(ArrayData=ARRAY))
+    assert sel._component_transform(total)[9] == 1.0
+    only_t2 = Obj(Transform2=Obj(ArrayData=ARRAY))  # 没有 GetTotalTransform
+    assert sel._component_transform(only_t2) == [float(v) for v in ARRAY]
+    broken = Obj(GetTotalTransform=lambda d: (_ for _ in ()).throw(RuntimeError("x")),
+                 Transform2=Obj(ArrayData=ARRAY))
+    assert sel._component_transform(broken)[9] == pytest.approx(0.1)
+
+
+def test_zero_selection_point_is_null_and_feature_types():
+    model, ops = make_model([(22, Obj(Name="Boss-Extrude1"), None, [0.0, 0.0, 0.0]),
+                             (9, Obj(Name="Sketch1"), None, None)])
+    a, b = sel.get_selection(model, ops=ops)["items"]
+    assert a["selection_point_mm"] is None and a["feature"] == "Boss-Extrude1"
+    assert b["feature"] == "Sketch1"
 
 
 def test_policy_registers_read_only():
