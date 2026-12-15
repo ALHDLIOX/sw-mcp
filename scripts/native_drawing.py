@@ -311,6 +311,11 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
             for d in recipe["dimensions"]:
                 for entity in d["entities"]:
                     resolve_entity(entity, catalog)
+            bounds = None
+            if recipe.get("section_views"):
+                from .drawing_section import resolve_bounds
+
+                bounds = resolve_bounds(recipe, model)  # 切线越界在建图前报错
             drawing = session.new_drawing()
             drawing.SetUnits(0, 1, 2, 0, False)
             drawing.SetUserPreferenceIntegerValue(
@@ -346,6 +351,12 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
             result["created_dimensions"] = _annotate(
                 drawing, views, recipe, catalog, get
             )
+            if recipe.get("section_views"):
+                from .drawing_section import build_section_views
+
+                result["section_views"] = build_section_views(
+                    drawing, views, recipe, bounds
+                )
             if not drawing.ForceRebuild3(False) or not session.save(drawing, str(drw)):
                 raise RuntimeError("Drawing rebuild/save failed")
             requirements = [
