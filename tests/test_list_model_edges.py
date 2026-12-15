@@ -1,6 +1,7 @@
 """list_model_edges（分页、超时、bbox/face 过滤、汇总）离线测试，用假 COM。"""
 from pathlib import Path
 import importlib.util
+import math
 import sys
 
 import pytest
@@ -68,13 +69,78 @@ def test_pagination_collects_everything():
 
 
 def test_bbox_filter():
-    # 板料 100x60x6 mm：只框住 x<=1mm 的角落
+    # 板料 100x60x6 mm：框住 x<=1mm 的角落，只和 x=0 处的边相交
     out = ses.list_model_edges(FakeModel(plate_edges()), bbox_mm=[-1, -1, -1, 1, 1, 10], include_convexity=False)
-    # 含 (0,0) 角上的 3 条边的端点，及落在 x=0 面上的其他边的端点
-    assert 0 < out["returned"] < 12
-    for e in out["edges"]:
-        assert e["mid_point_mm"][0] <= 50.5  # 都在靠近原点一侧
+    # 与 x、y∈[-1,1] 相交的边：竖直边 0，沿 X 的 4、6，沿 Y 的 8、10
+    assert sorted(e["index"] for e in out["edges"]) == [0, 4, 6, 8, 10]
     assert out["filter"]["bbox_mm"] == [-1, -1, -1, 1, 1, 10]
+
+
+def test_long_edge_crossing_box_is_kept():
+    # 两端点都在框外、中段穿过框的长直边
+    edges = [FakeEdge((0, 0, 0), (0.2, 0, 0)), FakeEdge((0, 0.1, 0), (0.2, 0.1, 0))]
+    out = ses.list_model_edges(FakeModel(edges), bbox_mm=[90, -1, -1, 110, 1, 1], include_convexity=False)
+    assert [e["index"] for e in out["edges"]] == [0]
+
+
+class _ArcCurve:
+    """半圆弧：t∈[0,2π] 从 (0,0) 经顶点 (50,50) 到 (100,0)（mm）。"""
+
+    def __init__(self, edge):
+        self.edge = edge
+
+    def IsLine(self):
+        return False
+
+    def IsCircle(self):
+        return True
+
+    def GetLength3(self, a, b):
+        return 0.157
+
+    CircleParams = [0.05, 0, 0, 0, 0, 1, 0.05]
+
+    def Evaluate2(self, t, order):
+        u = t / (2 * math.pi)
+        return [0.05 - 0.05 * math.cos(math.pi * u), 0.05 * math.sin(math.pi * u), 0.0]
+
+
+class ArcEdge(FakeEdge):
+    def GetCurve(self):
+        return _ArcCurve(self)
+
+
+def test_arc_body_crossing_box_is_kept():
+    arc = ArcEdge((0, 0, 0), (0.1, 0, 0), is_circle=True, diameter_m=0.1)
+    far = FakeEdge((0, 0.3, 0), (0.1, 0.3, 0))
+    # 端点和弦中点 (50,0,0) 都在框外，弧顶 (50,50,0) 在框内
+    out = ses.list_model_edges(FakeModel([arc, far]), bbox_mm=[40, 40, -1, 60, 60, 1], include_convexity=False)
+    assert [e["index"] for e in out["edges"]] == [0]
+
+
+def test_partial_has_no_next_offset_and_resumes_by_scan_from():
+    clock = Clock()
+    edges = [SlowEdge(clock, 10.0, (i * 0.01, 0, 0), (i * 0.01 + 0.005, 0, 0)) for i in range(12)]
+    model = FakeModel(edges)
+    seen, scan_from, rounds = [], 0, 0
+    while scan_from is not None and rounds < 20:
+        clock.now = 0.0
+        out = ses.list_model_edges(model, timeout_s=35, clock=clock, include_convexity=False,
+                                   scan_from=scan_from, limit=100)
+        assert out["next_offset"] is None
+        seen += [e["index"] for e in out["edges"]]
+        scan_from = out["next_scan_from"]
+        rounds += 1
+    assert seen == list(range(12))  # 不重复、不漏
+
+
+def test_early_stop_marks_lower_bound_and_scan_from_pages():
+    model = FakeModel(line_edges(25))
+    out = ses.list_model_edges(model, limit=10, include_convexity=False)
+    assert out["matched_count"] == 11 and out["matched_count_is_lower_bound"] is True
+    assert out["next_offset"] == 10 and out["next_scan_from"] == 10
+    nxt = ses.list_model_edges(model, limit=10, scan_from=out["next_scan_from"], include_convexity=False)
+    assert [e["index"] for e in nxt["edges"]] == list(range(10, 20))
 
 
 def test_bbox_invalid():

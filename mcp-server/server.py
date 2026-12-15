@@ -980,9 +980,13 @@ class SolidWorksEdgeInspectionInput(BaseInput):
     max_length_mm: Optional[float] = Field(default=None, gt=0.0)
     limit: int = Field(default=100, ge=1, le=2000, description="Maximum edges to return per page.")
     offset: int = Field(default=0, ge=0, description="Skip this many matched edges (pagination; use next_offset).")
+    scan_from: int = Field(
+        default=0, ge=0,
+        description="Start scanning at this edge index (use next_scan_from after a partial result, with offset=0).",
+    )
     bbox_filter: Optional[List[float]] = Field(
         default=None, min_length=6, max_length=6,
-        description="Model-space box in mm [xmin,ymin,zmin,xmax,ymax,zmax]; keep edges whose midpoint or an endpoint is inside.",
+        description="Model-space box in mm [xmin,ymin,zmin,xmax,ymax,zmax]; keep edges whose bounding box intersects it (long edges and arcs passing through count).",
     )
     face_filter: Optional[Literal["planar", "cylindrical", "conical", "spherical", "toroidal"]] = Field(
         default=None, description="Keep only edges adjacent to a face of this surface type.",
@@ -3073,6 +3077,7 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
             face_type=params.face_filter,
             offset=params.offset,
             limit=params.limit,
+            scan_from=params.scan_from,
             include_convexity=params.include_convexity,
             timeout_s=params.timeout_s,
             max_unfiltered_edges=params.max_unfiltered_edges,

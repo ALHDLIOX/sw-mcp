@@ -611,16 +611,46 @@ def _point_in_box(point, box):
     return all(box[i] <= point[i] <= box[i + 3] for i in range(3))
 
 
-def _edge_points_mm(edge):
-    """@brief 只读两个端点并算中点（mm），比 describe_edge 便宜；读不到返回 None。"""
+_BOUNDS_SEGMENTS = 8
+
+
+def _edge_bounds_mm(edge, segments=_BOUNDS_SEGMENTS):
+    """
+    边的包围盒（mm）：[xmin,ymin,zmin,xmax,ymax,zmax]；读不到返回 None（调用方不得据此排除）。
+
+    沿参数区间等分取点（ICurve.Evaluate2(参数, 0) 的前三个数是坐标，真机待验证），
+    取点的包围盒再按最长弦的 1/8 外扩，保守覆盖每段不超过 45° 的圆弧弓高。
+    Evaluate2 不可用时退回起止顶点和弦中点（直线仍然精确，圆弧可能偏小）。
+    """
+    points = []
     try:
-        start = _to_mm(list(get_com_member(get_com_member(edge, "GetStartVertex"), "GetPoint") or []))
-        end = _to_mm(list(get_com_member(get_com_member(edge, "GetEndVertex"), "GetPoint") or []))
+        curve = _edge_curve(edge)
+        start, end = _curve_span(list(get_com_member(edge, "GetCurveParams2") or []))
+        for i in range(segments + 1):
+            value = get_com_member(curve, "Evaluate2", start + (end - start) * i / segments, 0)
+            point = _to_mm(list(value)[:3])
+            if len(point) != 3 or not all(math.isfinite(v) for v in point):
+                raise ValueError("Evaluate2 返回无效坐标")
+            points.append(point)
     except Exception:
-        return None
-    if len(start) != 3 or len(end) != 3:
-        return None
-    return [start, end, [(a + b) / 2.0 for a, b in zip(start, end)]]
+        points = []
+    if not points:
+        try:
+            first = _to_mm(list(get_com_member(get_com_member(edge, "GetStartVertex"), "GetPoint") or []))
+            last = _to_mm(list(get_com_member(get_com_member(edge, "GetEndVertex"), "GetPoint") or []))
+        except Exception:
+            return None
+        if len(first) != 3 or len(last) != 3 or not all(math.isfinite(v) for v in first + last):
+            return None
+        points = [first, [(a + b) / 2.0 for a, b in zip(first, last)], last]
+    pad = 0.125 * max(math.dist(points[i], points[i + 1]) for i in range(len(points) - 1))
+    return [min(p[axis] for p in points) - pad for axis in range(3)] + \
+           [max(p[axis] for p in points) + pad for axis in range(3)]
+
+
+def _boxes_intersect(first, second):
+    """@brief 两个 [min xyz, max xyz] 盒是否相交（含接触）。"""
+    return all(first[i] <= second[i + 3] and second[i] <= first[i + 3] for i in range(3))
 
 
 def _edge_touches_face_type(edge, face_type):
@@ -643,7 +673,7 @@ def _body_face_count(body):
 
 def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
                      diameter_tolerance_mm=0.05, min_length_mm=None, max_length_mm=None,
-                     bbox_mm=None, face_type=None, offset=0, limit=100,
+                     bbox_mm=None, face_type=None, offset=0, limit=100, scan_from=0,
                      include_convexity=True, timeout_s=240.0,
                      max_unfiltered_edges=DEFAULT_MAX_UNFILTERED_EDGES, clock=None):
     """
@@ -655,9 +685,14 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
     并带 ``partial: true``。注意超时只能在两次 COM 调用之间检查，单次调用本身卡住
     时无法打断。
 
-    分页：匹配的边按遍历顺序排，返回 [offset, offset+limit)；``next_offset`` 为
-    None 表示没有更多。超时返回时 next_offset 只对“已扫到的部分”有效，应缩小
-    bbox_filter / face_filter 后重试，而不是继续翻页。
+    分页与续扫：匹配的边按遍历顺序排，返回 [offset, offset+limit)，多找到一条就停止扫描
+    （``matched_count`` 因此可能只是下限，``matched_count_is_lower_bound`` 为 true）。
+    - 还有更多、没超时：``next_offset`` = offset + returned，``next_scan_from`` = 本页最后
+      一条边之后的边序号。两种接法等价：同条件传 offset=next_offset（重扫前缀），或传
+      scan_from=next_scan_from 且 offset=0（跳过已扫部分，推荐）。
+    - 超时（partial=true）：``next_offset`` 为 None，不要靠它翻页；用 ``next_scan_from``
+      （第一条没来得及处理的边序号）作为 scan_from、offset=0 接着扫，或缩小 bbox/face 范围。
+    - 两者都为 None 表示已经扫完。
     """
     import time as _time
     clock = clock or _time.monotonic
@@ -678,6 +713,8 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
     if max_length_mm is not None:
         edge_spec["max_length_mm"] = max_length_mm
 
+    if isinstance(scan_from, bool) or not isinstance(scan_from, int) or scan_from < 0:
+        raise ValueError("scan_from 必须是非负整数")
     errors = []
     try:
         bodies = list(get_com_member(model, "GetBodies2", 0, False) or [])
@@ -720,10 +757,15 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
                 {"body_index": i, "edge_count": len(body_edges[i]), "face_count": face_counts[i]}
                 for i in range(len(bodies))
             ],
+            "matched_count": None,
             "returned_count": 0,
             "returned": 0,
             "next_offset": None,
+            "next_scan_from": None,
+            "truncated": True,
             "partial": False,
+            "filter": {"axis": axis},
+            "rejected_sample": [],
             "edges": [],
             "errors": errors[:10],
             "hint": (
@@ -734,21 +776,30 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
         }
 
     descriptors = []
+    selected = []
+    rejected = []
     scanned = 0
     face_errors = []
     timed_out = False
+    stopped_early = False
     global_index = 0
+    want = offset + limit + 1  # 多要一条，只为判断后面还有没有
     for body_index, edges in enumerate(body_edges):
         for edge_index, edge in enumerate(edges):
+            position = global_index
+            if position < scan_from:
+                global_index += 1
+                continue
             if clock() >= deadline:
                 timed_out = True
                 break
-            position = global_index
             global_index += 1
             scanned += 1
+            bounds = None
             if box is not None:
-                points = _edge_points_mm(edge)
-                if points is not None and not any(_point_in_box(p, box) for p in points):
+                bounds = _edge_bounds_mm(edge)
+                # 包围盒与框不相交才排除；读不到几何不能当作排除依据。
+                if bounds is not None and not _boxes_intersect(bounds, box):
                     continue
             if face_type is not None:
                 try:
@@ -761,16 +812,20 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
             descriptor = describe_edge(edge, index=position)
             descriptor["body_index"] = body_index
             descriptor["edge_index"] = edge_index
-            if box is not None and not _point_in_box(descriptor.get("mid_point_mm"), box):
-                # 端点读不到时的兜底：描述算出的中点也不在盒内就丢弃。
-                if _edge_points_mm(edge) is None:
-                    continue
+            if box is not None and bounds is None and not _point_in_box(descriptor.get("mid_point_mm"), box):
+                continue  # 包围盒读不到时的兜底：只能用描述里的弦中点判断
             descriptors.append(descriptor)
             errors.extend(f"实体 {body_index} 边 {edge_index}: {error}" for error in descriptor["errors"])
-        if timed_out:
+            kept, dropped = filter_edges([descriptor], **edge_spec)
+            selected.extend(kept)
+            if len(rejected) < 10:
+                rejected.extend(dropped)
+            if len(selected) >= want:
+                stopped_early = True
+                break
+        if timed_out or stopped_early:
             break
 
-    selected, rejected = filter_edges(descriptors, **edge_spec)
     page = selected[offset: offset + limit]
     convexity_skipped = False
     if include_convexity:
@@ -796,16 +851,25 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
         for item in page
     ]
     has_more = offset + len(page) < len(selected)
+    scan_timed_out = timed_out and not convexity_skipped
     all_errors = errors + [item for d in descriptors for item in d.get("errors", [])]
+    if has_more and page:
+        next_scan_from = page[-1]["index"] + 1
+    elif scan_timed_out:
+        next_scan_from = global_index
+    else:
+        next_scan_from = None
     payload = {
         "status": "ok",
         "total_edge_count": total_edges,
         "total_edges": total_edges,
         "total_faces": total_faces,
         "matched_count": len(selected),
+        "matched_count_is_lower_bound": stopped_early or timed_out,
         "returned_count": len(edges_out),
         "returned": len(edges_out),
-        "next_offset": offset + len(edges_out) if has_more else None,
+        "next_offset": offset + len(edges_out) if has_more and not timed_out else None,
+        "next_scan_from": next_scan_from,
         "truncated": has_more,
         "partial": timed_out,
         "filter": {**edge_spec, **({"bbox_mm": box} if box else {}), **({"face_type": face_type} if face_type else {})},
@@ -817,8 +881,10 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
         payload["scanned_edges"] = scanned
         payload["timeout_s"] = timeout_s
         payload["hint"] = (
-            f"超过 timeout_s={timeout_s}s，只扫了 {scanned}/{total_edges} 条边"
+            f"超过 timeout_s={timeout_s}s，本次扫了 {scanned} 条边（共 {total_edges}）"
             + ("，部分边未算凸凹" if convexity_skipped else "")
-            + "。请用 bbox_filter / face_filter 缩小范围后重试。"
+            + ("，next_scan_from 之后还没扫。" if scan_timed_out else "。")
+            + ("用 scan_from=next_scan_from、offset=0 接着扫，或用 bbox_filter / face_filter 缩小范围。"
+               if scan_timed_out else "可调大 timeout_s 或设 include_convexity=false。")
         )
     return payload
