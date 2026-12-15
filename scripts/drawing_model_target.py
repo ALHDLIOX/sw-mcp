@@ -140,10 +140,17 @@ def _rank_key(entry):
 
 
 def _fail(what, tolerance_mm, ranked):
-    top = [
-        {"type": c["type"], "sheet_mm": [round(v, 3) for v in c["sheet_mm"]], "distance_mm": round(d, 3)}
-        for d, c in ranked[:CANDIDATES_IN_ERROR]
-    ]
+    # 正交视图里前后重合的顶点/边投影到同一处，去重后再取前几个，免得候选全是同一个点。
+    top, seen = [], set()
+    for d, c in ranked:
+        row = {"type": c["type"], "sheet_mm": [round(v, 3) for v in c["sheet_mm"]], "distance_mm": round(d, 3)}
+        key = (row["type"], tuple(row["sheet_mm"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        top.append(row)
+        if len(top) == CANDIDATES_IN_ERROR:
+            break
     if not top:
         raise ProjectionError(f"{what} 在该视图里没有可选的实体", [])
     text = "；".join(
@@ -257,8 +264,7 @@ def compare_probe(view_name, ours, theirs, tolerance_mm):
 
 
 def default_transform_points(sw, view, points_mm):
-    """用 IView.ModelToViewTransform 把模型点（mm）变到视图空间，返回 [[u, v], ...]（mm）。
-    真机待验证：视图空间是否是带比例的图纸米制坐标；CreatePoint / MultiplyTransform 的调用方式。"""
+    """用 IView.ModelToViewTransform 把模型点（mm）变到图纸坐标，返回 [[u, v], ...]（mm）。"""
     import pythoncom
     from win32com.client import VARIANT
 
@@ -266,9 +272,15 @@ def default_transform_points(sw, view, points_mm):
 
     utility = get(sw, "GetMathUtility")
     transform = get(view, "ModelToViewTransform")
+    # 12-16 真机（SW 2024）：晚绑定下 CreatePoint / MultiplyTransform 会被当成属性取，再按默认
+    # DISPID 调用报 Member not found；要先 _FlagAsMethod。视图空间是图纸米制坐标（含比例和 Position）。
+    if hasattr(utility, "_FlagAsMethod"):
+        utility._FlagAsMethod("CreatePoint")
     out = []
     for p in points_mm:
         point = get(utility, "CreatePoint", VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [v / 1000 for v in p]))
+        if hasattr(point, "_FlagAsMethod"):
+            point._FlagAsMethod("MultiplyTransform")
         data = list(get(get(point, "MultiplyTransform", transform), "ArrayData"))
         out.append([data[0] * 1000, data[1] * 1000])
     return out

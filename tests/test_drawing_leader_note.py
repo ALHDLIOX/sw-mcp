@@ -370,3 +370,62 @@ def test_leader_note_runs_crosscheck_before_creating_note():
             drawing, {"Section_B": FakeView("Section_B", CENTER, SCALE)}, recipe, CATALOG, _get, BOUNDS, [], check
         )
     assert drawing.notes == []
+
+
+def test_failure_candidates_skip_coincident_duplicates():
+    # 12-16 真机：正交视图里前后重合的顶点投影到同一处，候选曾经三个都是同一个点。
+    from scripts.drawing_model_target import _fail
+
+    same = {"type": "vertex", "sheet_mm": [210.0, 175.0]}
+    ranked = [(2.0, same), (2.0, dict(same)), (2.0, dict(same)), (7.0, {"type": "line", "sheet_mm": [210.0, 260.0]})]
+    with pytest.raises(ProjectionError) as exc:
+        _fail("点", 0.5, ranked)
+    assert [c["type"] for c in exc.value.candidates] == ["vertex", "line"]
+
+
+def test_transform_points_flags_com_methods(monkeypatch):
+    # 12-16 真机（SW 2024）：不 _FlagAsMethod 时 CreatePoint 按默认 DISPID 调用报 Member not found。
+    import sys
+    import types
+
+    from scripts import drawing_model_target as dmt
+
+    flagged = []
+
+    class Com:
+        def _FlagAsMethod(self, name):
+            flagged.append(name)
+
+    class Point(Com):
+        def __init__(self, xyz):
+            self.xyz = xyz
+
+        def MultiplyTransform(self, t):
+            out = Point([v * t["scale"] + o for v, o in zip(self.xyz, t["origin"])])
+            out.ArrayData = out.xyz
+            return out
+
+    class Utility(Com):
+        def CreatePoint(self, arr):
+            return Point(list(arr))
+
+    class Sw:
+        def GetMathUtility(self):
+            return Utility()
+
+    view = types.SimpleNamespace(ModelToViewTransform={"scale": 2.0, "origin": [0.2, 0.19, 0.04]})
+    fake_client = types.SimpleNamespace(VARIANT=lambda _vt, value: value)
+    monkeypatch.setitem(sys.modules, "pythoncom", types.SimpleNamespace(VT_ARRAY=0x2000, VT_R8=5))
+    monkeypatch.setitem(sys.modules, "win32com", types.SimpleNamespace(client=fake_client))
+    monkeypatch.setitem(sys.modules, "win32com.client", fake_client)
+    fake_connect = types.ModuleType("scripts.sw_connect")
+
+    def get_com_member(obj, name, *args):
+        value = getattr(obj, name)
+        return value(*args) if callable(value) else value
+
+    fake_connect.get_com_member = get_com_member
+    monkeypatch.setitem(sys.modules, "scripts.sw_connect", fake_connect)
+    got = dmt.default_transform_points(Sw(), view, [[30, 15, 0]])
+    assert got == [pytest.approx([260.0, 220.0])]
+    assert "CreatePoint" in flagged and "MultiplyTransform" in flagged
