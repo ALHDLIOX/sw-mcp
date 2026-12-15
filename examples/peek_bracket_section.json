@@ -486,6 +486,22 @@
         24
       ],
       "heightMm": 2.5
+    },
+    {
+      "text": "HOLE EDGE (LEADER TO MODEL POINT)",
+      "positionMm": [
+        100,
+        262
+      ],
+      "heightMm": 3,
+      "leader": {
+        "view": "Front",
+        "pointMm": [
+          10,
+          9,
+          40
+        ]
+      }
     }
   ],
   "section_views": [

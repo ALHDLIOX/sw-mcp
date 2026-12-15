@@ -8,6 +8,14 @@ Use this path for an existing SLDPRT with explicit dimensions, standard views an
 
 执行器按第一角投影（Front 右=+X 上=+Y，Top 右=+X 上=-Z，Right 右=-Z 上=+Y）把模型坐标投影到父视图，在其中画贯穿轮廓的切线，再用 `CreateSectionViewAt5` 建剖视。模型范围始终取零件实测包围盒；配方可选的 `modelBoundsMm`（`{"min":[x,y,z],"max":[x,y,z]}`）只用来核对，与实测相差超过 0.5 mm 就报错。切线两端各伸出轮廓 4 mm，走向统一（竖线自下而上、横线自左向右）。切线落在模型范围外时，在建图前报错并写出模型范围。示例见 `examples/peek_bracket_section.json`。本版尚未在真机验证，剖视图暂不参与尺寸标注和自动审查。
 
+## 模型坐标目标与带指引线的注释
+
+notes 可加 `leader`：`{"view": 视图名, "pointMm": [x,y,z]}`（箭头指向一个模型点）或 `{"view": 视图名, "edge": {"startMm": [...], "endMm": [...]}}`（指向一条直线边），坐标是模型坐标，mm；`view` 可以是 Front/Top/Right，也可以是配方里的剖视图名（`name`，默认 `Section_<label>`）。`positionMm` 仍是文字在图纸上的位置。`leader` 不能和 `entity`/`view` 同用；原有的 `entity` 附着方式不变。
+
+执行器把目标按该视图的投影轴投到图纸坐标，再把零件的顶点、直线边、正对视图的圆同样投影，取图纸距离最近的实体，选中后插入注释，箭头附着在它上面。剖视图的轴由父视图、切线方向和看向推出（看向 d 取父视图对应轴的正/负向，右 = d × 上），且只认切线看向一侧的实体。点目标取最近的顶点、边或圆周；边目标要求两端都对上一条直线边（正反向都行）。
+
+**投影检查**：容差内（默认 0.5 mm 图纸距离，配方顶层 `projectionToleranceMm` 可改）找不到实体就报错，并列出最近的 3 个候选（类型、图纸坐标、距离），不会静默选错。剖视图里的剖面线是切出来的，不是零件的边，目前找不到；要标就选剖视图里仍可见的零件边或顶点。有 `section_views` 时先建剖视图再加注释。示例见 `examples/peek_bracket_section.json` 的最后一条 note。
+
 ## Run
 
 ```powershell

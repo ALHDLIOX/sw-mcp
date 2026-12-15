@@ -31,17 +31,56 @@ def _bounds_text(bmin, bmax):
     ) + " mm"
 
 
-def project_point(view_name, point_mm, bounds, view_center_mm, scale):
-    """把模型坐标（mm）投影到该标准视图的图纸坐标（mm）。
+def _axis_vector(axis, sign):
+    vec = [0, 0, 0]
+    vec[axis] = sign
+    return vec
 
+
+def _cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _vector_axis(vec):
+    axis = next(i for i, v in enumerate(vec) if v)
+    return axis, vec[axis]
+
+
+def section_axes(parent_name, orientation, direction):
+    """剖视图自己的“图纸右 / 图纸上”轴，由父视图、切线方向和看向决定。
+
+    看向 d 取父视图对应轴的正/负向（right/up 为正）；竖直切线：上=父视图的上，
+    右=d×上；水平切线：右=父视图的右，上=右×d（右 = 看向 × 上）。
+    返回与 VIEW_AXES 同形的 ((轴, 符号), (轴, 符号))，可直接传给 project_point。
+    """
+    (r_axis, r_sign), (u_axis, u_sign) = VIEW_AXES[parent_name]
+    right, up = _axis_vector(r_axis, r_sign), _axis_vector(u_axis, u_sign)
+    positive = direction in ("right", "up")
+    if orientation == "vertical":
+        look = right if positive else [-v for v in right]
+        right = _cross(look, up)
+    else:
+        look = up if positive else [-v for v in up]
+        up = _cross(right, look)
+    return _vector_axis(right), _vector_axis(up)
+
+
+def project_point(view_name, point_mm, bounds, view_center_mm, scale):
+    """把模型坐标（mm）投影到该视图的图纸坐标（mm）。
+
+    ``view_name`` 为标准视图名，或 ``section_axes`` 返回的轴元组（剖视图）。
     ``bounds`` 为 (最小角, 最大角)；模型包围盒中心投影到 ``view_center_mm``
     （视图定位点），其余点按 ``scale`` 放大。
     """
-    if view_name not in VIEW_AXES:
-        raise ValueError(f"视图 {view_name} 不支持剖切线投影")
+    if isinstance(view_name, str):
+        if view_name not in VIEW_AXES:
+            raise ValueError(f"视图 {view_name} 不支持剖切线投影")
+        axes = VIEW_AXES[view_name]
+    else:
+        axes = view_name
     bmin, bmax = bounds
     out = []
-    for k, (axis, sign) in enumerate(VIEW_AXES[view_name]):
+    for k, (axis, sign) in enumerate(axes):
         mid = (bmin[axis] + bmax[axis]) / 2
         out.append(view_center_mm[k] + sign * scale * (point_mm[axis] - mid))
     return out

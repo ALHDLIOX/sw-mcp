@@ -13,6 +13,7 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from .drawing_model_target import read_view_values, resolve_target, summary, uses_model_targets
 from .drawing_recipe import SIMPLE_TITLE_BOX, drawing_spec, load_recipe, resolve_entity
 
 
@@ -48,6 +49,7 @@ def _catalog(model, get):
                         "type": "circle",
                         "centerMm": [x * 1000 for x in data[:3]],
                         "radiusMm": data[6] * 1000,
+                        "axisMm": data[3:6],  # 单位向量，投影匹配时判断是否正对视图
                         "object": edge,
                     }
                 )
@@ -165,7 +167,20 @@ def _simple_sheet(drawing, recipe, get):
     }
 
 
-def _annotate(drawing, views, recipe, catalog, get):
+def _leader_attachment(note, views, recipe, catalog, bounds):
+    """指引线注释：箭头点投影到所在视图，附着到最近的实体；容差内找不到会抛错。"""
+    leader = note["leader"]
+    view = views[leader["view"]]
+    center, scale = read_view_values(view)
+    target = {k: leader[k] for k in ("pointMm", "edge") if k in leader}
+    resolved = resolve_target(
+        target, leader["view"], recipe, catalog, bounds, center, scale,
+        recipe.get("projectionToleranceMm"),
+    )
+    return view, resolved
+
+
+def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None):
     results = []
     for dim in recipe["dimensions"]:
         drawing.ClearSelection2(True)
@@ -198,15 +213,15 @@ def _annotate(drawing, views, recipe, catalog, get):
         results.append({"id": dim["id"], "value_mm": actual})
     for note in recipe.get("notes", []):
         drawing.ActivateView("")
-        _note(
-            drawing,
-            get,
-            note["text"],
-            note["positionMm"],
-            note.get("heightMm", 3),
-            views.get(note.get("view")),
-            resolve_entity(note["entity"], catalog) if note.get("entity") else None,
-        )
+        view, entity = views.get(note.get("view")), None
+        if note.get("entity"):
+            entity = resolve_entity(note["entity"], catalog)
+        elif note.get("leader"):
+            view, resolved = _leader_attachment(note, views, recipe, catalog, bounds)
+            entity = resolved["object"]
+            if leader_out is not None:
+                leader_out.append({"text": note["text"], "attached": summary(resolved)})
+        _note(drawing, get, note["text"], note["positionMm"], note.get("heightMm", 3), view, entity)
     drawing.ActivateView("")
     drawing.ClearSelection2(True)
     return results
@@ -312,7 +327,7 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
                 for entity in d["entities"]:
                     resolve_entity(entity, catalog)
             bounds = None
-            if recipe.get("section_views"):
+            if recipe.get("section_views") or uses_model_targets(recipe):
                 from .drawing_section import resolve_bounds
 
                 bounds = resolve_bounds(recipe, model)  # 切线越界在建图前报错
@@ -348,15 +363,19 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
                     view, [x / 1000 for x in item["positionMm"]]
                 )
                 views[item["name"]] = view
-            result["created_dimensions"] = _annotate(
-                drawing, views, recipe, catalog, get
-            )
             if recipe.get("section_views"):
+                # 先建剖视图：指引线注释可能落在剖视图里。
                 from .drawing_section import build_section_views
 
                 result["section_views"] = build_section_views(
                     drawing, views, recipe, bounds
                 )
+            leader_notes = []
+            result["created_dimensions"] = _annotate(
+                drawing, views, recipe, catalog, get, bounds, leader_notes
+            )
+            if leader_notes:
+                result["leader_notes"] = leader_notes
             if not drawing.ForceRebuild3(False) or not session.save(drawing, str(drw)):
                 raise RuntimeError("Drawing rebuild/save failed")
             requirements = [

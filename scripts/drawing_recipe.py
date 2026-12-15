@@ -63,6 +63,16 @@ def load_recipe(source):
     ids = [d["id"] for d in recipe["dimensions"]]
     if len(ids) != len(set(ids)):
         raise ValueError("Dimension IDs must be unique")
+    section_view_names = {
+        s.get("name") or f"Section_{s['label']}" for s in recipe.get("section_views", [])
+    }
+    for note in recipe.get("notes", []):
+        leader = note.get("leader")
+        if leader:
+            if note.get("entity") or note.get("view"):
+                raise ValueError("Leader note cannot also set entity or view")
+            if leader["view"] not in {*names, *section_view_names} - {"Isometric"}:
+                raise ValueError("Leader references an absent or unprojectable view")
     for item in [*recipe["dimensions"], *recipe.get("notes", [])]:
         if item.get("view") and item["view"] not in names:
             raise ValueError("Annotation references an absent view")
