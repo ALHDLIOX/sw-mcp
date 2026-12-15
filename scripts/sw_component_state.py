@@ -95,9 +95,20 @@ def read_mate_names(component: Any) -> List[str]:
     names: List[str] = []
     for mate in list(mates or []):
         name = None
-        for attr in ("Name", "GetNameForSelection"):
+        # IMate2 本身没有 Name：先试配合特征（GetFeature / 作为特征的 Name），再试 GetNameForSelection
+        feature = None
+        for getter in ("GetFeature", "GetMateFeature"):
             try:
-                name = _member(mate, attr)
+                feature = _member(mate, getter)
+            except Exception:
+                feature = None
+            if feature is not None:
+                break
+        for source, attr in ((feature, "Name"), (mate, "Name"), (mate, "GetNameForSelection")):
+            if source is None:
+                continue
+            try:
+                name = _member(source, attr)
             except Exception:
                 name = None
             if name:
@@ -151,7 +162,17 @@ class ComponentOps:
             self.make_transform = make_transform
         if self.apply_transform is None:
             def apply_transform(comp: Any, transform: Any) -> None:
-                comp.Transform2 = transform
+                # 真机待验证：优先 IComponent2.SetTransformAndSolve2（会求解配合，返回 False = 没解成）；
+                # 没有这个成员才退回直接写 Transform2（不保证重解配合，靠后面强制重建 + 回读兜底）
+                try:
+                    solve = getattr(comp, "SetTransformAndSolve2")
+                except AttributeError:
+                    solve = None
+                if solve is None:
+                    comp.Transform2 = transform
+                    return
+                if solve(transform) is False:
+                    raise RuntimeError("SetTransformAndSolve2 返回 False（可能受配合约束）")
             self.apply_transform = apply_transform
         if self.set_hidden is None:
             def set_hidden(asm: Any, comp: Any, hidden: bool) -> None:
@@ -163,7 +184,14 @@ class ComponentOps:
                 comp.SetSuppression2(SW_COMPONENT_SUPPRESSED if suppressed else SW_COMPONENT_FULLY_RESOLVED)
             self.set_suppressed = set_suppressed
         if self.rebuild is None:
-            self.rebuild = lambda asm: _member(asm, "EditRebuild3")
+            def rebuild(asm: Any) -> None:
+                # 真机待验证：ForceRebuild3(False) 强制重解配合，回读到的才是求解后的位置；
+                # EditRebuild3 只重建过期特征，不一定重解配合
+                try:
+                    _member(asm, "ForceRebuild3", False)
+                except AttributeError:
+                    _member(asm, "EditRebuild3")
+            self.rebuild = rebuild
         if self.delete_component is None:
             def delete_component(asm: Any, comp: Any) -> None:
                 _select_component(asm, comp)

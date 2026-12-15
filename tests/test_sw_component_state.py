@@ -730,3 +730,71 @@ def test_input_model_rejects_delta_with_xyz():
         server.SolidWorksSetComponentStateInput(component="A<1>", xyz_mm=[0, 0, 0], delta_mm=[0, 0, 1])
     ok = server.SolidWorksSetComponentStateInput(component="A<1>", delta_mm=[0, 0, 5])
     assert ok.keep_fixed is True
+
+
+def test_failed_move_restores_fixed_even_when_keep_fixed_false():
+    comp = FakeComponent("A<1>", fixed=True)
+    log = []
+    ops, _ = make_ops(log=log)
+    ops.apply_transform = lambda c, t: None
+    with pytest.raises(RuntimeError, match="回读不符"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", delta_mm=[0, 0, 5], keep_fixed=False)
+    assert comp.fixed is True
+
+
+def test_read_mate_names_prefers_feature_name():
+    class Feat:
+        Name = "重合7"
+
+    class Mate:
+        def GetFeature(self):
+            return Feat()
+
+        def GetNameForSelection(self):
+            return "x"
+
+    class C:
+        def GetMates(self):
+            return [Mate()]
+
+    assert cs.read_mate_names(C()) == ["重合7"]
+
+
+def test_default_apply_transform_prefers_solve_and_reports_false():
+    ops = cs.ComponentOps()
+
+    class Solving:
+        def __init__(self, ok):
+            self.ok, self.got = ok, None
+
+        def SetTransformAndSolve2(self, t):
+            self.got = t
+            return self.ok
+
+    c = Solving(True)
+    ops.apply_transform(c, "T")
+    assert c.got == "T"
+    with pytest.raises(RuntimeError, match="SetTransformAndSolve2"):
+        ops.apply_transform(Solving(False), "T")
+
+    plain = FakeComponent("P<1>")
+    ops.apply_transform(plain, "T2")
+    assert plain.Transform2 == "T2"
+
+
+def test_default_rebuild_forces_then_falls_back():
+    ops = cs.ComponentOps()
+    calls = []
+
+    class Asm:
+        def ForceRebuild3(self, top):
+            calls.append(("force", top))
+
+    ops.rebuild(Asm())
+    assert calls == [("force", False)]
+
+    class Old:
+        def EditRebuild3(self):
+            calls.append("edit")
+    ops.rebuild(Old())
+    assert calls[-1] == "edit"

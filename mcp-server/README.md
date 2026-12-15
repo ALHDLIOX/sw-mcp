@@ -338,7 +338,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_set_component_fixed` | 按组件名关键字固定或浮动装配体组件，返回回读的改前改后 `fixed` | 是 |
 | `solidworks_list_components` | 列出装配体组件的名称、路径、配置、压缩/隐藏/固定状态和位置（mm、3x3 旋转） | 否 |
 | `solidworks_get_selection` | 读活动文档当前选择（只读）：类型、所属组件、选择点（mm）、面/边几何、所属特征；平面给 `outward_normal`（已按 FaceInSurfaceSense 校正），圆柱/圆锥给 `internal`；从特征树里选的项没有有效选择点，返回 null；某项读失败时该项带 `error` | 否 |
-| `solidworks_set_component_state` | 按精确名字改组件显隐、压缩或位置（改位置时 Unfix → 设变换 → 回读核对 → 恢复 Fixed），返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
+| `solidworks_set_component_state` | 移动或旋转已有组件用这个工具：按精确名字改显隐、压缩或位置（绝对 `xyz_mm`，或在当前位置上平移的 `delta_mm`，二者不能同给）；固定组件按 `keep_fixed`（默认 true）自动 Unfix → 设变换并强制重建 → 回读核对 → 恢复 Fixed；位置没变（受配合约束）时报错并列出该组件的配合名；返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
 | `solidworks_save_document` | 保存或另存为活动文档 | 是 |
 | `solidworks_close_documents` | 按 `paths`（路径或文件名）只关指定文档并切回原活动文档；不给目标时只关活动文档，`close_all` 关全部；`save_changes` 先保存再关 | 是，可能丢弃未保存修改 |
 | `solidworks_add_coincident_mate` | 在两个组件的指定基准面/特征之间添加重合 Mate | 是 |
