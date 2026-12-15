@@ -31,7 +31,7 @@ import functools
 import inspect
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -180,6 +180,7 @@ def _load_automation_modules_locked() -> None:
         "filter_edges": edge_select.filter_edges,
         "select_edges": edge_select.select_edges,
         "describe_convexity": edge_select.describe_convexity,
+        "list_model_edges": edge_select.list_model_edges,
         "collect_mass_properties": measure.collect_mass_properties,
         "collect_bounding_box": measure.collect_bounding_box,
         "inspect_interference": measure.inspect_interference,
@@ -980,7 +981,27 @@ class SolidWorksEdgeInspectionInput(BaseInput):
     diameter_tolerance_mm: float = Field(default=0.05, ge=0.0, le=10.0)
     min_length_mm: Optional[float] = Field(default=None, gt=0.0)
     max_length_mm: Optional[float] = Field(default=None, gt=0.0)
-    limit: int = Field(default=100, ge=1, le=2000, description="Maximum edges to return.")
+    limit: int = Field(default=100, ge=1, le=2000, description="Maximum edges to return per page.")
+    offset: int = Field(default=0, ge=0, description="Skip this many matched edges (pagination; use next_offset).")
+    scan_from: int = Field(
+        default=0, ge=0,
+        description="Start scanning at this edge index (use next_scan_from after a partial result, with offset=0).",
+    )
+    bbox_filter: Optional[List[float]] = Field(
+        default=None, min_length=6, max_length=6,
+        description="Model-space box in mm [xmin,ymin,zmin,xmax,ymax,zmax]; keep edges whose bounding box intersects it (long edges and arcs passing through count).",
+    )
+    face_filter: Optional[Literal["planar", "cylindrical", "conical", "spherical", "toroidal"]] = Field(
+        default=None, description="Keep only edges adjacent to a face of this surface type.",
+    )
+    timeout_s: float = Field(
+        default=240.0, gt=0.0, le=3600.0,
+        description="Server-side scan budget in seconds; on expiry return the part scanned so far with partial=true.",
+    )
+    max_unfiltered_edges: int = Field(
+        default=1000, ge=1,
+        description="With no filter and more edges than this, return only a summary instead of describing every edge.",
+    )
     include_convexity: bool = Field(
         default=True, description="Compute convex/concave for each edge. Costs extra B-Rep reads."
     )
@@ -3043,61 +3064,31 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
     Use this before fillet/chamfer to find out what edge filters will match. Do not guess
     edge names: SelectByID2 edge names depend on coordinates that change whenever the model
     is edited.
+
+    Large imported parts: the scan stops at timeout_s and returns what it has with
+    partial=true. With more than max_unfiltered_edges edges and no filter, only a summary is
+    returned. Narrow with bbox_filter / face_filter, and page with limit/offset (next_offset).
     """
 
     def op():
         sw, model = _active_part_required()
-        descriptors, errors = iter_model_edges(model)
-        if not descriptors:
-            return {
-                "status": "error",
-                "edge_count": 0,
-                "edges": [],
-                "errors": errors + ["No edges found. Confirm the active document is a part with solid geometry."],
-            }
-
-        edge_spec = {"axis": params.axis}
-        if params.circular is not None:
-            edge_spec["circular"] = params.circular
-        if params.diameter_mm is not None:
-            edge_spec["diameter_mm"] = params.diameter_mm
-            edge_spec["diameter_tolerance_mm"] = params.diameter_tolerance_mm
-        if params.min_length_mm is not None:
-            edge_spec["min_length_mm"] = params.min_length_mm
-        if params.max_length_mm is not None:
-            edge_spec["max_length_mm"] = params.max_length_mm
-
-        selected, rejected = filter_edges(descriptors, **edge_spec)
-        if params.include_convexity:
-            for descriptor in selected[: params.limit]:
-                if descriptor.get("convexity") is None:
-                    descriptor["convexity"] = describe_convexity(descriptor.get("edge"))
-
-        edges = [
-            {
-                "index": item["index"],
-                "body_index": item.get("body_index"),
-                "length_mm": item.get("length_mm"),
-                "mid_point_mm": item.get("mid_point_mm"),
-                "direction": [round(value, 6) for value in item["direction"]] if item.get("direction") else None,
-                "is_circle": item.get("is_circle"),
-                "diameter_mm": item.get("diameter_mm"),
-                "convexity": item.get("convexity"),
-            }
-            for item in selected[: params.limit]
-        ]
-
-        return {
-            "status": "ok",
-            "total_edge_count": len(descriptors),
-            "matched_count": len(selected),
-            "returned_count": len(edges),
-            "truncated": len(selected) > params.limit,
-            "filter": edge_spec,
-            "edges": edges,
-            "rejected_sample": rejected[:10],
-            "errors": (errors + [item for descriptor in descriptors for item in descriptor.get("errors", [])])[:10],
-        }
+        return list_model_edges(
+            model,
+            axis=params.axis,
+            circular=params.circular,
+            diameter_mm=params.diameter_mm,
+            diameter_tolerance_mm=params.diameter_tolerance_mm,
+            min_length_mm=params.min_length_mm,
+            max_length_mm=params.max_length_mm,
+            bbox_mm=params.bbox_filter,
+            face_type=params.face_filter,
+            offset=params.offset,
+            limit=params.limit,
+            scan_from=params.scan_from,
+            include_convexity=params.include_convexity,
+            timeout_s=params.timeout_s,
+            max_unfiltered_edges=params.max_unfiltered_edges,
+        )
 
     return _run_locked(op, params.response_format)
 
