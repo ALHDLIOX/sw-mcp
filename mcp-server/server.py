@@ -1945,7 +1945,7 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
                 "确认已卡死且没有未存盘文档后调用 solidworks_restart（卡死时读不到未存盘清单，需要 confirm=true 加 force=true 才会杀）。"
                 "不要连续重试，探活线程仍卡着时调用会立即失败。"
             )
-        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_INSTANCE_NOT_RESPONDING", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_RESTART_RATE_LIMITED"}:
+        if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_INSTANCE_NOT_RESPONDING", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL", "SW_TYPELIB_UNAVAILABLE", "SW_RESTART_RATE_LIMITED"}:
             payload["status"] = "blocked"
     return _result(payload, response_format)
 
@@ -4474,10 +4474,11 @@ def solidworks_pack_and_go_tool(params: SolidWorksPackAndGoInput) -> str:
     """Run the native Pack and Go API into a protected output directory."""
 
     def op():
-        _sw, model = _active_model_required()
+        sw, model = _active_model_required()
         result = pack_and_go(
             model,
             params.output_dir,
+            sw=sw,
             include_drawings=params.include_drawings,
             include_simulation_results=params.include_simulation_results,
             include_toolbox_components=params.include_toolbox_components,
