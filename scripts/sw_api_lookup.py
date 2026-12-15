@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import difflib
 import hashlib
 import json
 import os
@@ -186,38 +187,179 @@ def _lookup_typelib(path: Path, interface: str, member: str) -> dict[str, Any]:
         pythoncom.CoUninitialize()
 
 
+_INVOKE_KINDS = {1: "method", 2: "property_get", 4: "property_put", 8: "property_put_ref"}
+_MAX_SIMILAR = 10
+
+
+def _similar(name: str, candidates: Any) -> list[str]:
+    """按名字相近程度返回最多 10 个候选（不区分大小写，保留原写法）。"""
+    pool = sorted({str(item) for item in candidates if item})
+    by_fold = {item.casefold(): item for item in pool}
+    hits = difflib.get_close_matches(name.casefold(), list(by_fold), n=_MAX_SIMILAR, cutoff=0.5)
+    return [by_fold[item] for item in hits]
+
+
+def _is_obsolete(name: str, doc: str | None) -> bool:
+    """名字带 Obsolete，或帮助字符串里有 obsolete / 已过时 标记。"""
+    return "obsolete" in name.casefold() or "obsolete" in (doc or "").casefold() or "已过时" in (doc or "")
+
+
+def _describe_func(info: Any, desc: Any, names: Any) -> dict[str, Any]:
+    params = []
+    for position, arg in enumerate(desc.args):
+        flags = int(arg[1]) if len(arg) > 1 else 0
+        params.append({"name": str(names[position + 1]) if len(names) > position + 1 else None,
+                       "type": _type_text(info, arg[0]), "in": bool(flags & 1),
+                       "out": bool(flags & 2), "optional": bool(flags & 16)})
+    return {"name": str(names[0]), "parameters": params,
+            "return_type": _type_text(info, desc.rettype[0]),
+            "optional_parameter_count": int(desc.cParamsOpt),
+            "invocation_kind": int(desc.invkind)}
+
+
 def _lookup_typelib_initialized(path: Path, interface: str, member: str) -> dict[str, Any]:
     import pythoncom  # type: ignore
     library = pythoncom.LoadTypeLib(str(path))
+    interface_names: list[str] = []
     for index in range(library.GetTypeInfoCount()):
         name = str(library.GetDocumentation(index)[0] or "")
+        interface_names.append(name)
         if name.casefold() != interface.casefold():
             continue
         info = library.GetTypeInfo(index)
         attr = info.GetTypeAttr()
         matches: list[dict[str, Any]] = []
+        member_names: list[str] = []
         for i in range(attr.cFuncs):
             desc = info.GetFuncDesc(i)
             names = info.GetNames(desc.memid)
+            if names:
+                member_names.append(str(names[0]))
             if not names or str(names[0]).casefold() != member.casefold():
                 continue
-            params = []
-            for position, arg in enumerate(desc.args):
-                flags = int(arg[1]) if len(arg) > 1 else 0
-                params.append({"name": str(names[position + 1]) if len(names) > position + 1 else None,
-                               "type": _type_text(info, arg[0]), "in": bool(flags & 1),
-                               "out": bool(flags & 2), "optional": bool(flags & 16)})
-            matches.append({"name": str(names[0]), "parameters": params,
-                            "return_type": _type_text(info, desc.rettype[0]),
-                            "optional_parameter_count": int(desc.cParamsOpt),
-                            "invocation_kind": int(desc.invkind)})
+            matches.append(_describe_func(info, desc, names))
         for i in range(attr.cVars):
             desc = info.GetVarDesc(i)
             names = info.GetNames(desc.memid)
+            if names:
+                member_names.append(str(names[0]))
             if names and str(names[0]).casefold() == member.casefold():
                 matches.append({"name": str(names[0]), "value": desc.value, "kind": "constant"})
-        return {"interface_found": True, "member_found": bool(matches), "declarations": matches}
-    return {"interface_found": False, "member_found": False, "declarations": []}
+        found = {"interface_found": True, "member_found": bool(matches), "declarations": matches}
+        if not matches:
+            found["similar_members"] = _similar(member, member_names)
+        return found
+    return {"interface_found": False, "member_found": False, "declarations": [],
+            "similar_interfaces": _similar(interface, interface_names)}
+
+
+def _list_typelib_members(path: Path, interface: str) -> dict[str, Any]:
+    import pythoncom  # type: ignore
+    pythoncom.CoInitialize()
+    try:
+        return _list_typelib_members_initialized(path, interface)
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _list_typelib_members_initialized(path: Path, interface: str) -> dict[str, Any]:
+    """列出类型库里某个接口的全部成员（真机待验证：GetDocumentation(memid) 的帮助字符串）。"""
+    import pythoncom  # type: ignore
+    library = pythoncom.LoadTypeLib(str(path))
+    interface_names: list[str] = []
+    for index in range(library.GetTypeInfoCount()):
+        name = str(library.GetDocumentation(index)[0] or "")
+        interface_names.append(name)
+        if name.casefold() != interface.casefold():
+            continue
+        info = library.GetTypeInfo(index)
+        attr = info.GetTypeAttr()
+        members: list[dict[str, Any]] = []
+        for i in range(attr.cFuncs):
+            desc = info.GetFuncDesc(i)
+            names = info.GetNames(desc.memid)
+            if not names:
+                continue
+            try:
+                doc = info.GetDocumentation(desc.memid)[1]
+            except Exception:
+                doc = None
+            item = _describe_func(info, desc, names)
+            members.append({"name": item["name"],
+                            "kind": _INVOKE_KINDS.get(item["invocation_kind"], f"invkind_{item['invocation_kind']}"),
+                            "parameters": item["parameters"], "return_type": item["return_type"],
+                            "obsolete": _is_obsolete(item["name"], doc),
+                            "help": (str(doc)[:200] if doc else None)})
+        for i in range(attr.cVars):
+            desc = info.GetVarDesc(i)
+            names = info.GetNames(desc.memid)
+            if names:
+                members.append({"name": str(names[0]), "kind": "constant", "parameters": [],
+                                "return_type": None, "obsolete": _is_obsolete(str(names[0]), None),
+                                "help": None})
+        return {"interface_found": True, "members": members}
+    return {"interface_found": False, "members": [], "similar_interfaces": _similar(interface, interface_names)}
+
+
+def list_members(interface: str, version: int | None = None, *, name_filter: str | None = None,
+                 process_id: int | None = None, cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+    """只给接口名：从本机类型库列出全部成员（名称、类型、参数签名、是否过时），按名字排序。"""
+    interface = _identifier(interface, "interface")
+    if name_filter is not None and (not isinstance(name_filter, str) or len(name_filter) > 128):
+        raise ValueError("name_filter 必须是不超过 128 字符的字符串")
+    if process_id is not None and (isinstance(process_id, bool) or not isinstance(process_id, int) or process_id <= 0):
+        raise ValueError("process_id 必须是正整数")
+    result: dict[str, Any] = {"interface": interface, "status": "unknown", "target": None, "typelib": None,
+                              "member_count": 0, "members": [], "warnings": [], "runtime_verified": False}
+    try:
+        target = _running_target(version, process_id)
+        if target is None and process_id is not None:
+            raise RuntimeError("指定的 SolidWorks 进程未运行或无法附着")
+        if target is None:
+            target = _installed_target(version)
+        if target is None:
+            result["warnings"].append("未找到可确认版本的 SolidWorks 安装；没有启动软件。")
+            return result
+        result["target"] = {key: target.get(key) for key in ("year", "revision", "file_version", "process_id", "source")}
+        library_names = ("swconst.tlb",) if interface.lower().startswith("sw") and not interface.startswith("I") else (
+            "sldworks.tlb", "swmotionstudy.tlb", "SWRoutingLib.tlb", "cmotionswapi.tlb")
+        libraries, similar_interfaces = [], []
+        for library_name in library_names:
+            if cancelled and cancelled():
+                raise LookupCancelled("用户已取消 API 查证")
+            path = target["executable"].parent / library_name
+            if not path.is_file():
+                continue
+            try:
+                libraries.append({"file": library_name, **_list_typelib_members(path, interface)})
+            except Exception as exc:
+                result["warnings"].append(f"无法读取 {library_name}: {type(exc).__name__}")
+        matching = [item for item in libraries if item["interface_found"]]
+        if len(matching) > 1:
+            result["status"] = "conflict"
+            result["warnings"].append("多个类型库包含同名接口，无法确定应使用哪一个。")
+        elif matching:
+            members = sorted(matching[0]["members"], key=lambda m: (m["name"].casefold(), m["kind"]))
+            result["typelib"] = {"file": matching[0]["file"]}
+            result["total_members"] = len(members)
+            if name_filter:
+                members = [m for m in members if name_filter.casefold() in m["name"].casefold()]
+            result["members"], result["member_count"] = members, len(members)
+            result["status"] = "found"
+        elif libraries:
+            for item in libraries:
+                similar_interfaces += item.get("similar_interfaces", [])
+            result["status"] = "not_found"
+            result["similar_interfaces"] = _similar(interface, similar_interfaces)
+            result["searched_libraries"] = [item["file"] for item in libraries]
+        else:
+            result["warnings"].append("目标版本没有可读取的对应类型库。")
+    except LookupCancelled:
+        raise
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        result["target"] = None
+        result["warnings"].append(str(exc))
+    return result
 
 
 class _NextDataParser(HTMLParser):
@@ -468,6 +610,9 @@ def lookup_api(interface: str, member: str, version: int | None = None, *,
                 result["typelib"] = {"file": libraries[0]["file"], "sha256": libraries[0]["sha256"],
                                      "interface_found": False, "member_found": False, "declarations": [],
                                      "searched_libraries": [item["file"] for item in libraries]}
+                similar = [name for item in libraries for name in item.get("similar_interfaces", [])]
+                if similar:
+                    result["typelib"]["similar_interfaces"] = _similar(interface, similar)
                 result["status"] = "not_found"
             else:
                 result["warnings"].append("目标版本没有可读取的对应类型库。")
@@ -561,6 +706,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="只读查询目标 SolidWorks 版本的 API 接口")
     parser.add_argument("interface", nargs="?", help="例如 ISketchManager")
     parser.add_argument("member", nargs="?", help="例如 CreateCircleByRadius")
+    parser.add_argument("--name-filter", help="只给接口时，按名字子串过滤成员")
     parser.add_argument("--task", help="根据自然语言识别候选，最多查询两个；任务全文不会发送到在线查证服务")
     parser.add_argument("--version", type=int, help="目标 SolidWorks 年份")
     parser.add_argument("--process-id", type=int, help="目标运行实例 PID")
@@ -577,11 +723,15 @@ def main() -> int:
             output = lookup_task(args.task, args.version, process_id=args.process_id, online=not args.offline,
                                  parallel_fallback=not args.no_parallel, auto_install=not args.no_auto_install)
         else:
-            if not args.interface or not args.member:
-                raise ValueError("请提供接口和成员，或使用 --task 输入自然语言任务")
-            output = lookup_api(args.interface, args.member, args.version, process_id=args.process_id,
-                                online=not args.offline, parallel_fallback=not args.no_parallel,
-                                auto_install=not args.no_auto_install)
+            if not args.interface:
+                raise ValueError("请提供接口（可加成员），或使用 --task 输入自然语言任务")
+            if not args.member:
+                output = list_members(args.interface, args.version, name_filter=args.name_filter,
+                                      process_id=args.process_id)
+            else:
+                output = lookup_api(args.interface, args.member, args.version, process_id=args.process_id,
+                                    online=not args.offline, parallel_fallback=not args.no_parallel,
+                                    auto_install=not args.no_auto_install)
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
     except (ValueError, LookupCancelled) as exc:

@@ -96,7 +96,8 @@ def test_api_lookup_input_requires_exactly_one_request_form():
     from pydantic import ValidationError
     assert server.SolidWorksApiLookupInput(task="画圆").task == "画圆"
     assert server.SolidWorksApiLookupInput(interface="ISketchManager", member="CreateCircleByRadius").member
-    for value in ({}, {"interface": "ISketchManager"}, {"task": "画圆", "interface": "ITest", "member": "Method"}):
+    assert server.SolidWorksApiLookupInput(interface="ISketchManager").member is None  # 只给接口：列出全部成员
+    for value in ({}, {"member": "Method"}, {"task": "画圆", "interface": "ITest", "member": "Method"}):
         with pytest.raises(ValidationError):
             server.SolidWorksApiLookupInput(**value)
 

@@ -356,3 +356,90 @@ def test_invalid_task_network_switch_falls_back_to_offline(monkeypatch):
 def test_enum_url_uses_official_constant_library():
     url = api.official_api_url(2026, "swMateType_e", "swMateCOINCIDENT")
     assert "/api/swconst/" in url and "swMateType_e.html" in url
+
+
+# ---- 只给 interface 列出全部成员（#37）----
+
+def _member(name, kind="method", doc=None, obsolete=False):
+    return {"name": name, "kind": kind, "parameters": [{"name": "x", "type": "I4"}],
+            "return_type": "BOOL", "obsolete": obsolete, "help": doc}
+
+
+def _mock_members(monkeypatch, tmp_path, listing):
+    monkeypatch.setattr(api, "_running_target", lambda version, pid: None)
+    monkeypatch.setattr(api, "_installed_target", lambda version: _target(tmp_path))
+    monkeypatch.setattr(api, "_list_typelib_members", lambda path, interface: listing)
+
+
+def test_list_members_sorted_with_kind_signature_and_obsolete(monkeypatch, tmp_path):
+    _mock_members(monkeypatch, tmp_path, {"interface_found": True, "members": [
+        _member("Zeta"), _member("Alpha", "property_get"), _member("Alpha", "property_put"),
+        _member("OldThing", obsolete=True)]})
+    result = api.list_members("IInterference", 2026)
+    assert result["status"] == "found" and result["member_count"] == 4
+    assert [(m["name"], m["kind"]) for m in result["members"]] == [
+        ("Alpha", "property_get"), ("Alpha", "property_put"), ("OldThing", "method"), ("Zeta", "method")]
+    assert result["members"][0]["parameters"][0]["type"] == "I4"
+    assert result["members"][2]["obsolete"] is True
+
+
+def test_list_members_name_filter(monkeypatch, tmp_path):
+    _mock_members(monkeypatch, tmp_path, {"interface_found": True, "members": [
+        _member("GetFaces"), _member("GetEdges"), _member("Name")]})
+    result = api.list_members("IInterference", 2026, name_filter="get")
+    assert [m["name"] for m in result["members"]] == ["GetEdges", "GetFaces"]
+    assert result["total_members"] == 3
+
+
+def test_list_members_unknown_interface_suggests_similar(monkeypatch, tmp_path):
+    _mock_members(monkeypatch, tmp_path, {"interface_found": False, "members": [],
+                                           "similar_interfaces": ["IInterference", "IInterferenceDetectionMgr"]})
+    result = api.list_members("IInterferenc", 2026)
+    assert result["status"] == "not_found"
+    assert "IInterference" in result["similar_interfaces"]
+
+
+def test_list_members_validates_input():
+    with pytest.raises(ValueError):
+        api.list_members("bad name!")
+
+
+def test_obsolete_detection_and_similar_helpers():
+    assert api._is_obsolete("GetFooObsolete", None)
+    assert api._is_obsolete("Foo", "This method is Obsolete. Use Bar")
+    assert not api._is_obsolete("Foo", "Gets foo")
+    names = [f"Name{i}" for i in range(30)] + ["FirstReferenceEntity"]
+    assert len(api._similar("Name1", names)) <= 10
+    assert api._similar("FirstReference", names) == ["FirstReferenceEntity"]
+
+
+def test_member_not_found_keeps_similar_members_in_typelib(monkeypatch, tmp_path):
+    _mock_local(monkeypatch, tmp_path)
+    monkeypatch.setattr(api, "_lookup_typelib", lambda *a: {
+        "interface_found": True, "member_found": False, "declarations": [],
+        "similar_members": ["FirstReferenceEntity"]})
+    result = api.lookup_api("ISectionViewData", "FirstReference", 2026, online=False)
+    assert result["status"] == "not_found"
+    assert result["typelib"]["similar_members"] == ["FirstReferenceEntity"]
+
+
+def test_interface_not_found_aggregates_similar_interfaces(monkeypatch, tmp_path):
+    _mock_local(monkeypatch, tmp_path)
+    monkeypatch.setattr(api, "_lookup_typelib", lambda *a: {
+        "interface_found": False, "member_found": False, "declarations": [],
+        "similar_interfaces": ["IInterference"]})
+    result = api.lookup_api("IInterferenc", "Foo", 2026, online=False)
+    assert result["status"] == "not_found"
+    assert result["typelib"]["similar_interfaces"] == ["IInterference"]
+
+
+def test_input_model_accepts_interface_only_and_rejects_bad_combinations():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp-server"))
+    from server import SolidWorksApiLookupInput as M
+    assert M(interface="IInterference").member is None
+    assert M(interface="IInterference", name_filter="Get").name_filter == "Get"
+    assert M(interface="I", member="M").member == "M"
+    assert M(task="x").task == "x"
+    for bad in ({}, {"member": "M"}, {"task": "x", "interface": "I"}, {"interface": "I", "member": "M", "name_filter": "a"}):
+        with pytest.raises(Exception):
+            M(**bad)
