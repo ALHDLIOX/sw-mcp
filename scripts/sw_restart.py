@@ -431,6 +431,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
                        auto: bool = False, timeout_seconds: float | None = None,
                        only_pids: list[int] | None = None, unresponsive: bool = False,
                        preempt: bool = False,
+                       rebuild_dirty_paths: list[str] | None = None,
                        before_kill: Callable[[list[int]], Mapping[str, Any] | None] | None = None,
                        after_kill: Callable[[list[int]], Mapping[str, Any] | None] | None = None,
                        platform: Platform | None = None,
@@ -450,6 +451,8 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     读得到未存盘（含状态读不出）时即使有 ``force`` 也拒绝；读不到（卡死）才凭 ``force`` 继续，
     返回里 ``unsaved_check`` 为 ``unreadable``、``message`` 写明“无法确认未存盘文档”。
     文档清单读到的实例 PID 必须等于目标 PID，对不上按读不到处理（``unsaved_check: "unreadable"``）。
+    ``rebuild_dirty_paths``（只用于抢占）：持锁的 review 开始前是干净、只因 review 重建才变脏的文档路径，
+    这些文档不算用户修改、不拦；返回里 ``review_dirty_documents`` 列出它们。
     ``before_kill(pids)`` 在杀进程前一刻调用，返回字典则放弃并返回 blocked（抢占用它复核持锁者没换）。
     ``after_kill(killed_pids)`` 在进程确认退出后、启动前调用（没有进程可杀时 killed_pids 为空，也调用），
     返回字典表示中止并作为失败结果的附加字段（抢占用它等持锁线程释放锁、拿到锁才拉起）。启动前若已有别的调用拉起了新实例，则不再重复启动。
@@ -517,6 +520,12 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     docs = documents["documents"]
     dirty = [d for d in docs if d["dirty"]]
     unknown = [d for d in docs if d["dirty"] is None]
+    allowed = {p.lower() for p in (rebuild_dirty_paths or []) if p} if preempt else set()
+    review_dirty = [d for d in dirty if (d["path"] or "").lower() in allowed]
+    if review_dirty:
+        dirty = [d for d in dirty if d not in review_dirty]
+        preempt_info["review_dirty_documents"] = review_dirty
+        preempt_info["review_dirty_note"] = "这些文档的 dirty 是持锁的 review 重建造成的，review 开始前是干净的，没有用户修改"
     if auto and documents.get("com_reachable"):
         return blocked(NOT_RESPONDING_CODE if unresponsive else NOT_READY_CODE,
                        "重启前复核时 COM 可达（已能取到 SolidWorks 实例），不是卡死，未重启；请直接重试连接。",
@@ -629,6 +638,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         if not documents["readable"]:
             result["message"] = "已抢占重启：无法确认未存盘文档（SolidWorks 无响应或读到的不是目标实例），按 force=true 强杀。"
         result["target_source"] = target_source
+        result.update({k: v for k, v in preempt_info.items() if k.startswith("review_dirty")})
     return result
 
 
