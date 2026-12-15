@@ -1,7 +1,8 @@
 """装配体组件替换并保留变换（issue #71）。
 
-替换前后的组件按“路径 + 变换”或顺序对应，不按实例名对应：替换件文件名不同时
-SolidWorks 会改实例名（``X-1`` → ``X_v3-1``）。
+不按实例名对应：替换件文件名不同时 SolidWorks 会改实例名（``X-1`` → ``X_v3-1``）。
+被替换的实例按变换最近距离与新实例一一配对（超过容差就报错，不静默赋值）；
+其余组件按“路径 + 变换”核对。组件取全部层级（含子装配内），名字可写 ``SUB-1/X-1``。
 
 本模块不依赖 pywin32；会改动 SolidWorks 的 COM 调用集中在 ``ReplaceOps``，
 默认实现真机待验证，测试时整体替换。预期内的失败返回 ``status=error`` 加 ``error_code`` 与简短
@@ -24,6 +25,8 @@ log = logging.getLogger(__name__)
 TRANSFORM_TOL = 1e-10
 # ReplaceComponents2 的 MatchType 参数，沿用原 C# 实现的取值 1
 REPLACE_MATCH_TYPE = 1
+# 新旧实例按变换配对的容差：替换应保留变换，距离超过它就不配对
+PAIR_TOL = 1e-6
 
 
 class ReplaceError(Exception):
@@ -92,23 +95,47 @@ def replace_components(sw: Any, asm: Any, component_name: str, replacement_path:
     """
     ops = ops or ComponentOps()
     rops = rops or ReplaceOps()
+    state = {"modified": False}
+    # 替换已生效后才出错时带上 modified，免得调用方以为什么都没发生而重试
+    flags = lambda: ({"modified": True, "manual_review_required": True} if state["modified"] else {})  # noqa: E731
     try:
-        return _replace(sw, asm, component_name, replacement_path, configuration, all_instances, ops, rops)
+        return _replace(sw, asm, component_name, replacement_path, configuration, all_instances, ops, rops, state)
     except ReplaceError as exc:
-        return {"status": "error", "error_code": exc.code, "message": str(exc), **exc.extra}
+        return {"status": "error", "error_code": exc.code, "message": str(exc), **exc.extra, **flags()}
     except Exception as exc:  # COM 异常：堆栈写日志，调用方只看简短说明
         log.exception("replace_components 失败")
         return {"status": "error", "error_code": "REPLACE_FAILED",
-                "message": f"替换失败：{type(exc).__name__}: {str(exc)[:200]}"}
+                "message": f"替换失败：{type(exc).__name__}: {str(exc)[:200]}", **flags()}
 
 
-def _replace(sw, asm, component_name, replacement_path, configuration, all_instances, ops, rops):
+def pair_by_transform(old_transforms: Sequence[Sequence[float]], new_transforms: Sequence[Sequence[float]]) -> List[int]:
+    """新旧实例按变换最近距离一一配对，返回每个旧实例对应的新实例下标。
+
+    距离取元素最大绝对差；全局从最近的一对开始分配。任何一对超过 PAIR_TOL 就报错。
+    """
+    pairs = sorted((max(abs(x - y) for x, y in zip(o, n)), i, j)
+                   for i, o in enumerate(old_transforms) for j, n in enumerate(new_transforms))
+    result: Dict[int, int] = {}
+    used: set = set()
+    for dist, i, j in pairs:
+        if i in result or j in used:
+            continue
+        if dist > PAIR_TOL:
+            break
+        result[i] = j
+        used.add(j)
+    if len(result) != len(old_transforms):
+        raise ReplaceError("PAIRING_FAILED", "替换后的实例变换与替换前对不上，无法确认新旧对应，请人工核对装配体")
+    return [result[i] for i in range(len(old_transforms))]
+
+
+def _replace(sw, asm, component_name, replacement_path, configuration, all_instances, ops, rops, state):
     if int(_member(asm, "GetType")) != 2:
         raise ReplaceError("NOT_ASSEMBLY", "目标文档不是装配体")
-    before = _all_components(asm, False)
+    before = _all_components(asm, True)
     names = [str(_member(c, "Name2")) for c in before]
     if names.count(component_name) != 1:
-        raise ReplaceError("COMPONENT_NOT_FOUND", f"未找到唯一的顶层组件 {component_name!r}（需精确匹配）")
+        raise ReplaceError("COMPONENT_NOT_FOUND", f"未找到唯一的组件 {component_name!r}（需精确匹配）")
     old = before[names.index(component_name)]
     source_path = _member(old, "GetPathName")
     instances = [c for c in before if _same_path(_member(c, "GetPathName"), source_path)]
@@ -130,20 +157,22 @@ def _replace(sw, asm, component_name, replacement_path, configuration, all_insta
               for c in before if id(c) not in target_ids]
 
     rops.select_components(asm, targets)
+    state["modified"] = True
     ok = rops.replace(asm, replacement_path, configuration, bool(all_instances))
     asm.ClearSelection2(True)
     if not ok:
         raise ReplaceError("REPLACE_REJECTED", "ReplaceComponents2 返回失败")
 
-    after = _all_components(asm, False)
+    after = _all_components(asm, True)
     if len(after) != len(before):
         raise ReplaceError("COMPONENT_COUNT_CHANGED", f"组件数变化：{len(before)} → {len(after)}")
     new = [c for c in after if _same_path(_member(c, "GetPathName"), replacement_path)]
     if len(new) != len(targets):
         raise ReplaceError("REPLACEMENT_COUNT_MISMATCH", f"期望 {len(targets)} 个新实例，实际 {len(new)} 个")
 
-    # 新旧一一对应：按在装配体里的先后顺序
-    pairs = list(zip(old_snap, new))
+    # 新旧一一对应：按变换最近距离配对，不依赖 GetComponents 的顺序
+    order = pair_by_transform([s["transform"] for s in old_snap], [_array(c) for c in new])
+    pairs = [(snap, new[j]) for snap, j in zip(old_snap, order)]
     for snap, comp in pairs:
         ops.apply_transform(comp, ops.make_transform(sw, snap["transform"]))
         if not ops.is_fixed(comp):

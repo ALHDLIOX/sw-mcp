@@ -47,12 +47,11 @@ class Asm:
         pass
 
 
-def make_ops(drift=None, rename=True):
-    """假操作：替换把选中组件换成新路径、改名，变换按 drift 偏移（模拟 SW 丢失变换）。"""
-    drift = drift or {}
+def make_ops(rename=True):
+    """假操作：替换把选中组件换成新路径、改名，。"""
     state = {"selected": [], "applied": []}
     rops = rep.ReplaceOps(select_components=lambda asm, comps: state.update(selected=list(comps)),
-                          replace=lambda asm, path, cfg, all_: _do_replace(state, path, drift, rename))
+                          replace=lambda asm, path, cfg, all_: _do_replace(state, path, rename))
     ops = ComponentOps(
         is_fixed=lambda c: c.fixed,
         set_fixed=lambda asm, c, fixed: setattr(c, "fixed", fixed),
@@ -63,14 +62,15 @@ def make_ops(drift=None, rename=True):
     return ops, rops, state
 
 
-def _do_replace(state, path, drift, rename):
+def _do_replace(state, path, rename):
     for c in state["selected"]:
         c.path = path
         if rename:
             stem, _, idx = c.Name2.rpartition("-")
             c.Name2 = f"{stem}_v3-{idx}"
         c.fixed = False
-        c.Transform2 = Xform(_tf(drift.get(c.Name2, 0)) if c.Name2 in drift else _tf(999))
+        # 模拟替换后变换有微小偏差（超过 1e-10、在配对容差内），由工具设回
+        c.Transform2 = Xform(_tf(c.Transform2.ArrayData[9] + 1e-8))
     return True
 
 
@@ -135,3 +135,51 @@ def test_unfixed_and_missing_rejected():
     ops, rops, _ = make_ops()
     assert rep.replace_components(None, asm, "X-1", NEW, ops=ops, rops=rops)["error_code"] == "NOT_FIXED"
     assert rep.replace_components(None, asm, "Z-9", NEW, ops=ops, rops=rops)["error_code"] == "COMPONENT_NOT_FOUND"
+
+
+def test_reordered_components_after_replace_still_paired_by_transform():
+    """替换后 GetComponents 顺序打乱，新旧仍按变换对应。"""
+    comps = [Comp(f"P-{i}", SRC, i * 10) for i in range(1, 4)]
+    asm = Asm(comps)
+    ops, rops, _ = make_ops()
+    orig = rops.replace
+    def replace(*a):
+        # 模拟 SW 替换后保留变换，但列表顺序反转
+        old = {c.Name2: c.Transform2.ArrayData[9] for c in comps}
+        res = orig(*a)
+        for c in comps:
+            c.Transform2 = Xform(_tf(old[c.Name2.replace("_v3", "")]))
+        asm.comps.reverse()
+        return res
+    rops.replace = replace
+    r = rep.replace_components(None, asm, "P-1", NEW, all_instances=True, ops=ops, rops=rops)
+    assert r["status"] == "ok"
+    assert r["replaced"] == [
+        {"old_name": "P-1", "new_name": "P_v3-1"},
+        {"old_name": "P-2", "new_name": "P_v3-2"},
+        {"old_name": "P-3", "new_name": "P_v3-3"},
+    ]
+
+
+def test_pair_by_transform_rejects_far_pairs_and_modified_flag():
+    import pytest
+    with pytest.raises(rep.ReplaceError) as e:
+        rep.pair_by_transform([_tf(1)], [_tf(2)])
+    assert e.value.code == "PAIRING_FAILED"
+    # 替换后变换整体丢失（都在原点）：报 PAIRING_FAILED 且标 modified
+    asm = Asm([Comp("P-1", SRC, 5), Comp("P-2", SRC, 6)])
+    ops, rops, _ = make_ops()
+    orig = rops.replace
+    rops.replace = lambda *a: (orig(*a), [setattr(c, "Transform2", Xform(_tf(999))) for c in asm.comps])[0]
+    r = rep.replace_components(None, asm, "P-1", NEW, all_instances=True, ops=ops, rops=rops)
+    assert r["error_code"] == "PAIRING_FAILED" and r["modified"] is True
+
+
+def test_nested_component_name_supported():
+    class NestedAsm(Asm):
+        def GetComponents(self, top_only):
+            return list(self.comps) if not top_only else [c for c in self.comps if "/" not in c.Name2]
+    asm = NestedAsm([Comp("SUB-1", OTHER, 1), Comp("SUB-1/K-1", SRC, 5)])
+    ops, rops, _ = make_ops()
+    r = rep.replace_components(None, asm, "SUB-1/K-1", NEW, ops=ops, rops=rops)
+    assert r["status"] == "ok" and r["replaced"][0]["old_name"] == "SUB-1/K-1"
