@@ -659,3 +659,93 @@ def test_pack_and_go_blocked_fallback_reports_native_error(tmp_path, monkeypatch
     message = str(error.value)
     assert message.startswith("[SW_VERSION_MISMATCH] pack_and_go: 回退只验收 2026")
     assert "IPackAndGo" in message and "boom" in message
+
+
+@pytest.mark.parametrize("revision,major", [("32.5.0", 32), ("34.1.0", 34)])
+def test_pack_parent_identity_follows_connected_major(revision, major):
+    """@brief 门槛按已连接实例的主版本定：2024（32）和 2026（34）都放行并带出 major（#46）。"""
+    sw = SimpleNamespace(GetProcessID=lambda: 4321, RevisionNumber=lambda: revision)
+
+    assert sw_delivery._pack_parent_identity(sw) == (4321, major)
+
+
+@pytest.mark.parametrize("revision", ["33.1.0", "31.0.0", "35.0.0"])
+def test_pack_parent_identity_rejects_unsupported_major(revision):
+    sw = SimpleNamespace(GetProcessID=lambda: 4321, RevisionNumber=lambda: revision)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_identity(sw)
+
+    assert error.value.code == "SW_VERSION_MISMATCH"
+    assert f"major 为 {revision.split('.')[0]}" in str(error.value)
+
+
+@pytest.mark.parametrize("processes,expected", [({77: 2024}, (77, 32)), ({77: 2026}, (77, 34))])
+def test_pack_parent_identity_without_sw_maps_process_year_to_major(monkeypatch, processes, expected):
+    _processes_unreadable(monkeypatch)
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: processes)
+
+    assert sw_delivery._pack_parent_identity() == expected
+
+
+@pytest.mark.parametrize("processes", [{77: 2025}, {77: 2024, 78: 2026}])
+def test_pack_parent_identity_without_sw_blocks_unsupported_or_multiple(monkeypatch, processes):
+    _processes_unreadable(monkeypatch)
+    monkeypatch.setattr(sw_delivery, "solidworks_processes", lambda: processes)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_identity()
+
+    assert error.value.code == "SW_PROCESS_STATE_UNAVAILABLE"
+
+
+def _fake_comtypes_client(monkeypatch, get_module):
+    import sys
+    import types
+
+    client = types.ModuleType("comtypes.client")
+    client.GetModule = get_module
+    package = types.ModuleType("comtypes")
+    package.client = client
+    monkeypatch.setitem(sys.modules, "comtypes", package)
+    monkeypatch.setitem(sys.modules, "comtypes.client", client)
+
+
+@pytest.mark.parametrize("major", [32, 34])
+def test_comtypes_module_loads_typelib_of_parent_major(monkeypatch, major):
+    seen = []
+    module = object()
+
+    def get_module(spec):
+        seen.append(spec)
+        return module
+
+    _fake_comtypes_client(monkeypatch, get_module)
+
+    assert sw_delivery._comtypes_module(major) is module
+    assert seen == [(sw_delivery.SLDWORKS_TYPELIB_ID, major, 0)]
+
+
+def test_comtypes_module_blocks_missing_typelib_with_version(monkeypatch):
+    def get_module(_spec):
+        raise OSError("Library not registered")
+
+    _fake_comtypes_client(monkeypatch, get_module)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._comtypes_module(32)
+
+    assert error.value.code == "SW_TYPELIB_UNAVAILABLE"
+    assert "2024" in str(error.value) and "major 32" in str(error.value) and "Library not registered" in str(error.value)
+
+
+def test_comtypes_module_blocks_unsupported_major_before_loading(monkeypatch):
+    def get_module(_spec):
+        raise AssertionError("不受支持的主版本不得加载类型库")
+
+    _fake_comtypes_client(monkeypatch, get_module)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._comtypes_module(33)
+
+    assert error.value.code == "SW_VERSION_MISMATCH"

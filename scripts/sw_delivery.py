@@ -29,6 +29,9 @@ except ImportError:
 
 pythoncom, win32com_client, _VARIANT = import_com_dependencies()
 SLDWORKS_TYPELIB_ID = "{83A33D31-27C5-11CE-BFD4-00400513BB57}"
+# comtypes 回退支持的主版本→年份：2026 是上游基线，2024 SP5 是 318 实际在跑的版本（#46 真机验证）。
+# 其它主版本未验收，照样拦截；子进程必须附着到与父实例同一主版本、同一 PID 的实例。
+PACK_FALLBACK_MAJORS = {32: 2024, 34: 2026}
 SW_DOC_TYPES = {
     ".sldprt": 1,
     ".sldasm": 2,
@@ -799,15 +802,32 @@ def _pywin32_pack_and_go(
     }
 
 
-def _comtypes_module():
-    """@brief 加载 SolidWorks comtypes 早绑定模块。"""
+def _fallback_year(major) -> int:
+    """@brief 回退支持的主版本换算成年份；不在验收范围内就拦截。"""
+    year = PACK_FALLBACK_MAJORS.get(major)
+    if year is None:
+        supported = "、".join(f"{y}（major {m}）" for m, y in sorted(PACK_FALLBACK_MAJORS.items()))
+        raise SolidWorksConnectionError(
+            "SW_VERSION_MISMATCH", "pack_and_go",
+            f"Pack and Go 回退只支持 SolidWorks {supported}，当前实例 major 为 {major}")
+    return year
+
+
+def _comtypes_module(major: int = 34):
+    """@brief 按父实例主版本加载 SolidWorks comtypes 早绑定模块，不猜其它主版本。"""
     import comtypes.client
 
-    # 当前回退只验收 2026，不能在未知 ROT 状态时猜测其它主版本类型库。
-    return comtypes.client.GetModule((SLDWORKS_TYPELIB_ID, 34, 0))
+    year = _fallback_year(major)
+    try:
+        return comtypes.client.GetModule((SLDWORKS_TYPELIB_ID, major, 0))
+    except Exception as error:
+        raise SolidWorksConnectionError(
+            "SW_TYPELIB_UNAVAILABLE", "pack_and_go",
+            f"SolidWorks {year}（major {major}）的类型库 {SLDWORKS_TYPELIB_ID} {major}.0 未注册或无法加载，"
+            f"已阻止回退（{type(error).__name__}: {error}）") from error
 
 
-def _extract_comtypes_model(value):
+def _extract_comtypes_model(value, SldWorks=None):
     """@brief 从 comtypes OpenDoc6 返回值中提取 IModelDoc2 指针。"""
     candidates = []
 
@@ -821,7 +841,8 @@ def _extract_comtypes_model(value):
     walk(value)
     if not candidates:
         raise RuntimeError(f"comtypes OpenDoc6 未返回 ModelDoc2: {value!r}")
-    from comtypes.gen import SldWorks
+    if SldWorks is None:
+        from comtypes.gen import SldWorks
 
     for candidate in candidates:
         try:
@@ -831,9 +852,10 @@ def _extract_comtypes_model(value):
     return candidates[0]
 
 
-def _comtypes_active_model(sw, source_path: str):
+def _comtypes_active_model(sw, source_path: str, SldWorks=None):
     """@brief 在 OpenDoc6 返回空时，校验并返回当前活动文档。"""
-    from comtypes.gen import SldWorks
+    if SldWorks is None:
+        from comtypes.gen import SldWorks
 
     try:
         active = sw.ActiveDoc
@@ -848,8 +870,13 @@ def _comtypes_active_model(sw, source_path: str):
     return document
 
 
-def _connect_comtypes_solidworks(client, progids: list[str], *, expected_pid=None):
-    """@brief 优先附着活动实例，返回应用对象、所有权标记和最后错误。"""
+def _connect_comtypes_solidworks(client, progids: list[str], *, expected_pid=None, expected_major=34):
+    """@brief 优先附着活动实例，返回应用对象、所有权标记和最后错误。
+
+    ``expected_major`` 是父实例的主版本；附着或创建到的实例必须同主版本、同 PID。
+    """
+    expected_year = _fallback_year(expected_major)
+
     def identity(app):
         """@brief 核对真实 PID/版本，不能用构造器返回值推断归属。"""
         try:
@@ -857,8 +884,11 @@ def _connect_comtypes_solidworks(client, progids: list[str], *, expected_pid=Non
             version = get_sw_version(app)
         except Exception as error:
             raise SolidWorksConnectionError("SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go", "无法确认回退实例身份") from error
-        if pid <= 0 or version["year"] != 2026:
-            raise SolidWorksConnectionError("SW_VERSION_MISMATCH", "pack_and_go", "Pack and Go 回退只验收 SolidWorks 2026")
+        if pid <= 0 or version["major"] != expected_major:
+            raise SolidWorksConnectionError(
+                "SW_VERSION_MISMATCH", "pack_and_go",
+                f"Pack and Go 回退要求与父实例同为 SolidWorks {expected_year}（major {expected_major}），"
+                f"附着到的实例为 major {version['major']}")
         if expected_pid is not None and pid != int(expected_pid):
             raise SolidWorksConnectionError("SW_INSTANCE_MISMATCH", "pack_and_go", "回退连接到了其他 CAD 实例")
         return pid
@@ -909,10 +939,11 @@ def _comtypes_pack_and_go(
     隔离 Python COM 封送与输出；RPC_E_DISCONNECTED 也可能由误退出共享 CAD
     服务引起，因此子进程仍须绑定父 PID，不能把进程隔离当成实例归属证据。
     """
-    # 父进程只读确认身份；子进程必须附着到同一 2026 实例，不能自行拉起替代实例。
-    expected_pid = _pack_parent_pid(sw)
+    # 父进程只读确认身份；子进程必须附着到同 PID、同主版本的实例，不能自行拉起替代实例。
+    expected_pid, expected_major = _pack_parent_identity(sw)
     payload = {
         "expected_pid": expected_pid,
+        "expected_major": expected_major,
         "source_path": source_path,
         "target": str(target),
         "existing_files": {key: list(value) if value is not None else None for key, value in existing_files.items()},
@@ -965,16 +996,19 @@ def _comtypes_pack_and_go_impl(
     flatten: bool,
     dependencies: list[str] | None = None,
     expected_pid=None,
+    expected_major=None,
 ) -> dict[str, Any]:
     """@brief 使用 comtypes 早绑定兜底执行 SolidWorks 原生 Pack and Go。"""
     import comtypes.client
 
-    _comtypes_module()
-    from comtypes.gen import SldWorks
-    major = _active_solidworks_major()
-    progids = [f"SldWorks.Application.{major}"] if major is not None else []
-    progids.append("SldWorks.Application")
-    sw, started_here, last_error = _connect_comtypes_solidworks(comtypes.client, progids, expected_pid=expected_pid)
+    major = expected_major if expected_major is not None else _active_solidworks_major()
+    if major is None:
+        raise SolidWorksConnectionError("SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go", "无法确认回退实例主版本，已阻止回退")
+    # 用 GetModule 返回的模块，不读 comtypes.gen.SldWorks 别名：机器上生成过多个主版本时别名可能指向别的版本。
+    SldWorks = _comtypes_module(major)
+    progids = [f"SldWorks.Application.{major}", "SldWorks.Application"]
+    sw, started_here, last_error = _connect_comtypes_solidworks(
+        comtypes.client, progids, expected_pid=expected_pid, expected_major=major)
     if sw is None:
         raise RuntimeError(f"comtypes 无法创建 SolidWorks 应用: {last_error}")
     pid = int(get_com_member(sw, "GetProcessID"))
@@ -995,12 +1029,12 @@ def _comtypes_pack_and_go_impl(
         # 强制加载完整模型并覆盖轻量化默认设置，否则 Pack and Go 只会看到顶层文档。
         open_result = sw.OpenDoc6(str(source_path), document_type, 1 | 16 | 64 | 512 | (2 if opened_here else 0), "")
         try:
-            document = _extract_comtypes_model(open_result)
+            document = _extract_comtypes_model(open_result, SldWorks)
         except RuntimeError:
-            document = _comtypes_active_model(sw, source_path)
+            document = _comtypes_active_model(sw, source_path, SldWorks)
         if Path(str(document.GetPathName())).resolve() != source_resolved:
             raise SolidWorksConnectionError("SW_DOCUMENT_STATE_UNAVAILABLE", "pack_and_go", "回退返回的文档不是指定源文件")
-        # 2026 的 Pack and Go 清单取决于活动文档；已打开文件的 OpenDoc6 不会自动激活。
+        # Pack and Go 清单取决于活动文档（2026 实测）；已打开文件的 OpenDoc6 不会自动激活。
         sw.ActivateDoc3(str(document.GetTitle()), False, 0)
         extension = document.Extension.QueryInterface(SldWorks.IModelDocExtension)
         if document_type == 2:
@@ -1061,7 +1095,8 @@ def _comtypes_documents(sw):
         try:
             observer = win32com_client.GetActiveObject("SldWorks.Application")
         except Exception:
-            observer = win32com_client.Dispatch("SldWorks.Application.34")
+            major = get_sw_version(sw)["major"]
+            observer = win32com_client.Dispatch(f"SldWorks.Application.{major}")
         if int(get_com_member(observer, "GetProcessID")) != int(get_com_member(sw, "GetProcessID")):
             raise ValueError("清单观察器不是当前回退实例")
         return list(get_com_member(observer, "GetDocuments") or [])
@@ -1069,43 +1104,52 @@ def _comtypes_documents(sw):
         raise SolidWorksConnectionError("SW_DOCUMENT_STATE_UNAVAILABLE", "pack_and_go", f"回退无法回读文档清单: {type(error).__name__}: {error}") from error
 
 
-def _pack_parent_pid(sw=None):
-    """@brief 确认回退要绑定的父实例 PID。
+def _pack_parent_identity(sw=None) -> tuple[int, int]:
+    """@brief 确认回退要绑定的父实例 (PID, 主版本)。
 
-    调用方已持有本次连接的 sw（服务里读文档、枚举依赖用的就是它）时，直接取它的 PID：
-    这是已验证的同一实例，不依赖线程里的 ROT 查询或进程清单（#46：ROT 在线程池线程里
-    取不到、进程清单读不出年份时，会把正常运行的单实例误判为身份不明）。没有 sw 时仍走
-    ROT，再退到“进程清单里唯一的 2026 实例”；都确认不了就拦截，错误里带上看到的情况。
+    调用方已持有本次连接的 sw（服务里读文档、枚举依赖用的就是它）时，直接取它的 PID 和
+    RevisionNumber 主版本：这是已验证的同一实例，不依赖线程里的 ROT 查询或进程清单（#46）。
+    没有 sw 时仍走 ROT，再退到“进程清单里唯一的受支持实例”；都确认不了就拦截，错误里带上
+    看到的情况。主版本不在 ``PACK_FALLBACK_MAJORS`` 里一律拦截。
     """
     if sw is not None:
         try:
             pid = int(get_com_member(sw, "GetProcessID"))
-            year = get_sw_version(sw)["year"]
+            major = get_sw_version(sw)["major"]
         except Exception as error:
             raise SolidWorksConnectionError(
                 "SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go",
                 f"无法读取已连接实例的 PID/版本，已阻止回退（{type(error).__name__}）") from error
         if pid <= 0:
             raise SolidWorksConnectionError("SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go", f"已连接实例的 PID 无效（{pid}），已阻止回退")
-        if year != 2026:
-            raise SolidWorksConnectionError("SW_VERSION_MISMATCH", "pack_and_go", f"Pack and Go 回退只验收 SolidWorks 2026，当前实例为 {year}")
-        return pid
+        _fallback_year(major)
+        return pid, major
     rot_notes = []
-    for progid in ("SldWorks.Application.34", "SldWorks.Application"):
+    progids = [f"SldWorks.Application.{major}" for major in sorted(PACK_FALLBACK_MAJORS, reverse=True)]
+    progids.append("SldWorks.Application")
+    for progid in progids:
         try:
             active = win32com_client.GetActiveObject(progid)
-            if get_sw_version(active)["year"] == 2026:
-                return int(get_com_member(active, "GetProcessID"))
-            rot_notes.append(f"{progid}: 非 2026")
+            major = get_sw_version(active)["major"]
+            if major in PACK_FALLBACK_MAJORS:
+                return int(get_com_member(active, "GetProcessID")), major
+            rot_notes.append(f"{progid}: major {major} 不受支持")
         except Exception as error:
             rot_notes.append(f"{progid}: {type(error).__name__}")
     processes = solidworks_processes()
-    if processes is None or len(processes) != 1 or next(iter(processes.values())) != 2026:
+    year_to_major = {year: major for major, year in PACK_FALLBACK_MAJORS.items()}
+    if processes is None or len(processes) != 1 or next(iter(processes.values())) not in year_to_major:
         seen = "进程清单不可读" if processes is None else f"进程清单(PID→年份)={dict(processes)}"
         raise SolidWorksConnectionError(
             "SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go",
             f"无法唯一确认父实例 PID，已阻止回退；ROT: {'; '.join(rot_notes)}；{seen}")
-    return next(iter(processes))
+    pid, year = next(iter(processes.items()))
+    return pid, year_to_major[year]
+
+
+def _pack_parent_pid(sw=None) -> int:
+    """@brief 只要父实例 PID 的调用方用；身份规则见 ``_pack_parent_identity``。"""
+    return _pack_parent_identity(sw)[0]
 
 
 def pack_and_go(
