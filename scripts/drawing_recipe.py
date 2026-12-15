@@ -80,9 +80,7 @@ def load_recipe(source):
             if dim["view"] not in {*names, *section_view_names} - {"Isometric"}:
                 raise ValueError("Dimension targets reference an absent or unprojectable view")
     for item in [*recipe["dimensions"], *recipe.get("notes", [])]:
-        if "targets" in item:
-            continue
-        if item.get("view") and item["view"] not in names:
+        if item.get("view") and item["view"] not in names and "targets" not in item:
             raise ValueError("Annotation references an absent view")
         if item.get("entity") and not item.get("view"):
             raise ValueError("Attached notes require a view")

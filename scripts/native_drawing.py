@@ -174,10 +174,12 @@ def _simple_sheet(drawing, recipe, get):
     }
 
 
-def _leader_attachment(note, views, recipe, catalog, bounds):
+def _leader_attachment(note, views, recipe, catalog, bounds, crosscheck=None):
     """指引线注释：箭头点投影到所在视图，附着到最近的实体；容差内找不到会抛错。"""
     leader = note["leader"]
     view = views[leader["view"]]
+    if crosscheck:
+        crosscheck(view, leader["view"])
     center, scale = read_view_values(view)
     target = {k: leader[k] for k in ("pointMm", "edge") if k in leader}
     resolved = resolve_target(
@@ -196,8 +198,24 @@ DIMENSION_METHODS = {
 }
 
 
-def _resolve_dimension_targets(dim, view, recipe, catalog, bounds):
+def _precheck_entities(recipe, catalog):
+    """建图前先解析 entities 尺寸的实体；targets 尺寸按视图投影，到标注阶段再解析。"""
+    for d in recipe["dimensions"]:
+        for entity in d.get("entities", []):
+            resolve_entity(entity, catalog)
+
+
+def _same_model_entity(a, b):
+    if a["type"] != b["type"] or len(a["model"]) != len(b["model"]):
+        return False
+    pairs = [(a["model"], b["model"]), (a["model"], b["model"][::-1])]
+    return any(all(math.dist(p, q) < 1e-6 for p, q in zip(x, y)) for x, y in pairs)
+
+
+def _resolve_dimension_targets(dim, view, recipe, catalog, bounds, crosscheck=None):
     """尺寸的模型坐标目标：点只认顶点，边认直线边；每个都做投影检查。"""
+    if crosscheck:
+        crosscheck(view, dim["view"])
     center, scale = read_view_values(view)
     resolved = []
     for target in dim["targets"]:
@@ -212,12 +230,13 @@ def _resolve_dimension_targets(dim, view, recipe, catalog, bounds):
         except ProjectionError as exc:
             raise ProjectionError(f"尺寸 {dim['id']}：{exc}", exc.candidates) from exc
     objects = [r["object"] for r in resolved]
-    if len(objects) == 2 and objects[0] is objects[1]:
+    # 不能用 is：同一个顶点经不同的边取到会是不同的 COM 包装对象；按类型和模型坐标判断。
+    if len(resolved) == 2 and _same_model_entity(resolved[0], resolved[1]):
         raise ValueError(f"尺寸 {dim['id']}：两个目标落在同一个实体上")
     return objects, resolved
 
 
-def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None):
+def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None, crosscheck=None):
     results = []
     for dim in recipe["dimensions"]:
         drawing.ClearSelection2(True)
@@ -225,7 +244,7 @@ def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None
         drawing.ActivateView(view.Name)
         if "targets" in dim:
             objects, resolved = _resolve_dimension_targets(
-                dim, view, recipe, catalog, bounds
+                dim, view, recipe, catalog, bounds, crosscheck
             )
         else:
             objects, resolved = [resolve_entity(d, catalog) for d in dim["entities"]], None
@@ -259,7 +278,7 @@ def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None
         if note.get("entity"):
             entity = resolve_entity(note["entity"], catalog)
         elif note.get("leader"):
-            view, resolved = _leader_attachment(note, views, recipe, catalog, bounds)
+            view, resolved = _leader_attachment(note, views, recipe, catalog, bounds, crosscheck)
             entity = resolved["object"]
             if leader_out is not None:
                 leader_out.append({"text": note["text"], "attached": summary(resolved)})
@@ -365,9 +384,7 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
             model = session.open(str(source), read_only=True, silent=True)
             catalog = _catalog(model, get)
             # Resolve geometry before creating the drawing; unsupported topology fails once.
-            for d in recipe["dimensions"]:
-                for entity in d["entities"]:
-                    resolve_entity(entity, catalog)
+            _precheck_entities(recipe, catalog)
             bounds = None
             if recipe.get("section_views") or uses_model_targets(recipe):
                 from .drawing_section import resolve_bounds
@@ -413,9 +430,20 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
                     drawing, views, recipe, bounds
                 )
             leader_notes = []
+            crosscheck = None
+            if uses_model_targets(recipe):
+                from .drawing_model_target import default_transform_points, make_crosscheck
+
+                crosscheck = make_crosscheck(
+                    recipe, bounds,
+                    lambda v, pts: default_transform_points(session.sw, v, pts),
+                    recipe.get("projectionToleranceMm"),
+                )
             result["created_dimensions"] = _annotate(
-                drawing, views, recipe, catalog, get, bounds, leader_notes
+                drawing, views, recipe, catalog, get, bounds, leader_notes, crosscheck
             )
+            if crosscheck:
+                result["projection_crosscheck"] = crosscheck.report
             if leader_notes:
                 result["leader_notes"] = leader_notes
             if not drawing.ForceRebuild3(False) or not session.save(drawing, str(drw)):

@@ -90,6 +90,7 @@ def project_catalog(catalog, frame, bounds, center, scale):
         entry = {
             "type": kind,
             "points": [project_point(frame["axes"], p, bounds, center, scale) for p in model],
+            "model": model,
             "object": item["object"],
         }
         if kind == "circle":
@@ -118,6 +119,24 @@ def _point_distance(p, cand):
         r = cand["radius"]
         near = [c[0] + r, c[1]] if d == 0 else [c[0] + (p[0] - c[0]) * r / d, c[1] + (p[1] - c[1]) * r / d]
     return math.hypot(p[0] - near[0], p[1] - near[1]), near
+
+
+def _model_distance(point, cand):
+    """目标点到候选实体的模型三维距离（圆按圆心算），平局时用来区分前后重合的实体。"""
+    m = cand["model"]
+    if len(m) == 1:
+        return math.dist(point, m[0])
+    a, b = m
+    ab = [y - x for x, y in zip(a, b)]
+    n2 = sum(v * v for v in ab)
+    t = 0.0 if n2 == 0 else max(0.0, min(1.0, sum((p - x) * v for p, x, v in zip(point, a, ab)) / n2))
+    return math.dist(point, [x + t * v for x, v in zip(a, ab)])
+
+
+def _rank_key(entry):
+    # 图纸距离相差在 1e-6 mm 内算平局（正交视图里前后重合的边/顶点），再比模型三维距离。
+    d, cand = entry
+    return (round(d, 6), cand["model_distance"])
 
 
 def _fail(what, tolerance_mm, ranked):
@@ -152,7 +171,8 @@ def resolve_target(target, view_name, recipe, catalog, bounds, center, scale, to
         for cand in cands:
             if cand["type"] in kinds:
                 d, near = _point_distance(p, cand)
-                ranked.append((d, {**cand, "sheet_mm": near}))
+                ranked.append((d, {**cand, "sheet_mm": near,
+                                   "model_distance": _model_distance(target["pointMm"], cand)}))
         what = f"视图 {view_name} 里的模型点 {list(target['pointMm'])}"
         arrow = p
     else:
@@ -165,10 +185,14 @@ def resolve_target(target, view_name, recipe, catalog, bounds, center, scale, to
             c0, c1 = cand["points"]
             # 两端各对各的，正反向都认；偏差取两端中较大的。
             dev = min(max(math.dist(a, c0), math.dist(b, c1)), max(math.dist(a, c1), math.dist(b, c0)))
-            ranked.append((dev, {**cand, "sheet_mm": [(c0[0] + c1[0]) / 2, (c0[1] + c1[1]) / 2]}))
+            m0, m1 = cand["model"]
+            ends = [edge["startMm"], edge["endMm"]]
+            md = min(math.dist(ends[0], m0) + math.dist(ends[1], m1), math.dist(ends[0], m1) + math.dist(ends[1], m0))
+            ranked.append((dev, {**cand, "sheet_mm": [(c0[0] + c1[0]) / 2, (c0[1] + c1[1]) / 2],
+                                 "model_distance": md}))
         what = f"视图 {view_name} 里的模型边 {list(edge['startMm'])}→{list(edge['endMm'])}"
         arrow = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
-    ranked.sort(key=lambda r: r[0])
+    ranked.sort(key=_rank_key)
     if not ranked or ranked[0][0] > tol:
         _fail(what, tol, ranked)
     d, best = ranked[0]
@@ -178,6 +202,7 @@ def resolve_target(target, view_name, recipe, catalog, bounds, center, scale, to
         "sheet_mm": best["sheet_mm"],
         "distance_mm": d,
         "arrow_mm": arrow,
+        "model": best["model"],
         "object": best["object"],
     }
 
@@ -200,3 +225,76 @@ def summary(resolved):
         "sheet_mm": [round(v, 3) for v in resolved["sheet_mm"]],
         "distance_mm": round(resolved["distance_mm"], 3),
     }
+
+
+def projection_probe(view_name, recipe, bounds, center, scale):
+    """交叉核对用的探针：包围盒中心，加沿视图两个轴各偏一段的点。返回 (模型点, 本模块算的图纸点)。"""
+    frame = view_frame(view_name, recipe)
+    mid = [(bmin + bmax) / 2 for bmin, bmax in zip(*bounds)]
+    points = [mid]
+    for axis, _sign in frame["axes"]:
+        p = list(mid)
+        p[axis] += max((bounds[1][axis] - bounds[0][axis]) / 2, 1.0)
+        points.append(p)
+    return points, [project_point(frame["axes"], p, bounds, center, scale) for p in points]
+
+
+def compare_probe(view_name, ours, theirs, tolerance_mm):
+    """比较两组图纸点的相对位移（不依赖视图原点）；偏差超过容差就报错。
+
+    ours 是 projection_probe 的结果，theirs 是 ModelToViewTransform 给出的同一批点（mm）。
+    核对的是投影轴、符号和比例；视图定位（Position 与包围盒中心的对应）由后面的投影检查把关。
+    """
+    for i in range(1, len(ours)):
+        want = [ours[i][k] - ours[0][k] for k in (0, 1)]
+        got = [theirs[i][k] - theirs[0][k] for k in (0, 1)]
+        if max(abs(a - b) for a, b in zip(want, got)) > tolerance_mm:
+            raise ValueError(
+                f"视图 {view_name} 的模型坐标投影与 ModelToViewTransform 不一致："
+                f"按配方推出的位移 {[round(v, 3) for v in want]} mm，"
+                f"SolidWorks 给出 {[round(v, 3) for v in got]} mm（轴向、翻转或比例的假设不成立）"
+            )
+
+
+def default_transform_points(sw, view, points_mm):
+    """用 IView.ModelToViewTransform 把模型点（mm）变到视图空间，返回 [[u, v], ...]（mm）。
+    真机待验证：视图空间是否是带比例的图纸米制坐标；CreatePoint / MultiplyTransform 的调用方式。"""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    from .sw_connect import get_com_member as get
+
+    utility = get(sw, "GetMathUtility")
+    transform = get(view, "ModelToViewTransform")
+    out = []
+    for p in points_mm:
+        point = get(utility, "CreatePoint", VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [v / 1000 for v in p]))
+        data = list(get(get(point, "MultiplyTransform", transform), "ArrayData"))
+        out.append([data[0] * 1000, data[1] * 1000])
+    return out
+
+
+def make_crosscheck(recipe, bounds, transform_points, tolerance_mm=None):
+    """生成按视图只核对一次的交叉核对函数 check(view, view_name)；check.report 记录结果。
+
+    transform_points(view, 模型点列表mm) → 图纸点列表（mm），可注入。调用本身失败（接口不可用）
+    记为 skipped 并继续；算出来对不上才报错。
+    """
+    tol = DEFAULT_TOLERANCE_MM if tolerance_mm is None else tolerance_mm
+    report = {}
+
+    def check(view, view_name):
+        if view_name in report:
+            return
+        center, scale = read_view_values(view)
+        points, ours = projection_probe(view_name, recipe, bounds, center, scale)
+        try:
+            theirs = transform_points(view, points)
+        except Exception as exc:  # noqa: BLE001 - COM 边界：接口不可用不应挡住出图
+            report[view_name] = f"skipped: {exc}"
+            return
+        compare_probe(view_name, ours, theirs, tol)
+        report[view_name] = "ok"
+
+    check.report = report
+    return check
