@@ -624,3 +624,13 @@ def test_pack_and_go_passes_connected_sw_to_comtypes_fallback(tmp_path, monkeypa
     sw_delivery.pack_and_go(model, tmp_path / "package", sw=sw)
 
     assert seen["sw"] is sw
+
+
+def test_pack_parent_pid_blocks_non_positive_connected_pid():
+    """@brief 已连接实例返回 PID<=0 时拦截，不当作有效身份。"""
+    sw = SimpleNamespace(GetProcessID=lambda: 0, RevisionNumber=lambda: "34.1.0")
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery._pack_parent_pid(sw)
+
+    assert error.value.code == "SW_PROCESS_STATE_UNAVAILABLE"
