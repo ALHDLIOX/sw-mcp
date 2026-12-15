@@ -325,3 +325,41 @@ def test_timeout_counts_from_queue_time():
     assert budget.should_run("a") is True
     clock.now = 250.0
     assert budget.should_run("b") is False and budget.stop_reason == "timeout"
+
+
+def test_user_views_degraded_report_matches_exported(guarded, slow):
+    """用户自己传 views 又降级：degraded 的 views / views_dropped 与实际导出一致，进度分母按用户视角算。"""
+    model = FakeModel(body_count=budget_mod.LARGE_BODY_THRESHOLD + 1)
+    seen = []
+    budget = ReviewBudget(clock=slow.clock, progress=lambda d, t, s: seen.append((d, t)))
+    out = guarded(model, views=["trimetric", "back"], budget=budget)
+    exported = [c[1] for c in slow.calls if c[0] == "preview"]
+    degraded = out["report"]["degraded"]
+    assert exported == ["trimetric"]
+    assert degraded["views"] == exported
+    assert degraded["views_dropped"] == ["back"]
+    assert all(done <= total for done, total in seen)
+
+
+def test_user_size_smaller_than_degraded_is_reported_as_is(guarded, slow):
+    model = FakeModel(body_count=budget_mod.LARGE_BODY_THRESHOLD + 1)
+    out = guarded(model, views=["front"], image_width=600, image_height=400)
+    assert out["report"]["degraded"]["preview_size"] == [600, 400]
+    assert [c[2:] for c in slow.calls if c[0] == "preview"] == [(600, 400)]
+
+
+def test_queued_past_budget_returns_not_run(review, slow, monkeypatch):
+    monkeypatch.setattr(server, "_automation_loaded", True)
+    monkeypatch.setattr(server, "_coinitialize", lambda: None)
+    monkeypatch.setattr(server, "_active_model_required", lambda: (None, FakeModel()), raising=False)
+    touched = []
+    monkeypatch.setattr(server.sw_review_views, "run_review_with_state_guard",
+                        lambda *a, **k: touched.append(1))
+    params = server.SolidWorksReviewInput(output_dir=str(slow.out), timeout_s=5)
+    server._tool_context.queued_at = server.time.monotonic() - 10  # 已排队 10 秒
+    try:
+        payload = json.loads(server.solidworks_review_active(params))
+    finally:
+        server._tool_context.queued_at = None
+    assert payload["status"] == "not_run" and payload["reason"] == "queued_past_budget"
+    assert "partial" not in payload and touched == []

@@ -102,6 +102,14 @@ class ReviewBudget:
             except Exception:
                 pass
 
+    def expired(self):
+        """预算是否已用完（含已被取消）；不记录步骤，用来在动现场之前先判断。"""
+        if self.stop_reason is not None:
+            return True
+        if self._cancelled is not None and self._cancelled():
+            return True
+        return self._deadline is not None and self._clock() >= self._deadline
+
     @property
     def partial(self):
         return bool(self.skipped)

@@ -944,7 +944,7 @@ def collect_geometry_measurements(model):
 
 
 def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None,
-                        preview_saver=None, budget=None, restore=None):
+                        preview_saver=None, budget=None, restore=None, preview_size=None):
     """
     生成结构化审查报告数据。
 
@@ -958,6 +958,7 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
             默认的预览导出，并且不再预先缩放到适合窗口（缩放方式由它决定）；saver 应在每张图之前问 budget，
             大件降级时才会带 views / size（降级后的上限，saver 取自己请求的视角与之交集、分辨率取较小值）
         budget: 可选 ReviewBudget；每一步之前检查到时/取消，跳过的步骤写进 skipped_steps，报告带 partial
+        preview_size: 请求的预览分辨率 (宽, 高)，默认 1600x1000；降级只会往小调
         restore: 可选无参回调，所有步骤结束（含被跳过、出错）后一定调用，用于恢复视图、显隐、偏好
 
     返回:
@@ -968,7 +969,7 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
 
     views = tuple(views or ("isometric", "front", "top", "right"))
     entity_count, entity_kind = count_review_entities(model)
-    views, size, degraded = plan_degradation(entity_count, entity_kind, views)
+    views, size, degraded = plan_degradation(entity_count, entity_kind, views, preview_size or DEFAULT_PREVIEW_SIZE)
     if budget is None:
         budget = ReviewBudget()
     budget.plan(["rebuild", *[f"preview:{v}" for v in views], "summary", "geometry", "type_specific"])
@@ -1315,7 +1316,7 @@ def write_markdown_summary(report, output_path):
 
 
 def run_review(model, output_dir, basename="review", views=None, expected_outputs=None, preview_saver=None,
-               budget=None, restore=None):
+               budget=None, restore=None, preview_size=None):
     """
     一站式运行自审查并写入 `review_report.json`。
 
@@ -1334,6 +1335,7 @@ def run_review(model, output_dir, basename="review", views=None, expected_output
         preview_saver=preview_saver,
         budget=budget,
         restore=restore,
+        preview_size=preview_size,
     )
     report_path = write_review_report(report, output_dir / f"{basename}_review_report.json")
     summary_path = write_markdown_summary(report, output_dir / f"{basename}_review_summary.md")

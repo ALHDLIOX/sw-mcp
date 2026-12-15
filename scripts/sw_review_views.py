@@ -415,6 +415,11 @@ def run_review_with_state_guard(
             hidden = guard.hide_all_except({top_level_name(name) for name, _ in resolved})
         saver = make_preview_saver(views, targets, image_width, image_height, ops)
         extra = {"budget": budget} if budget is not None else {}
+        if views:
+            # 按用户请求的视角判断降级，返回的 degraded 才和实际导出的一致，进度分母也对
+            extra["views"] = list(views)
+        if image_width or image_height:
+            extra["preview_size"] = (image_width or 1600, image_height or 1000)
         report, report_path = run_review(model, output_dir, basename=basename, preview_saver=saver, **extra)
     except Exception as exc:
         restore = guard.restore()

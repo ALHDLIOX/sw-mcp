@@ -4552,6 +4552,18 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
             log=lambda message: print(f"[solidworks_review_active] {message}", file=sys.stderr, flush=True),
             started_at=getattr(_tool_context, "queued_at", None),
         )
+        if budget.expired():
+            # 排队等锁就用完了时限：什么都没截，别让调用方以为截过了；也省掉隐藏、恢复组件的白忙
+            waited = round(time.monotonic() - getattr(_tool_context, "queued_at", time.monotonic()), 1)
+            return {
+                "status": "not_run",
+                "reason": "queued_past_budget",
+                "message": f"排队等 SolidWorks 就用掉了 {waited} 秒，超过 timeout_s={params.timeout_s:g}（或请求已取消），"
+                           "没有执行任何审查步骤，也没有截图。加大 timeout_s，或等前一个操作结束后再调。",
+                "waited_s": waited,
+                "timeout_s": params.timeout_s,
+                "output_dir": output_dir,
+            }
         # 视角、显隐、偏好由 ReviewStateGuard 包在 run_review 外面恢复：到时或取消时 run_review 照常返回，
         # 恢复照做；预算和降级通过 run_review 的 budget 参数透传给 preview_saver。
         outcome = sw_review_views.run_review_with_state_guard(
