@@ -2,10 +2,10 @@
 
 这些工具使用本机 SOLIDWORKS PIA，不执行调用方代码。每次操作都要求保存的目标文档完整路径和宿主 MCP 选定的 PID；通过宿主操作锁串行化。不运行新的 SOLIDWORKS 实例。原生子进程优先使用 PID 命名的 ROT 条目；对于只注册标准活动对象的 2026 实例，回退后仍必须核对相同 PID，拒绝连接其他实例。
 
-- `solidworks_inspect_native_geometry`：读取实体名称、体积、包围盒和组件变换。
+- `solidworks_inspect_native_geometry`：读取实体名称、体积、包围盒和组件变换。实体超过 30 个且未指定分页参数时只返回汇总；`summary_only`、`max_bodies`、`offset`、`name_filter` 控制汇总、分页和名称筛选，返回 `total_bodies`、`returned`、`next_offset`；分页结果不含 features 明细，只给 `feature_count`。
 - `solidworks_build_round_sweeps`：在空的已保存零件中建立圆截面原生扫描。路径是 2 点直线或 3–6 点 Bezier；JSON 数值经验证后转换为方程，不接受任意表达式。可建立独立矩形拉伸。先 `dry_run=true`。要求毫米单位，检查路径实测长度、矩形包围盒和重建。不会自动保存。
 - `solidworks_import_step_part`：导入到新的多实体 SLDPRT；恢复全局导入选项，拒绝覆盖，返回每个实体供审查。原始目标文档不保存。
-- `solidworks_replace_component_preserving_transform`：只支持唯一的固定实例；保持变换和其他组件引用，不保存。
+- `solidworks_replace_component_preserving_transform`：只支持固定组件，保持变换和其他组件引用，不保存。组件名取全部层级（可写 `SUB-1/X-1`）；被替换实例按变换最近距离与新实例配对（对不上报 `PAIRING_FAILED`），其余组件按路径加变换核对，实例名变了（`X-1` → `X_v3-1`）也能通过，返回 `replaced` 新旧名对照。源零件有多个实例时默认报 `MULTIPLE_INSTANCES`（写明实例数）；`all_instances=true` 替换全部实例，逐个回读变换，有偏差逐个设回再核对。失败返回 `error_code` 加简短 `message`，堆栈只写日志。
 - `solidworks_exclude_reviewed_bodies`：按已审查的精确实体名称建立 DeleteBody 特征，保留原始导入历史，不保存。
 
 ## 规格

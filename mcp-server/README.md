@@ -2,7 +2,7 @@
 
 ### Reusable drawing recipes
 
-`solidworks_generate_drawing_from_recipe` accepts `recipe_path`, `output_dir`, optional `source_model` and `version`. It uses the same validated runner as `python scripts/draw_from_recipe.py`: native associative dimensions, four standard views, a simple six-field A3 title block, save/reopen checks, PDF and PNG. Existing output files are protected. Start with `examples/peek_bracket_drawing.json`; see [the recipe workflow](../subskills/solidworks-engineering-drawing/references/recipe-workflow.md). The legacy `solidworks_generate_drawing` DrawingSpec contract is unchanged.
+`solidworks_generate_drawing_from_recipe` accepts `recipe_path`, `output_dir`, optional `source_model` and `version`. It uses the same validated runner as `python scripts/draw_from_recipe.py`: native associative dimensions, four standard views, optional `section_views` (cut line in model mm, projected onto the parent view), leader notes and dimensions that pick model points or edges by model coordinates (projection-checked; horizontal, vertical, aligned), a simple six-field A3 title block, save/reopen checks, PDF and PNG. Existing output files are protected. Start with `examples/peek_bracket_drawing.json`; see [the recipe workflow](../subskills/solidworks-engineering-drawing/references/recipe-workflow.md). The legacy `solidworks_generate_drawing` DrawingSpec contract is unchanged.
 
 本目录提供一个本地 MCP Server，同时暴露无 CAD 开放格式工具和 SolidWorks COM 白名单工具。MCP 与 CAD Studio、Skill、CLI 共用能力清单和数据协议。
 
@@ -36,7 +36,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，83 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，84 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -49,7 +49,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 83 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 84 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -70,6 +70,8 @@ python mcp-server\server.py
 ### 重启 SolidWorks
 
 `solidworks_restart` 先读出已打开和未存盘的文档写进日志与返回值，再强杀 `SLDWORKS.exe`、重新启动（不删任何文件），轮询 `GetActiveObject` 直到注册，默认等 120 秒（入参 `start_timeout_seconds` 或 `SW_MCP_RESTART_TIMEOUT`）。必须传 `confirm=true`；有未存盘文档、读不出是否未存盘的文档、或有进程但读不到文档列表（COM 不可达，无法确认有没有未存盘修改）时，没传 `force=true` 一律拒绝。手动重启只处理和服务同会话的 `SLDWORKS.exe`，别的会话里的实例在返回的 `untouched_pids` 里列出、不会被碰；文档清单只覆盖 ROT 里的那一个实例，同会话还有其它实例时，它们按“读不到”处理，同样需要 `force=true`。
+
+**锁被占时的抢占重启（#69）**：别的工具卡在模态框或 COM 调用里、一直占着 SW 操作锁时，`solidworks_restart(confirm=true, force=true)` 先等锁 `lock_timeout_seconds`（默认 `SW_MCP_RESTART_LOCK_TIMEOUT` 或 60 秒，给正在保存/导出的操作留时间），仍拿不到才抢占。持锁的是冷启动或另一次重启时**不抢占**（`SW_RESTART_PREEMPT_REFUSED`）；持锁工具不是只读类（按 `policy.py` 分级为 READ，`solidworks_connect`、`solidworks_review_active`、`solidworks_review_drawing` 除外——后两者只写预览图和报告，不保存模型文档；写操作、未登记的新工具、工具名未知一律算写，因为可能正在保存/导出/改文档）也**不抢占**，返回 `SW_RESTART_HOLDER_IS_WRITE`、`holder_tool` 和 `holder`。杀进程前一刻会再核对持锁者的工具名和代次，换人了就放弃并返回 `SW_RESTART_HOLDER_CHANGED`，什么都不杀。抢占不拿锁，直接结束服务最近连过的那个 `SLDWORKS.exe`（只杀这个 PID；记不到或已退出时取唯一的同会话实例，返回 `target_source` 写明来源；同会话有多个分不清则拒绝 `SW_RESTART_PREEMPT_AMBIGUOUS`）。未存盘检查：文档清单必须读自目标 PID 的那个实例，读到别的实例按读不到处理；能读到且有未存盘（含状态读不出）时**即使有 `force` 也拒绝**；读不到（卡死）才凭 `force` 继续，返回 `unsaved_check: "unreadable"` 并写明“无法确认未存盘文档”（杀进程之后的失败返回同样带 `preempted` / `unsaved_check`）。结束进程后原持锁线程的 COM 调用会抛 RPC 错误并释放锁，抢占方最多等 `release_wait_seconds`（默认 30 秒）拿锁，**拿到锁才拉起**并附着新实例（没有进程可杀时也一样，避免和排队的请求各起一个）。等不到锁：持锁者没变返回 `SW_RESTART_HOLDER_STILL_RUNNING`（原请求线程仍未退出，不拉起；它若永远不退出只能重启 MCP 服务）；持锁者已换成排队请求（多半正在冷启动）返回 `SW_RESTART_HOLDER_CHANGED`。抢占后的冷启动窗口内再次抢占，如果窗口内起来了新实例，返回 `SW_RESTART_PREEMPT_IN_PROGRESS`，不杀它。不传 `force` 时锁被占仍返回 `SolidWorksBusyTimeout` 和 `holder`，行为不变。自动重启不受这把锁挡：它在 `solidworks_connect` / `health_check` 里持锁运行；但持锁操作卡在连接之后的 COM 调用里时，没有任何路径会触发自动重启，这种情况只能用上面的抢占。
 
 没有 SolidWorks 进程时，连接会和 `solidworks_restart` 一样按可执行文件启动并轮询 `GetActiveObject` 直到注册进 ROT（同一套超时 `SW_MCP_RESTART_TIMEOUT`、breakaway 和 `SW_MCP_RESTART_TASK`；ROT 之后的就绪等待只用同一期限剩下的时间），不再用 `Dispatch` 经 COM 激活拉起——那样的实例带 `-Embedding`、不在 ROT 里，其它进程、服务重启后的首次连接和 `solidworks_restart` 读文档清单都连不上（#61）。冷启动期间锁状态写“正在启动 SolidWorks，最长约 N 秒”，`solidworks_recover` 据此提示等待、不建议结束进程。已启动但超时仍不在 ROT 里报 `SW_LAUNCH_TIMEOUT`，进了 ROT 但没加载完报 `SW_START_TIMEOUT`，两者都不杀进程，稍后重试即可；启动任务失败报 `SW_RESTART_TASK_FAILED`，其它启动异常报 `SW_LAUNCH_FAILED`。启动前就失败、还没有任何进程的三种情况（找不到对应年份的 `SLDWORKS.exe`、路径含引号、服务所在 Job 不允许 breakaway）才退回 `Dispatch` 兜底，返回的 `launch_method` 为 `dispatch`、`warnings` 写明真实原因和该实例不在 ROT 里。请求了 `version` 时按年份找 exe（安装发现认不出年份的，读 exe 文件版本主号换算）；**设了 `SW_MCP_RESTART_TASK`（任务模式）时不支持 `version`**：任务启动的是任务里写死的 exe，版本不符会在附着后报 `SW_VERSION_MISMATCH` 或等满超时。实例进 ROT 后别的客户端可以附着上去；`SolidWorksSession` 和 `cad_doctor` 对自己拉起的实例，会话结束时没有文档就会关闭它，中途附着的客户端会随之断开。
 
@@ -156,7 +158,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-83 个工具全部可见。
+84 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -208,7 +210,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 83 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 84 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -338,7 +340,8 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_set_component_fixed` | 按组件名关键字固定或浮动装配体组件，返回回读的改前改后 `fixed` | 是 |
 | `solidworks_list_components` | 列出装配体组件的名称、路径、配置、压缩/隐藏/固定状态和位置（mm、3x3 旋转） | 否 |
 | `solidworks_get_selection` | 读活动文档当前选择（只读）：类型、所属组件、选择点（mm）、面/边几何、所属特征；平面给 `outward_normal`（已按 FaceInSurfaceSense 校正），圆柱/圆锥给 `internal`；从特征树里选的项没有有效选择点，返回 null；某项读失败时该项带 `error` | 否 |
-| `solidworks_set_component_state` | 按精确名字改组件显隐、压缩或位置（改位置时 Unfix → 设变换 → 回读核对 → 恢复 Fixed），返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
+| `solidworks_measure_clearance` | 量两组组件间最短距离（mm）和两端最近点（装配体坐标），说明落在哪两个组件/实体之间；可选 `poses`（≤500 个，4×4 或 rot3x3+平移）让 group_a 里的一个顶层组件逐个摆位姿批量测距，测完恢复原变换并回读（`restore`）；不保存，文档可能被标成已修改；底层先试 `ClosestDistance` 再试 `IMeasure`（真机待验证）；不给 poses 只读，给了按写操作审批 | 否 |
+| `solidworks_set_component_state` | 移动或旋转已有组件用这个工具：按精确名字改显隐、压缩或位置（绝对 `xyz_mm`，或在当前位置上平移的 `delta_mm`，二者不能同给）；固定组件按 `keep_fixed`（默认 true）自动 Unfix → 设变换并强制重建 → 回读核对 → 恢复 Fixed；位置没变（受配合约束）时报错并列出该组件的配合名；返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
 | `solidworks_save_document` | 保存或另存为活动文档 | 是 |
 | `solidworks_close_documents` | 按 `paths`（路径或文件名）只关指定文档并切回原活动文档；不给目标时只关活动文档，`close_all` 关全部；`save_changes` 先保存再关 | 是，可能丢弃未保存修改 |
 | `solidworks_add_coincident_mate` | 在两个组件的指定基准面/特征之间添加重合 Mate | 是 |

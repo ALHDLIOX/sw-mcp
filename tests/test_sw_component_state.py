@@ -650,3 +650,151 @@ def test_top_level_component_has_no_fixed_context_and_move_unchanged():
     out = cs.set_component_state(None, FakeAsm([comp]), ops, "SUB-1<1>", xyz_mm=[0, 220, 5])
     assert out["after"]["xyz_mm"] == pytest.approx([0, 220, 5])
     assert "fixed_context" not in out["after"]
+
+
+# ---- issue #78：delta_mm / keep_fixed ----
+
+def test_delta_moves_fixed_component_and_refixes():
+    comp = FakeComponent("A<1>", xyz_mm=(1, 2, 3), fixed=True)
+    ops, log = make_ops()
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", delta_mm=[0, 0, 5])
+    assert out["after"]["xyz_mm"] == pytest.approx([1, 2, 8])
+    assert out["before"]["xyz_mm"] == pytest.approx([1, 2, 3])
+    assert out["after"]["fixed"] is True and comp.fixed is True
+    assert out["fixed_handled"] is True
+    assert [e for e in log if e[0] == "fixed"] == [("fixed", False), ("fixed", True)]
+
+
+def test_delta_moves_floating_component():
+    comp = FakeComponent("A<1>", xyz_mm=(1, 2, 3))
+    ops, log = make_ops()
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", delta_mm=[5, 0, 0])
+    assert out["after"]["xyz_mm"] == pytest.approx([6, 2, 3])
+    assert out["fixed_handled"] is False
+    assert not [e for e in log if e[0] == "fixed"]
+
+
+def test_keep_fixed_false_leaves_floating():
+    comp = FakeComponent("A<1>", fixed=True)
+    ops, _ = make_ops()
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", delta_mm=[0, 0, 5], keep_fixed=False)
+    assert comp.fixed is False and out["after"]["fixed"] is False
+
+
+def test_delta_unchanged_readback_errors_with_mates():
+    comp = FakeComponent("A<1>", xyz_mm=(1, 2, 3), fixed=True)
+    log = []
+    ops, _ = make_ops(log=log)
+    ops.apply_transform = lambda c, t: log.append(("apply",))  # 配合约束：设了也不动
+    ops.list_mates = lambda c: ["重合1", "同心2"]
+    with pytest.raises(RuntimeError, match="回读不符.*重合1, 同心2"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", delta_mm=[0, 0, 5])
+    assert comp.fixed is True  # 失败后仍恢复固定
+
+
+def test_delta_with_xyz_or_nothing_rejected():
+    ops, _ = make_ops()
+    asm = FakeAsm([FakeComponent("A<1>")])
+    with pytest.raises(ValueError, match="不能同时"):
+        cs.set_component_state(None, asm, ops, "A<1>", xyz_mm=[0, 0, 0], delta_mm=[0, 0, 1])
+    with pytest.raises(ValueError, match="rot3x3"):
+        cs.set_component_state(None, asm, ops, "A<1>", hidden=True, rot3x3=IDENTITY)
+
+
+def test_delta_with_rotation_and_nested_rejected():
+    comp = FakeComponent("A<1>", xyz_mm=(1, 0, 0))
+    ops, _ = make_ops()
+    rot = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    out = cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", delta_mm=[0, 2, 0], rot3x3=rot)
+    assert out["after"]["rot3x3"] == rot and out["after"]["xyz_mm"] == pytest.approx([1, 2, 0])
+    nested = FakeAsm([FakeComponent("SUB-1/K-1<1>")])
+    with pytest.raises(RuntimeError, match="子装配体"):
+        cs.set_component_state(None, nested, ops, "SUB-1/K-1<1>", delta_mm=[0, 0, 1])
+
+
+def test_read_mate_names_best_effort():
+    class M:
+        Name = "重合1"
+
+    class C:
+        def GetMates(self):
+            return [M(), object()]
+
+    assert cs.read_mate_names(C()) == ["重合1", "(未命名配合)"]
+    assert cs.read_mate_names(object()) == []
+
+
+def test_input_model_rejects_delta_with_xyz():
+    import server  # noqa: PLC0415
+    with pytest.raises(ValueError, match="不能同时"):
+        server.SolidWorksSetComponentStateInput(component="A<1>", xyz_mm=[0, 0, 0], delta_mm=[0, 0, 1])
+    ok = server.SolidWorksSetComponentStateInput(component="A<1>", delta_mm=[0, 0, 5])
+    assert ok.keep_fixed is True
+
+
+def test_failed_move_restores_fixed_even_when_keep_fixed_false():
+    comp = FakeComponent("A<1>", fixed=True)
+    log = []
+    ops, _ = make_ops(log=log)
+    ops.apply_transform = lambda c, t: None
+    with pytest.raises(RuntimeError, match="回读不符"):
+        cs.set_component_state(None, FakeAsm([comp]), ops, "A<1>", delta_mm=[0, 0, 5], keep_fixed=False)
+    assert comp.fixed is True
+
+
+def test_read_mate_names_prefers_feature_name():
+    class Feat:
+        Name = "重合7"
+
+    class Mate:
+        def GetFeature(self):
+            return Feat()
+
+        def GetNameForSelection(self):
+            return "x"
+
+    class C:
+        def GetMates(self):
+            return [Mate()]
+
+    assert cs.read_mate_names(C()) == ["重合7"]
+
+
+def test_default_apply_transform_prefers_solve_and_reports_false():
+    ops = cs.ComponentOps()
+
+    class Solving:
+        def __init__(self, ok):
+            self.ok, self.got = ok, None
+
+        def SetTransformAndSolve2(self, t):
+            self.got = t
+            return self.ok
+
+    c = Solving(True)
+    ops.apply_transform(c, "T")
+    assert c.got == "T"
+    with pytest.raises(RuntimeError, match="SetTransformAndSolve2"):
+        ops.apply_transform(Solving(False), "T")
+
+    plain = FakeComponent("P<1>")
+    ops.apply_transform(plain, "T2")
+    assert plain.Transform2 == "T2"
+
+
+def test_default_rebuild_forces_then_falls_back():
+    ops = cs.ComponentOps()
+    calls = []
+
+    class Asm:
+        def ForceRebuild3(self, top):
+            calls.append(("force", top))
+
+    ops.rebuild(Asm())
+    assert calls == [("force", False)]
+
+    class Old:
+        def EditRebuild3(self):
+            calls.append("edit")
+    ops.rebuild(Old())
+    assert calls[-1] == "edit"

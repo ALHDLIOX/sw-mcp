@@ -196,6 +196,28 @@ def collect_mass_properties(model, density_kg_m3=None):
     return result
 
 
+def read_volume_mm3(model):
+    """
+    只读零件体积（mm³），读不到返回 None，不抛异常。
+
+    与 collect_mass_properties 同源（Extension.CreateMassProperty().Volume，单位 m³），
+    但只取体积、不读质量/惯量，也不改密度偏好，用于特征前后比对。
+    真机待验证：重建后立刻读体积是否已是新值。
+    """
+    try:
+        extension = get_com_member(model, "Extension")
+        mass_property = get_com_member(extension, "CreateMassProperty")
+        if mass_property is None:
+            return None
+        member = getattr(mass_property, "Volume")
+        volume_m3 = member() if callable(member) else member
+        if volume_m3 is None:
+            return None
+        return float(volume_m3) * (_MM_PER_M**3)
+    except Exception:
+        return None
+
+
 def _bounding_box_result(box=None, error=None):
     result = {
         "units": "mm",

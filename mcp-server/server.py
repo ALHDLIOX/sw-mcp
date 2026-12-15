@@ -62,11 +62,14 @@ from scripts.sw_preflight import missing_com_dependencies, solidworks_installed 
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
 from scripts import sw_selection  # noqa: E402
+from scripts import sw_clearance  # noqa: E402
 from scripts import sw_import_step  # noqa: E402
 from scripts import sw_documents  # noqa: E402
+from scripts import sw_output_summary  # noqa: E402
 from scripts import sw_feature_tree  # noqa: E402
 from scripts import sw_ref_plane  # noqa: E402
 from scripts import sw_review_views  # noqa: E402
+from scripts.sw_review_budget import ReviewBudget  # noqa: E402
 from scripts import sw_replace_body  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
 from document_identity import has_bound_document, verify_bound_document  # noqa: E402
@@ -182,8 +185,10 @@ def _load_automation_modules_locked() -> None:
         "filter_edges": edge_select.filter_edges,
         "select_edges": edge_select.select_edges,
         "describe_convexity": edge_select.describe_convexity,
+        "list_model_edges": edge_select.list_model_edges,
         "collect_mass_properties": measure.collect_mass_properties,
         "collect_bounding_box": measure.collect_bounding_box,
+        "read_volume_mm3": measure.read_volume_mm3,
         "inspect_interference": measure.inspect_interference,
         "load_design_spec": design_spec.load_design_spec,
         "validate_design_spec": design_spec.validate_design_spec,
@@ -339,6 +344,23 @@ def _stdout_to_stderr():
         proxy._local.depth -= 1
 
 
+def _report_progress(done: int, total: int, message: str) -> None:
+    """
+    从线程池里的同步工具向客户端发 MCP progress 通知（尽力而为，失败不影响工具）。
+
+    线程池调用带着请求的 contextvars，``mcp.get_context()`` 能取到当前请求；通知是协程，
+    用事件循环线程上登记的 loop 线程安全地投递。客户端没带 progressToken 时 report_progress 直接返回。
+    """
+    loop = getattr(_tool_context, "loop", None)
+    if loop is None:
+        return
+    try:
+        ctx = mcp.get_context()
+        asyncio.run_coroutine_threadsafe(ctx.report_progress(done, total, message), loop)
+    except Exception:
+        pass
+
+
 def _offload_to_pool(fn, tool_name: str):
     """把同步工具函数包成 async：主体在专用线程池里执行，事件循环不被占用。
 
@@ -350,10 +372,12 @@ def _offload_to_pool(fn, tool_name: str):
     async def wrapper(*args, **kwargs):
         cancelled = threading.Event()
         queued_at = time.monotonic()
+        loop = asyncio.get_running_loop()
 
         def call():
             _tool_context.name = tool_name
             _tool_context.cancelled = cancelled
+            _tool_context.loop = loop
             _tool_context.queued_at = queued_at
             try:
                 with _stdout_to_stderr():
@@ -361,6 +385,7 @@ def _offload_to_pool(fn, tool_name: str):
             finally:
                 _tool_context.name = None
                 _tool_context.cancelled = None
+                _tool_context.loop = None
                 _tool_context.queued_at = None
 
         context = contextvars.copy_context()
@@ -423,6 +448,7 @@ _lock_state: Dict[str, Any] = {
     "thread": None,
     "operation": None,
     "tool": None,  # 持锁的工具名（线程池包装登记），operation 没写时用它说明“谁占着”
+    "review_clean_paths": None,  # review_active 开始前干净的已打开文档路径，抢占时区分“重建标脏”和用户修改
 }
 
 
@@ -505,6 +531,15 @@ class SolidWorksRestartInput(BaseInput):
         default=None, gt=0.0, le=600.0,
         description="Seconds to wait for the new instance to register with COM; default SW_MCP_RESTART_TIMEOUT or 120.",
     )
+    lock_timeout_seconds: Optional[float] = Field(
+        default=None, ge=0.0, le=600.0,
+        description="Seconds to wait for the SolidWorks lock. With force=true the default is SW_MCP_RESTART_LOCK_TIMEOUT or 60; "
+                    "if the lock is still held, SLDWORKS.exe is killed without it (preempt). Without force the default is the normal lock timeout.",
+    )
+    release_wait_seconds: float = Field(
+        default=30.0, ge=1.0, le=300.0,
+        description="Preempt only: seconds to wait for the stuck request to release the lock after the kill, before reporting it still running.",
+    )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -516,6 +551,7 @@ class SolidWorksApiLookupInput(BaseInput):
     task: Optional[str] = Field(default=None, min_length=1, max_length=10000, description="Natural-language task, processed locally to identify API candidates.")
     version: Optional[int] = Field(default=None, ge=2010, le=2035, description="Target SolidWorks year; otherwise identify the current instance or unique installation.")
     process_id: Optional[int] = Field(default=None, gt=0, description="Optional target running SolidWorks process ID.")
+    name_filter: Optional[str] = Field(default=None, min_length=1, max_length=128, description="Only with interface (no member): keep members whose name contains this text.")
     offline: bool = Field(default=False, strict=True, description="Do not access the network; local help and previously retrieved document cache may still be used.")
     parallel_fallback: bool = Field(default=True, strict=True, description="Use anonymous Parallel MCP when direct retrieval fails and no cached document is available.")
     auto_install: bool = Field(default=True, strict=True, description="Automatically install missing lookup dependencies and recover verified local API Help when online.")
@@ -523,8 +559,10 @@ class SolidWorksApiLookupInput(BaseInput):
 
     @model_validator(mode="after")
     def validate_lookup_request(self):
-        if bool(self.task) == bool(self.interface or self.member) or (not self.task and not (self.interface and self.member)):
-            raise ValueError("Provide either task, or both interface and member.")
+        if bool(self.task) == bool(self.interface or self.member) or (not self.task and not self.interface):
+            raise ValueError("Provide either task, or interface (optionally with member).")
+        if self.name_filter and not (self.interface and not self.member):
+            raise ValueError("name_filter only applies when interface is given without member.")
         return self
 
 
@@ -877,6 +915,11 @@ class SolidWorksSketchOnPlaneInput(BaseInput):
         description="Fully define the sketch and return its driving dimension names for later in-place edits.",
     )
     feature_name: Optional[str] = Field(default=None, max_length=120)
+    fail_on_no_volume_change: bool = Field(
+        default=False,
+        description="Boss only: when the part volume does not grow (the boss sits entirely inside existing "
+                    "material), return an error and delete the new feature instead of returning a warning.",
+    )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -893,6 +936,11 @@ class SolidWorksExtrudeSketchInput(BaseInput):
         default="",
         max_length=512,
         description="Optional component name or path inside the active assembly.",
+    )
+    fail_on_no_volume_change: bool = Field(
+        default=False,
+        description="Boss only: when the part volume does not grow (the boss sits entirely inside existing "
+                    "material), return an error and delete the new feature instead of returning a warning.",
     )
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
@@ -979,7 +1027,27 @@ class SolidWorksEdgeInspectionInput(BaseInput):
     diameter_tolerance_mm: float = Field(default=0.05, ge=0.0, le=10.0)
     min_length_mm: Optional[float] = Field(default=None, gt=0.0)
     max_length_mm: Optional[float] = Field(default=None, gt=0.0)
-    limit: int = Field(default=100, ge=1, le=2000, description="Maximum edges to return.")
+    limit: int = Field(default=100, ge=1, le=2000, description="Maximum edges to return per page.")
+    offset: int = Field(default=0, ge=0, description="Skip this many matched edges (pagination; use next_offset).")
+    scan_from: int = Field(
+        default=0, ge=0,
+        description="Start scanning at this edge index (use next_scan_from after a partial result, with offset=0).",
+    )
+    bbox_filter: Optional[List[float]] = Field(
+        default=None, min_length=6, max_length=6,
+        description="Model-space box in mm [xmin,ymin,zmin,xmax,ymax,zmax]; keep edges whose bounding box intersects it (long edges and arcs passing through count).",
+    )
+    face_filter: Optional[Literal["planar", "cylindrical", "conical", "spherical", "toroidal"]] = Field(
+        default=None, description="Keep only edges adjacent to a face of this surface type.",
+    )
+    timeout_s: float = Field(
+        default=240.0, gt=0.0, le=3600.0,
+        description="Server-side scan budget in seconds; on expiry return the part scanned so far with partial=true.",
+    )
+    max_unfiltered_edges: int = Field(
+        default=1000, ge=1,
+        description="With no filter and more edges than this, return only a summary instead of describing every edge.",
+    )
     include_convexity: bool = Field(
         default=True, description="Compute convex/concave for each edge. Costs extra B-Rep reads."
     )
@@ -1010,6 +1078,12 @@ class SolidWorksInterferenceInput(BaseInput):
         default=False,
         description="Off by default: mating faces of bolted joints are coincident and would flood the report.",
     )
+    summary_only: Optional[bool] = Field(
+        default=None,
+        description="true=only count + top pairs by volume; false=item list; omitted=summary automatically when many pairs.")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size for the interference pair list.")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
+    name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of a component name/path in the pair.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1105,6 +1179,11 @@ class SolidWorksOpenDocumentInput(BaseInput):
 class SolidWorksListDocumentsInput(BaseInput):
     """Input for listing open documents."""
 
+    summary_only: Optional[bool] = Field(default=None, description="true=only counts and titles.")
+    detail: bool = Field(default=False, description="true=full fields per document (type, read_only, top_level, active...).")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size (default 50 once paging applies).")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
+    name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of title or path.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1196,7 +1275,11 @@ class SolidWorksListComponentsInput(BaseInput):
         description="Absolute path of an already-open assembly; omitted = active document (never activates).")
     name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of component name.")
     recursive: bool = Field(default=False, description="Include components inside sub-assemblies.")
-    limit: int = Field(default=200, ge=1, le=2000, description="Max components returned; extra marks truncated=true.")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size (default 200 when listing details); extra marks truncated=true.")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
+    summary_only: Optional[bool] = Field(
+        default=None,
+        description="true=counts only (total, by file, hidden/suppressed); false=details; omitted=summary automatically when many components.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1217,6 +1300,12 @@ class SolidWorksSetComponentStateInput(BaseInput):
     hidden: Optional[bool] = Field(default=None, description="True=hide, False=show.")
     suppressed: Optional[bool] = Field(default=None, description="True=suppress, False=resolve.")
     xyz_mm: Optional[list[float]] = Field(default=None, min_length=3, max_length=3, description="New translation in mm.")
+    delta_mm: Optional[list[float]] = Field(
+        default=None, min_length=3, max_length=3,
+        description="Translate by this offset (mm) from the current position. Mutually exclusive with xyz_mm; may be combined with rot3x3 (rotation = rot3x3 absolute about the component origin, translation = current + delta).")
+    keep_fixed: bool = Field(
+        default=True,
+        description="Fixed component: unfix, move, then fix again (True, default). False leaves it floating after the move.")
     rot3x3: Optional[list[float]] = Field(
         default=None, min_length=9, max_length=9,
         description="Same convention as list_components rot3x3 (SolidWorks ArrayData[0:9], row i = component axis i in assembly coords; transpose of the usual column-vector R). Omitted = keep current. Read back with 1e-6 tolerance, give exact values.")
@@ -1224,10 +1313,50 @@ class SolidWorksSetComponentStateInput(BaseInput):
 
     @model_validator(mode="after")
     def _need_a_change(self):
-        if self.hidden is None and self.suppressed is None and self.xyz_mm is None:
-            raise ValueError("hidden / suppressed / xyz_mm 至少给一个。")
-        if self.rot3x3 is not None and self.xyz_mm is None:
-            raise ValueError("rot3x3 需要同时给 xyz_mm。")
+        if self.delta_mm is not None and self.xyz_mm is not None:
+            raise ValueError("delta_mm 与 xyz_mm 不能同时给。")
+        if (self.hidden is None and self.suppressed is None
+                and self.xyz_mm is None and self.delta_mm is None):
+            raise ValueError("hidden / suppressed / xyz_mm / delta_mm 至少给一个。")
+        if self.rot3x3 is not None and self.xyz_mm is None and self.delta_mm is None:
+            raise ValueError("rot3x3 需要同时给 xyz_mm 或 delta_mm。")
+        return self
+
+
+class SolidWorksClearancePose(BaseModel):
+    """One pose of the moved component: either matrix4x4, or xyz_mm with optional rot3x3."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    xyz_mm: Optional[list[float]] = Field(default=None, min_length=3, max_length=3, description="Component origin in assembly coords, mm.")
+    rot3x3: Optional[list[float]] = Field(
+        default=None, min_length=9, max_length=9,
+        description="Same convention as solidworks_add_component rot3x3 (row i = component axis i in assembly coords). Omitted = keep the current rotation. Give exact values (orthogonal within 1e-6).")
+    matrix4x4: Optional[list[list[float]]] = Field(
+        default=None, min_length=4, max_length=4,
+        description="Alternative to xyz_mm/rot3x3: usual column-vector 4x4 [R | t; 0 0 0 1], t in mm. Converted to the SolidWorks row convention internally.")
+
+
+class SolidWorksMeasureClearanceInput(BaseInput):
+    """Input for the shortest distance between two groups of assembly components."""
+
+    group_a: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names (as in list_components), group A.")
+    group_b: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names, group B. Must not share components with group A.")
+    bodies_a: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: only measure group A bodies with these names (default all solid bodies).")
+    bodies_b: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: same for group B.")
+    pose_component: Optional[str] = Field(default=None, max_length=512, description="With poses: the TOP-LEVEL component (one of group_a) to move. Nested sub-assembly components are rejected.")
+    poses: Optional[list[SolidWorksClearancePose]] = Field(
+        default=None, min_length=1, max_length=500,
+        description="Optional batch: set pose_component to each pose in turn and measure. The original transform is restored afterwards (read back). The document is never saved but may be marked modified.")
+    assembly_path: Optional[str] = Field(
+        default=None, max_length=1024,
+        description="Absolute path of an already-open assembly; omitted = active document (never activates).")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def _pose_pair(self):
+        if bool(self.poses) != bool(self.pose_component):
+            raise ValueError("poses 与 pose_component 需要同时给。")
         return self
 
 
@@ -1422,6 +1551,11 @@ class SolidWorksReviewInput(BaseInput):
         description="Directory for BMP previews and JSON report. Default: <repo>/output/review/<timestamp>.",
     )
     basename: str = Field(default="mcp_review", min_length=1, max_length=80, description="Output filename prefix.")
+    timeout_s: float = Field(
+        default=240.0, ge=1, le=3600,
+        description="Time budget in seconds, checked between steps. When exceeded, remaining steps are skipped "
+                    "and the partial result is returned with partial=true. Keep it below the MCP client idle timeout.",
+    )
     views: Optional[List[str]] = Field(
         default=None, min_length=1, max_length=12,
         description="Standard view names (front/back/left/right/top/bottom/isometric/trimetric/dimetric) "
@@ -1593,6 +1727,14 @@ class SolidWorksHoleInspectionInput(BaseInput):
     expected_holes: list[HoleExpectationInput] = Field(default_factory=list)
     position_tolerance_mm: float = Field(default=0.1, gt=0.0, le=10.0)
     diameter_tolerance_mm: float = Field(default=0.05, gt=0.0, le=10.0)
+    summary_only: Optional[bool] = Field(
+        default=None,
+        description="true=hole counts by diameter only; false=full measurements; omitted=summary automatically when many holes.")
+    detail: bool = Field(default=False, description="true=full measurements, also when expected_holes fail.")
+    section: Literal["holes", "hole_groups", "slot_arc_candidates", "cylindrical_faces"] = Field(
+        default="holes", description="Which list limit/offset pages through.")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size for the chosen section.")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1831,6 +1973,79 @@ def _active_edit_model(component_ref=""):
     return sw, component_model, "component"
 
 
+def _safe_volume_mm3(model):
+    """读零件体积（mm³），读不到返回 None；读取函数异常也不外抛。"""
+    try:
+        return read_volume_mm3(model)
+    except Exception:
+        return None
+
+
+def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_change):
+    """凸台建好后核对体积是否增加（issue #52）。
+
+    返回 (fields, error_payload)：fields 并入正常返回；error_payload 非 None 表示
+    fail_on_no_change 触发，已尝试删除刚建的特征，调用方直接返回它。
+    理论增量已知时阈值取其 1%，未知时只认“几乎没变”（< 1e-3 mm³）。
+    """
+    after = _safe_volume_mm3(model)
+    if volume_before is None or after is None:
+        return {"volume_check": "unavailable"}, None
+    delta = after - volume_before
+    threshold = 0.01 * theory_mm3 if theory_mm3 else max(1e-3, 1e-9 * volume_before)
+    fields = {"volume_check": "ok", "volume_delta_mm3": round(delta, 6)}
+    if theory_mm3:
+        fields["expected_volume_mm3"] = round(theory_mm3, 6)
+    if delta >= threshold:
+        return fields, None
+    hint = "凸台可能整个落在已有材料里，换 direction 或 reverse。"
+    fields["volume_check"] = "no_change"
+    name = str(get_com_member(feature, "Name") or "")
+    if not fail_on_no_change:
+        fields["status"] = "warning"
+        fields["warnings"] = [hint]
+        return fields, None
+    deleted, delete_error = False, None
+    try:
+        # delete_feature 删失败时不抛异常而是返回 success=False，按实际结果报
+        result = delete_feature(model, name, allow_sketch=False)
+        deleted = bool((result or {}).get("success"))
+        if not deleted:
+            delete_error = str((result or {}).get("message") or (result or {}).get("error") or result)
+    except Exception as error:
+        delete_error = str(error)
+    err = {
+        "status": "error",
+        "feature_created": not deleted,
+        "feature_name": name,
+        "feature_deleted": deleted,
+        "message": hint + (
+            " 已删除刚建的特征，草图保留，可换 direction 后用 solidworks_extrude_sketch 重建。" if deleted
+            else f" 删除特征失败，凸台仍在特征树里，请手动 solidworks_delete_feature。"),
+        **({"errors": [f"删除特征 {name} 失败: {delete_error}"]} if not deleted else {}),
+        **{k: v for k, v in fields.items() if k != "status"},
+    }
+    return fields, err
+
+
+def _boss_theory_volume_mm3(params, sketch_xy):
+    """凸台理论体积增量（mm³）；形状无法精确算时返回 None。"""
+    d = params.depth_mm
+    if params.shape == "circle":
+        return math.pi * params.radius_mm ** 2 * d
+    if params.shape == "rectangle":
+        return params.width_mm * params.height_mm * d
+    if params.shape == "corner_rectangle":
+        (x1, y1), (x2, y2) = sketch_xy[0], sketch_xy[1]
+        return abs(x2 - x1) * abs(y2 - y1) * 1e6 * d  # 草图坐标是米
+    if params.shape == "slot":
+        (x1, y1), (x2, y2) = sketch_xy[0], sketch_xy[1]
+        length = math.hypot(x2 - x1, y2 - y1) * 1000.0
+        r = params.radius_mm
+        return (2 * r * length + math.pi * r * r) * d
+    return None
+
+
 def _model_summary(model) -> Dict[str, Any]:
     """Return a compact active document summary."""
     return {
@@ -2016,12 +2231,13 @@ def _acquire_sw_lock(timeout_seconds: float) -> bool:
         "thread": threading.current_thread().name,
         "operation": None,
         "tool": getattr(_tool_context, "name", None),
+        "review_clean_paths": None,
     })
     return True
 
 
 def _release_sw_lock() -> None:
-    _lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
+    _lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None, "review_clean_paths": None})
     _sw_lock.release()
 
 
@@ -2053,7 +2269,7 @@ def _run_unlocked(operation, response_format: ResponseFormat, load_automation: b
 
 
 def _run_locked(operation, response_format: ResponseFormat, load_automation: bool = True,
-                timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS):
+                timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS, on_busy=None):
     """
     Run one SolidWorks COM operation under the global lock.
 
@@ -2074,6 +2290,11 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
     # 剩余时间用完时仍非阻塞试一次：锁正好空着就不该报超时。
     if not _acquire_sw_lock(max(remaining, 0.0)):
         holder = dict(_lock_state)
+        if on_busy is not None:  # 调用方愿意在锁被占时另走一条路（solidworks_restart 的抢占）
+            try:
+                return _finish_payload(on_busy(holder), response_format)
+            except Exception as exc:
+                return _tool_error(exc, response_format)
         payload = {
             "status": "error",
             "error_type": "SolidWorksBusyTimeout",
@@ -2598,7 +2819,7 @@ def solidworks_connect(params: SolidWorksConnectInput = SolidWorksConnectInput()
     },
 )
 def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()) -> str:
-    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses without force=true when documents are unsaved or unreadable."""
+    """Force-kill SLDWORKS.exe, start a new instance and wait until it registers with COM; needs confirm=true, refuses without force=true when documents are unsaved or unreadable. With force=true and the SolidWorks lock held by a stuck request, kills the service's SLDWORKS.exe without the lock (refuses if unsaved documents are readable)."""
 
     def op():
         from scripts.sw_restart import restart_solidworks
@@ -2610,7 +2831,149 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
             _forget_restarted_instance()
         return result
 
-    return _run_locked(op, params.response_format, load_automation=False)
+    if not params.force:
+        timeout = DEFAULT_LOCK_TIMEOUT_SECONDS if params.lock_timeout_seconds is None else params.lock_timeout_seconds
+        return _run_locked(op, params.response_format, load_automation=False, timeout_seconds=timeout)
+    timeout = _restart_lock_timeout() if params.lock_timeout_seconds is None else params.lock_timeout_seconds
+    return _run_locked(op, params.response_format, load_automation=False, timeout_seconds=timeout,
+                       on_busy=lambda holder: _preempt_restart(params, holder))
+
+
+def _restart_lock_timeout() -> float:
+    """force 重启先等锁多久再抢占：SW_MCP_RESTART_LOCK_TIMEOUT，默认 60 秒（给正在保存/导出的操作留时间）。"""
+    try:
+        return max(0.0, float(os.environ.get("SW_MCP_RESTART_LOCK_TIMEOUT", "") or 60.0))
+    except ValueError:
+        return 60.0
+
+
+# 持锁工具只有明确是只读类才允许抢占（白名单，按 policy.py 的分级）；写操作一律不抢占：
+# 保存、导出、关闭并保存、改单位等都可能在写盘，被杀会留下残缺文件或丢掉正在写的内容。
+# solidworks_connect 在 policy 里算写（可能拉起实例），但没有冷启动标记的 connect 只是连接/探活，
+# 不写文档，卡在这里正是抢占要救的场景，所以单独放行；冷启动的 connect 由 LAUNCHING_PREFIX 挡住。
+# solidworks_review_active / solidworks_review_drawing 同样单独放行：policy 里算写，是因为会落盘预览 BMP 和报告，
+# 但代码路径（scripts/sw_review.py 的 run_review、drawing_review 的 review_drawing_artifacts 和
+# inspect_drawing_structure）没有对模型文档调 Save/Save3/SaveAs/CloseDoc，只做 ForceRebuild3、缩放、
+# 切视图、SaveBMP 和写 output 目录里的报告；review_drawing 以只读方式打开工程图。它们被杀不丢用户数据，
+# 又是长时间截图/重建里最容易卡死的操作，正是抢占要救的场景。
+_PREEMPT_EXTRA_ALLOWED_TOOLS = frozenset({"solidworks_connect", "solidworks_review_active", "solidworks_review_drawing"})
+
+
+def _holder_preemptable(tool: str) -> bool:
+    """持锁工具是否允许被抢占：只读类（policy 分级为 READ）或 solidworks_connect；工具名未知按写处理。"""
+    if not tool:
+        return False
+    if tool in _PREEMPT_EXTRA_ALLOWED_TOOLS:
+        return True
+    try:
+        from policy import Effect, classify
+    except ImportError:
+        from .policy import Effect, classify
+    return classify(tool)[0] is Effect.READ
+
+
+# 最近一次抢占：{"until": 单调时钟截止, "pids": 被杀的 PID}。冷启动窗口内，再次抢占不杀窗口内起来的新实例。
+_preempt_state: Dict[str, Any] = {"until": 0.0, "pids": []}
+
+
+def _preempt_refusal(holder: Dict[str, Any], params: "SolidWorksRestartInput") -> Optional[Dict[str, Any]]:
+    """不该抢占时返回 blocked 结果：持锁的是保存/导出类、冷启动或另一次重启，或刚抢占过且新实例还在冷启动窗口内。"""
+    operation = str(holder.get("operation") or "")
+    tool = str(holder.get("tool") or "")
+    if operation.startswith(LAUNCHING_PREFIX):
+        reason = f"持锁的是冷启动（{operation}），不要结束进程，等它启动完成"
+    elif operation.startswith("solidworks_restart"):
+        reason = "另一次重启正在进行，等它结束"
+    else:
+        reason = None
+    if reason:
+        return {"status": "blocked", "error_code": "SW_RESTART_PREEMPT_REFUSED", "restarted": False,
+                "message": f"锁被占用，不抢占：{reason}。", "holder": holder}
+    if not _holder_preemptable(tool):
+        return {"status": "blocked", "error_code": "SW_RESTART_HOLDER_IS_WRITE", "restarted": False,
+                "holder_tool": tool or None,
+                "message": (f"持锁的是 {tool or '未知操作'}，不是只读类工具，可能正在写盘（保存/导出/改文档），"
+                            "抢占会打断它，已拒绝。等它结束，或到 SolidWorks 里处理对话框后再试。"),
+                "holder": holder}
+    if time.monotonic() < float(_preempt_state["until"]):
+        killed = set(_preempt_state["pids"])
+        alive = _restart_platform().list_pids() or []
+        if any(pid not in killed for pid in alive):
+            return {"status": "blocked", "error_code": "SW_RESTART_PREEMPT_IN_PROGRESS", "restarted": False,
+                    "message": "上一次抢占重启后新实例仍在冷启动窗口内，不再结束它；等它启动完成，用 solidworks_recover 或 "
+                               "solidworks_list_documents 确认。", "holder": holder}
+    return None
+
+
+def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    锁被占时的抢占重启（#69）：不拿锁，直接结束服务连着的那个 SLDWORKS.exe。
+
+    先等满 lock_timeout（force 默认 60 秒）才会走到这里；持锁的是保存/导出/冷启动时不抢占（blocked）。
+    结束进程后持锁线程的 COM 调用会抛 RPC 错误并释放锁；这里最多等 release_wait_seconds，
+    拿到锁后在持锁状态下拉起并附着新实例；没有进程可杀时同样先拿锁再拉起，避免和排队的请求各起一个。
+    等不到锁：持锁者没变就说原请求仍未退出（只能等它退出或重启 MCP 服务），变了说明排队请求已接手冷启动。
+    抢占后在冷启动窗口内再次抢占不会杀掉窗口内起来的新实例。目标是服务最近连过的 PID
+    （scripts.sw_connect.last_connected_pid），没有就取唯一的同会话实例（返回里 target_source 写明）。
+    """
+    from scripts.sw_restart import restart_solidworks
+
+    refusal = _preempt_refusal(holder, params)
+    if refusal:
+        return refusal
+    held = {"value": False}
+
+    def before_kill(_pids):
+        """杀进程前一刻再核对：持锁者的工具名和代次没变，且仍是只读类；否则放弃（探活读文档可能已过去几秒）。"""
+        now_holder = dict(_lock_state)
+        if now_holder.get("acquired_at") != holder.get("acquired_at") or now_holder.get("tool") != holder.get("tool"):
+            return {"error_code": "SW_RESTART_HOLDER_CHANGED",
+                    "message": ("探活期间持锁的请求已经换了（原卡住的操作结束，排队的请求接手）；"
+                                "未结束进程，请稍后确认 SolidWorks 状态后再试。"),
+                    "holder": now_holder}
+        return None
+    window = float((params.start_timeout_seconds or 120) + 30 + params.release_wait_seconds)
+
+    def after_kill(killed):
+        if killed:
+            _preempt_state.update({"until": time.monotonic() + window, "pids": list(killed)})
+        if _acquire_sw_lock(params.release_wait_seconds):
+            held["value"] = True
+            _lock_state["operation"] = f"solidworks_restart（抢占后重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+            return None
+        now_holder = dict(_lock_state)
+        if now_holder.get("acquired_at") != holder.get("acquired_at"):
+            return {"error_code": "SW_RESTART_HOLDER_CHANGED",
+                    "message": ("SolidWorks 已结束，但锁已被别的排队请求接手（很可能正在冷启动 SolidWorks）；"
+                                "请稍后用 solidworks_list_documents 确认，不要再次强制重启。"),
+                    "holder": now_holder}
+        tail = ("SolidWorks 已结束，但原请求的线程仍未退出" if killed else "SolidWorks 已不在，但原请求的线程仍占着锁")
+        return {"error_code": "SW_RESTART_HOLDER_STILL_RUNNING",
+                "message": (f"{tail}（等了 {params.release_wait_seconds:.0f} 秒仍占着锁）；未拉起新实例。"
+                            "线程退出后再调用 solidworks_restart(confirm=true, force=true) 会拉起；"
+                            "若它永远不退出，锁不会再释放，只能重启 MCP 服务。"),
+                "holder": now_holder}
+
+    connect_module = sys.modules.get("scripts.sw_connect")
+    pid = getattr(connect_module, "last_connected_pid", None)
+    rebuild_dirty = holder.get("review_clean_paths") if holder.get("tool") == "solidworks_review_active" else None
+    try:
+        result = restart_solidworks(
+            confirm=params.confirm, force=True, reason="solidworks_restart 抢占（锁被占用）",
+            timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+            only_pids=[pid] if pid else None, preempt=True, rebuild_dirty_paths=rebuild_dirty, before_kill=before_kill,
+            after_kill=after_kill)
+        result.setdefault("holder", holder)
+        if result.get("restarted"):
+            _forget_restarted_instance()
+            _preempt_state.update({"until": 0.0, "pids": []})  # 新实例已注册，窗口结束
+        elif result.get("status") == "blocked" and result.get("error_code") == "SW_RESTART_CONFIRM_REQUIRED":
+            result["holder"] = holder
+            result["message"] += "（SW 操作锁正被占用，force 会抢占：不等锁直接结束进程。）"
+        return result
+    finally:
+        if held["value"]:
+            _release_sw_lock()
 
 
 @mcp.tool(
@@ -2619,8 +2982,8 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 async def solidworks_lookup_api(params: SolidWorksApiLookupInput) -> str:
-    """按接口或自然语言任务查证目标版本 API；默认按需配置依赖，可关闭自动安装和联网。"""
-    from scripts.sw_api_lookup import lookup_api, lookup_task
+    """按接口或自然语言任务查证目标版本 API；只给 interface 时列出全部成员；默认按需配置依赖，可关闭自动安装和联网。"""
+    from scripts.sw_api_lookup import list_members, lookup_api, lookup_task
 
     cancelled = threading.Event()
     try:
@@ -2629,6 +2992,10 @@ async def solidworks_lookup_api(params: SolidWorksApiLookupInput) -> str:
                   "cancelled": cancelled.is_set}
         if params.task:
             result = await asyncio.to_thread(lookup_task, params.task, params.version, **kwargs)
+        elif not params.member:
+            result = await asyncio.to_thread(list_members, params.interface, params.version,
+                                             name_filter=params.name_filter, process_id=params.process_id,
+                                             cancelled=cancelled.is_set)
         else:
             result = await asyncio.to_thread(lookup_api, params.interface, params.member, params.version, **kwargs)
         return _result(result, params.response_format)
@@ -3064,61 +3431,31 @@ def solidworks_list_edges(params: SolidWorksEdgeInspectionInput = SolidWorksEdge
     Use this before fillet/chamfer to find out what edge filters will match. Do not guess
     edge names: SelectByID2 edge names depend on coordinates that change whenever the model
     is edited.
+
+    Large imported parts: the scan stops at timeout_s and returns what it has with
+    partial=true. With more than max_unfiltered_edges edges and no filter, only a summary is
+    returned. Narrow with bbox_filter / face_filter, and page with limit/offset (next_offset).
     """
 
     def op():
         sw, model = _active_part_required()
-        descriptors, errors = iter_model_edges(model)
-        if not descriptors:
-            return {
-                "status": "error",
-                "edge_count": 0,
-                "edges": [],
-                "errors": errors + ["No edges found. Confirm the active document is a part with solid geometry."],
-            }
-
-        edge_spec = {"axis": params.axis}
-        if params.circular is not None:
-            edge_spec["circular"] = params.circular
-        if params.diameter_mm is not None:
-            edge_spec["diameter_mm"] = params.diameter_mm
-            edge_spec["diameter_tolerance_mm"] = params.diameter_tolerance_mm
-        if params.min_length_mm is not None:
-            edge_spec["min_length_mm"] = params.min_length_mm
-        if params.max_length_mm is not None:
-            edge_spec["max_length_mm"] = params.max_length_mm
-
-        selected, rejected = filter_edges(descriptors, **edge_spec)
-        if params.include_convexity:
-            for descriptor in selected[: params.limit]:
-                if descriptor.get("convexity") is None:
-                    descriptor["convexity"] = describe_convexity(descriptor.get("edge"))
-
-        edges = [
-            {
-                "index": item["index"],
-                "body_index": item.get("body_index"),
-                "length_mm": item.get("length_mm"),
-                "mid_point_mm": item.get("mid_point_mm"),
-                "direction": [round(value, 6) for value in item["direction"]] if item.get("direction") else None,
-                "is_circle": item.get("is_circle"),
-                "diameter_mm": item.get("diameter_mm"),
-                "convexity": item.get("convexity"),
-            }
-            for item in selected[: params.limit]
-        ]
-
-        return {
-            "status": "ok",
-            "total_edge_count": len(descriptors),
-            "matched_count": len(selected),
-            "returned_count": len(edges),
-            "truncated": len(selected) > params.limit,
-            "filter": edge_spec,
-            "edges": edges,
-            "rejected_sample": rejected[:10],
-            "errors": (errors + [item for descriptor in descriptors for item in descriptor.get("errors", [])])[:10],
-        }
+        return list_model_edges(
+            model,
+            axis=params.axis,
+            circular=params.circular,
+            diameter_mm=params.diameter_mm,
+            diameter_tolerance_mm=params.diameter_tolerance_mm,
+            min_length_mm=params.min_length_mm,
+            max_length_mm=params.max_length_mm,
+            bbox_mm=params.bbox_filter,
+            face_type=params.face_filter,
+            offset=params.offset,
+            limit=params.limit,
+            scan_from=params.scan_from,
+            include_convexity=params.include_convexity,
+            timeout_s=params.timeout_s,
+            max_unfiltered_edges=params.max_unfiltered_edges,
+        )
 
     return _run_locked(op, params.response_format)
 
@@ -3196,6 +3533,8 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
 
         # 318 实测：direction=True 时凸台逆草图法向、切除顺草图法向；面上草图法向朝外，默认取 False
         direction = _face_cut_into_material(params, "direction", False)
+        check_boss = not params.cut
+        volume_before = _safe_volume_mm3(model) if check_boss else None
         if params.midplane and params.cut:
             feature = extrude_cut_midplane(model, sketch_ref, mm(params.depth_mm))
         elif params.midplane:
@@ -3234,17 +3573,27 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         if params.shape in ("circle", "slot"):
             checks = sw_ref_plane.check_feature_axes(
                 feature, placement, mm(params.radius_mm), str(get_com_member(feature, "Name")))
+        volume_fields = {}
+        if check_boss:
+            volume_fields, volume_error = _boss_volume_check(
+                model, volume_before, _boss_theory_volume_mm3(params, sketch_xy), feature,
+                params.fail_on_no_volume_change)
+            if volume_error is not None:
+                volume_error.update(shape=params.shape, sketch_name=str(sketch_ref))
+                return volume_error
         sketch_plane = sw_ref_plane.public_placement(placement)
         if sketch_plane is not None:
             if params.face_point_mm is not None:
                 sketch_plane["face_point_mm"] = list(params.face_point_mm)
             if checks is not None:
                 sketch_plane["axis_check"] = checks
+        warnings = warnings + volume_fields.pop("warnings", [])
         return {
-            "status": "ok",
+            "status": volume_fields.pop("status", "ok"),
             "shape": params.shape,
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
+            **volume_fields,
             **({"warnings": warnings} if warnings else {}),
             "sketch_name": str(sketch_ref),
             "depth_mm": params.depth_mm,
@@ -3271,6 +3620,8 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
     def op():
         _sw, model, scope = _active_edit_model(params.component)
         depth = mm(params.depth_mm)
+        check_boss = not params.cut
+        volume_before = _safe_volume_mm3(model) if check_boss else None
         if params.cut and params.midplane:
             feature = extrude_cut_midplane(model, params.sketch_name, depth, direction=params.direction, flip=params.flip)
         elif params.cut:
@@ -3289,10 +3640,19 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
                 "document": _model_summary(model),
             }
         feature_name = str(get_com_member(feature, "Name") or "")
+        volume_fields = {}
+        if check_boss:
+            # 已有草图的形状未知，没有理论增量，只认体积几乎没变
+            volume_fields, volume_error = _boss_volume_check(
+                model, volume_before, None, feature, params.fail_on_no_volume_change)
+            if volume_error is not None:
+                volume_error.update(sketch_name=params.sketch_name, scope=scope)
+                return volume_error
         return {
-            "status": "ok",
+            "status": volume_fields.pop("status", "ok"),
             "feature_created": True,
             "feature_name": feature_name,
+            **volume_fields,
             "sketch_name": params.sketch_name,
             "operation": "cut" if params.cut else ("midplane" if params.midplane else "boss"),
             "dimensions": list_feature_dimensions(model, feature_name),
@@ -3581,6 +3941,9 @@ def solidworks_interference_check(params: SolidWorksInterferenceInput = SolidWor
             treat_subassemblies_as_components=params.treat_subassemblies_as_components,
             treat_coincidence_as_interference=params.treat_coincidence_as_interference,
         )
+        result = sw_output_summary.shape_interference(
+            result, summary_only=params.summary_only, limit=params.limit,
+            offset=params.offset, name_filter=params.name_filter)
         result["document"] = _model_summary(asm_model)
         result["review_note"] = (
             "Interference results require engineering review: suppression state, press fits, and "
@@ -3766,11 +4129,13 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_list_documents(params: SolidWorksListDocumentsInput = SolidWorksListDocumentsInput()) -> str:
-    """List open documents with title, path, type, unsaved-changes flag, read-only flag and which one is active. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
+    """List open documents (title, path, unsaved flag, visible). With more than a few documents the default is a compact paged list (limit/offset/name_filter); detail=true adds type, read-only, active and top_level. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
-        result = list_open_documents(sw)
+        result = sw_output_summary.shape_documents(
+            list_open_documents(sw, with_visible=True), summary_only=params.summary_only,
+            detail=params.detail, limit=params.limit, offset=params.offset, name_filter=params.name_filter)
         result["status"] = "ok"
         return result
 
@@ -3899,7 +4264,8 @@ def solidworks_list_components(params: SolidWorksListComponentsInput = SolidWork
     def op():
         _sw, asm = _component_state_target(params)
         result = sw_component_state.list_components(
-            asm, sw_component_state.ComponentOps(), params.name_filter, params.recursive, params.limit)
+            asm, sw_component_state.ComponentOps(), params.name_filter, params.recursive, params.limit,
+            params.offset, params.summary_only)
         return {"status": "ok", **result, "document": _model_summary(asm)}
 
     return _run_locked(op, params.response_format)
@@ -3922,19 +4288,44 @@ def solidworks_get_selection(params: SolidWorksGetSelectionInput = SolidWorksGet
 
 
 @mcp.tool(
+    name="solidworks_measure_clearance",
+    title="Measure Clearance Between Components",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_measure_clearance(params: SolidWorksMeasureClearanceInput) -> str:
+    """Shortest distance (mm) and closest points (assembly coords, mm) between two groups of components, plus which pair it falls between. Optional poses temporarily move one top-level group_a component through a batch of transforms, then restore it (read back); nothing is saved."""
+
+    def op():
+        sw, asm = _component_state_target(params)
+        poses = [p.model_dump(exclude_none=True) for p in params.poses] if params.poses else None
+        result = sw_clearance.measure_clearance(
+            sw, asm, sw_component_state.ComponentOps(), params.group_a, params.group_b,
+            bodies_a=params.bodies_a, bodies_b=params.bodies_b,
+            pose_component=params.pose_component, poses=poses)
+        return {"status": "ok", **result, "document": _model_summary(asm)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
     name="solidworks_set_component_state",
     title="Set Assembly Component State",
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_set_component_state(params: SolidWorksSetComponentStateInput) -> str:
-    """Hide/show, suppress/resolve or move one component (exact name); returns before and after values."""
+    """Move or rotate an existing assembly component (absolute xyz_mm/rot3x3, or relative delta_mm), and hide/show or suppress/resolve it.
+
+    Use this tool to move or rotate an existing component. A fixed component is unfixed, moved and re-fixed
+    automatically (keep_fixed=True). The result is read back; if the position did not change (mate-constrained)
+    it errors and lists the component's mates. Components inside a sub-assembly are rejected. Returns before/after values."""
 
     def op():
         sw, asm = _component_state_target(params)
         result = sw_component_state.set_component_state(
             sw, asm, sw_component_state.ComponentOps(), params.component,
             hidden=params.hidden, suppressed=params.suppressed,
-            xyz_mm=params.xyz_mm, rot3x3=params.rot3x3)
+            xyz_mm=params.xyz_mm, rot3x3=params.rot3x3,
+            delta_mm=params.delta_mm, keep_fixed=params.keep_fixed)
         return {"status": "ok", **result, "document": _model_summary(asm)}
 
     return _run_locked(op, params.response_format)
@@ -4513,10 +4904,44 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
 
     def op():
         sw, model = _active_model_required()
+        clean = []  # 抢占重启用（#87）：review 开始前干净的已打开文档（含装配体子件），review 的重建会把它们标脏
+        try:
+            for doc in sw_documents.read_open_documents(sw):
+                try:
+                    if sw_documents.read_save_flag(doc) is False:
+                        clean.append(str(sw_documents.get_com_member(doc, "GetPathName") or ""))
+                except Exception:
+                    pass  # 读不到的不算干净：抢占时照样拦
+        except Exception:
+            pass
+        _lock_state["review_clean_paths"] = clean
         now = datetime.now()
         output_dir = params.output_dir or str(
             SERVER_DIR.parent / "output" / "review" / f"{now:%Y%m%d-%H%M%S}-{now.microsecond // 1000:03d}"
         )
+        cancelled = getattr(_tool_context, "cancelled", None)
+        # 计时从进入工具（含排队等锁）开始，客户端的空闲超时也是从发出请求算起
+        budget = ReviewBudget(
+            timeout_s=params.timeout_s,
+            cancelled=cancelled.is_set if cancelled is not None else None,
+            progress=_report_progress,
+            log=lambda message: print(f"[solidworks_review_active] {message}", file=sys.stderr, flush=True),
+            started_at=getattr(_tool_context, "queued_at", None),
+        )
+        if budget.expired():
+            # 排队等锁就用完了时限：什么都没截，别让调用方以为截过了；也省掉隐藏、恢复组件的白忙
+            waited = round(time.monotonic() - getattr(_tool_context, "queued_at", time.monotonic()), 1)
+            return {
+                "status": "not_run",
+                "reason": "queued_past_budget",
+                "message": f"排队等 SolidWorks 就用掉了 {waited} 秒，超过 timeout_s={params.timeout_s:g}（或请求已取消），"
+                           "没有执行任何审查步骤，也没有截图。加大 timeout_s，或等前一个操作结束后再调。",
+                "waited_s": waited,
+                "timeout_s": params.timeout_s,
+                "output_dir": output_dir,
+            }
+        # 视角、显隐、偏好由 ReviewStateGuard 包在 run_review 外面恢复：到时或取消时 run_review 照常返回，
+        # 恢复照做；预算和降级通过 run_review 的 budget 参数透传给 preview_saver。
         outcome = sw_review_views.run_review_with_state_guard(
             sw, model, output_dir, params.basename,
             views=params.views,
@@ -4525,12 +4950,13 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
             image_width=params.image_width,
             image_height=params.image_height,
             run_review=run_review,
+            budget=budget,
         )
         report, report_path = outcome["report"], outcome["report_path"]
         restore = outcome["restore"]
         evaluation = report.get("evaluation") or {}
         status = "failed" if evaluation.get("status") == "fail" else "review_required" if evaluation.get("manual_review_required") else "ok"
-        return {
+        result = {
             # 审查结论 fail 时保持 failed；恢复失败此时只体现在 restore_failures
             "status": "restore_failed" if restore["failures"] and status != "failed" else status,
             "output_dir": output_dir,
@@ -4547,6 +4973,10 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
             "manual_review_required": bool(evaluation.get("manual_review_required")),
             "document": _model_summary(model),
         }
+        for key in ("partial", "stop_reason", "skipped_steps", "completed_steps", "degraded"):
+            if key in report:
+                result[key] = report[key]
+        return result
 
     return _run_locked(op, params.response_format)
 
@@ -4818,7 +5248,11 @@ def solidworks_replace_imported_body(params: SolidWorksReplaceImportedBodyInput)
     },
 )
 def solidworks_inspect_hole_features(params: SolidWorksHoleInspectionInput = SolidWorksHoleInspectionInput()) -> str:
-    """Read B-Rep holes, compound segments, slot arcs, and optional hole-position acceptance."""
+    """Read B-Rep holes, compound segments, slot arcs, and optional hole-position acceptance.
+
+    Many holes: default is a summary (count, counts by diameter); page details with section/limit/offset or
+    detail=true. A failed expected_holes check returns only the reason and the mismatched items (detail=true adds measurements).
+    """
 
     def op():
         _sw, model = _active_part_required()
@@ -4832,10 +5266,12 @@ def solidworks_inspect_hole_features(params: SolidWorksHoleInspectionInput = Sol
                 position_tolerance_mm=params.position_tolerance_mm,
                 diameter_tolerance_mm=params.diameter_tolerance_mm,
             )
+        shaped = sw_output_summary.shape_hole_result(
+            measurements, position_checks, summary_only=params.summary_only, detail=params.detail,
+            limit=params.limit, offset=params.offset, section=params.section)
         return {
             "status": "ok" if position_checks is None or position_checks["status"] == "pass" else "failed",
-            "measurements": measurements,
-            "position_checks": position_checks,
+            **shaped,
             "document": _model_summary(model),
         }
 

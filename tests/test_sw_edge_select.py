@@ -32,6 +32,10 @@ class FakeCurve:
     def IsCircle(self):
         return self.edge._is_circle
 
+    def ReverseEvaluate(self, x, y, z):
+        """直线/圆弧替身：参数 = 到起点的距离（偏离 GetCurveParams2 的 0..1）。"""
+        return 5.0 + math.dist(self.edge._start, (x, y, z))
+
     def GetLength3(self, start, end):
         if self.edge._length is not None:
             return self.edge._length

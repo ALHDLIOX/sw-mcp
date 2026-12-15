@@ -171,7 +171,7 @@ def _asm():
     return FakeModel([FakeComp("WRENCH-1"), FakeComp("BOLT-1"), FakeComp("SUB-1"), FakeComp("SUB-1/NUT-1"), FakeComp("HIDDEN-1", visible=0)])
 
 
-def _fake_run_review(model, output_dir, basename, preview_saver=None):
+def _fake_run_review(model, output_dir, basename, preview_saver=None, **_kw):
     paths = preview_saver(model, output_dir, basename)
     return {"previews": paths, "evaluation": {}}, str(Path(output_dir) / "r.json")
 
@@ -214,7 +214,7 @@ def test_hide_others_hides_and_restores_visibility(tmp_path):
     model = _asm()
     seen = {}
 
-    def run(model_, output_dir, basename, preview_saver=None):
+    def run(model_, output_dir, basename, preview_saver=None, **_kw):
         seen.update({c.Name2: c.Visible for c in model_.comps})
         return _fake_run_review(model_, output_dir, basename, preview_saver)
 
@@ -231,7 +231,7 @@ def test_error_midway_still_restores_everything(tmp_path):
     sw = FakeSW()
     before = _view_state(model)
 
-    def boom(model_, output_dir, basename, preview_saver=None):
+    def boom(model_, output_dir, basename, preview_saver=None, **_kw):
         sw.prefs[691] = False  # 假装中途有人动了偏好
         preview_saver(model_, output_dir, basename)
         raise RuntimeError("导出炸了")
@@ -250,7 +250,7 @@ def test_restore_failure_is_reported_not_silent(tmp_path):
 
     ops = _ops(model, write_preference=lambda *_a: None)  # 写不进去
 
-    def run(model_, output_dir, basename, preview_saver=None):
+    def run(model_, output_dir, basename, preview_saver=None, **_kw):
         sw.prefs[579] = 2
         return _fake_run_review(model_, output_dir, basename, preview_saver)
 
@@ -263,7 +263,7 @@ def test_restore_failure_is_appended_to_error(tmp_path):
     model = _asm()
     ops = _ops(model, set_visible=lambda comp, visible: None if visible else setattr(comp, "Visible", 0))
 
-    def boom(model_, output_dir, basename, preview_saver=None):
+    def boom(model_, output_dir, basename, preview_saver=None, **_kw):
         raise RuntimeError("导出炸了")
 
     with pytest.raises(RuntimeError, match="导出炸了.*组件显隐未恢复.*BOLT-1"):
@@ -290,7 +290,7 @@ def test_real_review_flow_passes_saver_and_skips_initial_fit(sw_review, monkeypa
     monkeypatch.setattr(sw_review, "collect_model_summary", lambda m: {"type": 0})
     monkeypatch.setattr(sw_review, "collect_geometry_measurements", lambda m: {})
     monkeypatch.setattr(sw_review, "evaluate_review_report", lambda r: {})
-    report = sw_review.build_review_report(model, tmp_path, "x", preview_saver=lambda m, d, b: calls.append(b) or [])
+    report = sw_review.build_review_report(model, tmp_path, "x", preview_saver=lambda m, d, b, **kw: calls.append(b) or [])
     assert calls == ["x"] and ("fit",) not in model.calls and report["previews"] == []
 
 
@@ -342,7 +342,7 @@ def test_view_readback_mismatch_is_failed(tmp_path):
 def test_save_flag_before_and_after_are_returned(tmp_path):
     model = _asm()
 
-    def run(model_, output_dir, basename, preview_saver=None):
+    def run(model_, output_dir, basename, preview_saver=None, **_kw):
         model_.save_flag = True
         return _fake_run_review(model_, output_dir, basename, preview_saver)
 

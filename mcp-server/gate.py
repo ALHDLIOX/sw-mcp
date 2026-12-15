@@ -32,6 +32,25 @@ APPROVAL_MODES = ("auto", "task", "server", "client", "elicit", "off")
 _EXTERNAL_APPROVAL_MODES = ("task", "client", "off")
 
 
+# 个别工具的调用格式补充说明，拼在“缺 params”提示后面。
+_PARAMS_HINTS = {
+    "solidworks_lookup_api": "用 task，或 interface（可加 member）；例：{\"params\": {\"interface\": \"IModelDoc2\", \"member\": \"Save3\"}}。",
+}
+
+
+def _missing_params_message(name: str, tool: Any, arguments: dict[str, Any]) -> str | None:
+    """工具要求 params 包装、调用却没带时，返回写清格式的提示；否则返回 None。"""
+    schema = getattr(tool, "parameters", None)
+    if not isinstance(schema, dict) or "params" not in (schema.get("required") or []) or "params" in arguments:
+        return None
+    ref = (schema.get("properties", {}).get("params", {}) or {}).get("$ref", "")
+    fields = (schema.get("$defs", {}).get(ref.rsplit("/", 1)[-1], {}) or {}).get("properties", {})
+    text = f"{name} 的参数必须包在 params 里：{{\"params\": {{...}}}}，不能直接放在最外层（收到 {', '.join(sorted(arguments)) or '空参数'}）。"
+    if fields:
+        text += "可用字段：" + ", ".join(fields) + "。"
+    return text + _PARAMS_HINTS.get(name, "")
+
+
 class _Confirm(BaseModel):
     approve: bool
 
@@ -173,6 +192,11 @@ class ToolGate:
         arguments = arguments or {}
         if name in DISCOVERY_TOOLS:
             return await self._manager.call_tool(name, arguments, context=context, convert_result=convert_result)
+
+        tool = self._manager.get_tool(name)
+        hint = _missing_params_message(name, tool, arguments) if tool is not None else None
+        if hint:
+            raise ToolError(hint)
 
         effect, note = policy.classify(name, arguments)
         if effect is policy.Effect.UNKNOWN:

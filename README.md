@@ -10,7 +10,7 @@ Use a checked-in JSON recipe instead of generating another one-off COM script:
 python scripts/draw_from_recipe.py --recipe examples/peek_bracket_drawing.json --model output/peek_bracket/model/PEEK_CONNECTING_BRACKET.SLDPRT --out-dir output/peek_bracket/delivery --version 2024
 ```
 
-The recipe defines model entities, associative dimensions, view positions and literal title fields. The runner uses one SolidWorks session, a simple six-field A3 title block, saved-file dimension readback, final PDF text checks and a PNG preview. Existing outputs are protected. MCP clients can call `solidworks_generate_drawing_from_recipe` with the same JSON. See [the maintained workflow](subskills/solidworks-engineering-drawing/references/recipe-workflow.md).
+The recipe defines model entities, associative dimensions, view positions and literal title fields, and optional `section_views` (section views from a model-coordinate cut line), and notes with a leader and dimensions that pick model points or edges by model coordinates (projected into the view, nearest entity, tolerance-checked; horizontal, vertical, aligned). The runner uses one SolidWorks session, a simple six-field A3 title block, saved-file dimension readback, final PDF text checks and a PNG preview. Existing outputs are protected. MCP clients can call `solidworks_generate_drawing_from_recipe` with the same JSON. See [the maintained workflow](subskills/solidworks-engineering-drawing/references/recipe-workflow.md).
 
 Local products belong under `output/<part-or-task>/`: `model/` for native models and exchange formats, `delivery/` for the current drawing/PDF/preview, `history/` for older runs, and `verification/` or `debug/` for evidence. The entire `output/` tree is Git-ignored; repository commits contain source, skills and reusable recipes only. Choose a new delivery subdirectory for a new revision rather than overwriting an accepted run.
 
@@ -248,7 +248,7 @@ Artifacts + Evidence
 
 近期原生 SolidWorks 回归以 **2026 SP1.1** 为基线，部分能力另有 **2024** 真机记录。以 [能力清单](capabilities.yaml) 中对应能力的 `verified_versions`、等级和限制为准；未列出的版本需单独验证。环境诊断只检查安装和运行条件，工程功能按实际任务验收。
 
-**完整模式暴露 83 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
+**完整模式暴露 84 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
 `sw_describe_tool` / `sw_call_tool`）。原有命名工具保持兼容；发现模式
 按需检索；写操作经过策略检查，审批行为与信任边界取决于配置。模式切换、审批与回滚见
 [`mcp-server/README.md`](mcp-server/README.md)。

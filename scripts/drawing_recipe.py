@@ -9,6 +9,8 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from .drawing_section import DIRECTIONS
+
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = (
     ROOT
@@ -61,14 +63,51 @@ def load_recipe(source):
     ids = [d["id"] for d in recipe["dimensions"]]
     if len(ids) != len(set(ids)):
         raise ValueError("Dimension IDs must be unique")
+    section_view_names = {
+        s.get("name") or f"Section_{s['label']}" for s in recipe.get("section_views", [])
+    }
+    for note in recipe.get("notes", []):
+        leader = note.get("leader")
+        if leader:
+            if note.get("entity") or note.get("view"):
+                raise ValueError("Leader note cannot also set entity or view")
+            if leader["view"] not in {*names, *section_view_names} - {"Isometric"}:
+                raise ValueError("Leader references an absent or unprojectable view")
+    for dim in recipe["dimensions"]:
+        if "targets" in dim:
+            if dim["kind"] == "diameter":
+                raise ValueError("Model-coordinate targets do not support diameter dimensions")
+            if dim["view"] not in {*names, *section_view_names} - {"Isometric"}:
+                raise ValueError("Dimension targets reference an absent or unprojectable view")
     for item in [*recipe["dimensions"], *recipe.get("notes", [])]:
-        if item.get("view") and item["view"] not in names:
+        if item.get("view") and item["view"] not in names and "targets" not in item:
             raise ValueError("Annotation references an absent view")
         if item.get("entity") and not item.get("view"):
             raise ValueError("Attached notes require a view")
         x, y = item["positionMm"]
         if not (10 < x < 410 and 10 < y < 287):
             raise ValueError("Annotation anchor must be inside the A3 frame")
+    sections = recipe.get("section_views", [])
+    labels = [s["label"] for s in sections]
+    section_names = [s.get("name") or f"Section_{s['label']}" for s in sections]
+    if len(labels) != len(set(labels)) or len(section_names) != len(set(section_names)):
+        raise ValueError("Section view labels and names must be unique")
+    if set(section_names) & set(names):
+        raise ValueError("Section view name collides with a standard view")
+    for s in sections:
+        if s["parent"] not in names:
+            raise ValueError("Section view references an absent parent view")
+        if s["direction"] not in DIRECTIONS[s["cut"]["orientation"]]:
+            raise ValueError(
+                f"Section {s['label']}: direction {s['direction']} does not fit a "
+                f"{s['cut']['orientation']} cut line"
+            )
+        x, y = s["positionMm"]
+        if not (10 < x < 410 and 10 < y < 287):
+            raise ValueError("Section view anchor must be inside the A3 frame")
+    bounds = recipe.get("modelBoundsMm")
+    if bounds and any(a > b for a, b in zip(bounds["min"], bounds["max"])):
+        raise ValueError("modelBoundsMm min must not exceed max")
     return recipe
 
 

@@ -46,6 +46,7 @@ _READ: frozenset[str] = frozenset({
     "solidworks_list_documents",
     "solidworks_list_components",
     "solidworks_get_selection",
+    "solidworks_measure_clearance",
     "solidworks_inspect_features",
 })
 
@@ -129,7 +130,7 @@ _NOTES: dict[str, str] = {
     "solidworks_generate_drawing_from_recipe": "按配方打开源零件，在新目录写出工程图、PDF 与预览。",
     "solidworks_recover": "会解除阻塞对话框并重置会话状态。",
     "solidworks_connect": "可能启动新的 SolidWorks 进程；仅在同会话进程确有卡死证据时会自动强杀并重启（SW_MCP_AUTO_RESTART=0 关闭），未存盘修改会丢失。",
-    "solidworks_restart": "强制结束 SLDWORKS.exe 并重新启动，未存盘修改会丢失；需 confirm=true；有未存盘文档或读不到文档时需 force=true。",
+    "solidworks_restart": "强制结束 SLDWORKS.exe 并重新启动，未存盘修改会丢失；需 confirm=true；有未存盘文档或读不到文档时需 force=true；force=true 且 SW 锁被占时会抢占（不拿锁结束进程），能读到未存盘文档就拒绝。",
     "solidworks_close_documents": "可按路径关闭指定文档；不给目标时只关活动文档（可能是别的会话开的），close_all 关全部；未保存修改默认丢弃。",
     "solidworks_pack_and_go": "向目标目录批量复制，可能覆盖已有文件。",
     "solidworks_batch_export_files": "批量落盘，可能覆盖已有输出。",
@@ -200,6 +201,10 @@ def classify(tool_name: str, arguments: Any = None) -> tuple[Effect, str]:
         if params.get("offline") is True or params.get("auto_install") is False:
             return Effect.READ, "本次关闭自动安装；查证可读取本地资料及历史缓存。"
         return Effect.WRITE, _NOTES[tool_name]
+    if tool_name == "solidworks_measure_clearance" and isinstance(arguments, dict):
+        params = arguments.get("params", {})
+        if isinstance(params, dict) and params.get("poses"):
+            return Effect.WRITE, "批量位姿会临时改组件变换（测完恢复，不保存），可能把文档标成已修改。"
     effect = _EFFECTS.get(tool_name, Effect.UNKNOWN)
     if effect is Effect.UNKNOWN:
         return effect, "未登记副作用的工具：默认拒绝，请先在 policy.py 补充分级。"

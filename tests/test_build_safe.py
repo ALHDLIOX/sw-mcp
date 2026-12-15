@@ -167,3 +167,30 @@ def test_second_build_cannot_take_same_staged_path(paths):
 
     result = staged_rebuild(final, build_with_contender, verify, closer=lambda: None, now=NOW)
     assert result.status == "ok"
+
+
+class _FakeSw:
+    def __init__(self, *docs):
+        self.docs = list(docs)
+
+    def CloseDoc(self, name):
+        self.docs.remove(name)
+
+    def CloseAllDocuments(self, include_unsaved):
+        pytest.fail("默认 closer 不应关闭全部文档")
+
+
+def test_default_closer_closes_only_temp_document(paths, monkeypatch):
+    import scripts.build_safe as build_safe
+
+    final, staged, _ = paths
+    sw = _FakeSw("other.SLDASM", str(staged))
+    original = build_safe._close_temp_document
+    monkeypatch.setattr(
+        build_safe, "_close_temp_document", lambda p: original(p, sw)
+    )
+
+    result = staged_rebuild(final, build, verify, now=NOW)
+
+    assert result.status == "ok"
+    assert sw.docs == ["other.SLDASM"]
