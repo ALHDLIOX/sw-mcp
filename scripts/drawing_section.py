@@ -155,7 +155,7 @@ def default_create_cut_line(drawing, parent_view, start_mm, end_mm):
     """在父视图里画切线并选中它。start_mm/end_mm 是图纸绝对坐标（mm），直接换成米传入。
     真机待验证：激活视图后草图坐标系是图纸绝对坐标，还是视图空间（要除以视图比例）；
     前后两次 InsertSketch(True) 是否会把草图状态切反；Select4 的签名。"""
-    from .sw_connect import get_com_member as get
+    from .sw_connect import create_empty_dispatch_variant, get_com_member as get
 
     drawing.ActivateView(parent_view.Name)
     sketch = drawing.SketchManager
@@ -167,7 +167,8 @@ def default_create_cut_line(drawing, parent_view, start_mm, end_mm):
     if segment is None:
         raise RuntimeError("切线创建失败")
     drawing.ClearSelection2(True)
-    if not get(segment, "Select4", False, None):
+    # 12-16 真机（SW 2024）：Data 传 None 报 Type mismatch，要传空 Dispatch。
+    if not get(segment, "Select4", False, create_empty_dispatch_variant()):
         raise RuntimeError("切线选择失败")
     return segment
 
