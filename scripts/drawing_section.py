@@ -22,6 +22,7 @@ AXIS_NAMES = "XYZ"
 SECTION_PARENTS = tuple(VIEW_AXES)
 CUT_OVERSHOOT_MM = 4.0  # 切线两端伸出轮廓的图纸距离
 BOUNDS_TOLERANCE_MM = 0.5
+SECTION_CHANGE_DIRECTION = 4  # swCreateSectionView_ChangeDirection
 DIRECTIONS = {"vertical": ("left", "right"), "horizontal": ("up", "down")}
 
 
@@ -159,11 +160,12 @@ def default_create_cut_line(drawing, parent_view, start_mm, end_mm):
 
     drawing.ActivateView(parent_view.Name)
     sketch = drawing.SketchManager
-    # 12-16 真机（SW 2024）：激活视图后草图原点在视图 Position，不是图纸原点；
-    # 按图纸绝对坐标画会整体偏出一个 Position，切线落到别的视图里。
+    # 12-16 真机（SW 2024）：激活视图后的草图以视图 Position 为原点、单位是模型尺寸
+    # （图纸距离 ÷ 视图比例）。按图纸绝对坐标直接画，切线会偏出一个 Position 落到别处。
     origin = [float(v) * 1000 for v in get(parent_view, "Position")[:2]]
-    a = [start_mm[0] - origin[0], start_mm[1] - origin[1]]
-    b = [end_mm[0] - origin[0], end_mm[1] - origin[1]]
+    scale = float(get(parent_view, "ScaleDecimal"))
+    a = [(start_mm[i] - origin[i]) / scale for i in range(2)]
+    b = [(end_mm[i] - origin[i]) / scale for i in range(2)]
     sketch.InsertSketch(True)
     segment = sketch.CreateLine(a[0] / 1000, a[1] / 1000, 0, b[0] / 1000, b[1] / 1000, 0)
     sketch.InsertSketch(True)
@@ -177,8 +179,8 @@ def default_create_cut_line(drawing, parent_view, start_mm, end_mm):
 
 
 def default_create_section_view(drawing, label, position_mm, flip):
-    """用已选中的切线建剖视。真机待验证：CreateSectionViewAt5 的 Options 取值
-    （这里 flip 直接当作 swCreateSectionViewAtOptions 的翻转位 1）与参数顺序。"""
+    """用已选中的切线建剖视。12-16 真机（SW 2024 swconst）：翻转是
+    swCreateSectionView_ChangeDirection = 4；1 是 NotAligned（剖视不对齐，方向不变）。"""
     from .sw_connect import get_com_member as get
 
     return get(
@@ -188,7 +190,7 @@ def default_create_section_view(drawing, label, position_mm, flip):
         position_mm[1] / 1000,
         0,
         label,
-        1 if flip else 0,
+        SECTION_CHANGE_DIRECTION if flip else 0,
         None,
         0,
     )

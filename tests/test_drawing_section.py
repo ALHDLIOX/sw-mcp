@@ -199,3 +199,76 @@ def test_overshoot_and_bounds_crosscheck():
     near["modelBoundsMm"]["max"][2] = 45
     with pytest.raises(ValueError, match="实际包围盒"):
         resolve_bounds(near, None, read_bounds=lambda m: [[-20, 0, 0], [20, 13, 40]])
+
+
+def _fake_sw_connect(monkeypatch):
+    import sys
+    import types
+
+    fake = types.ModuleType("scripts.sw_connect")
+
+    def get_com_member(obj, name, *args):
+        value = getattr(obj, name)
+        return value(*args) if callable(value) else value
+
+    fake.get_com_member = get_com_member
+    fake.create_empty_dispatch_variant = lambda: "EMPTY_DISPATCH"
+    monkeypatch.setitem(sys.modules, "scripts.sw_connect", fake)
+
+
+def test_default_cut_line_uses_view_sketch_space(monkeypatch):
+    """12-16 真机：视图草图以 Position 为原点、按模型尺寸（÷比例）；Select4 传空 Dispatch。"""
+    from scripts.drawing_section import default_create_cut_line
+
+    _fake_sw_connect(monkeypatch)
+    calls = []
+
+    class Segment:
+        def Select4(self, append, data):
+            calls.append(("select", append, data))
+            return True
+
+    class Sketch:
+        def InsertSketch(self, flag):
+            calls.append(("insert", flag))
+
+        def CreateLine(self, *xyz):
+            calls.append(("line", xyz))
+            return Segment()
+
+    class Drawing:
+        SketchManager = Sketch()
+
+        def ActivateView(self, name):
+            calls.append(("activate", name))
+
+        def ClearSelection2(self, flag):
+            pass
+
+    parent = types_ns(Name="Front", Position=(0.2, 0.19), ScaleDecimal=2.0)
+    default_create_cut_line(Drawing(), parent, [170, 156], [170, 224])
+    line = next(c[1] for c in calls if c[0] == "line")
+    assert line == pytest.approx((-0.015, -0.017, 0, -0.015, 0.017, 0))
+    assert ("select", False, "EMPTY_DISPATCH") in calls
+
+
+def test_default_section_view_flip_is_change_direction(monkeypatch):
+    from scripts.drawing_section import default_create_section_view
+
+    _fake_sw_connect(monkeypatch)
+    seen = []
+
+    class Drawing:
+        def CreateSectionViewAt5(self, *args):
+            seen.append(args)
+            return "view"
+
+    default_create_section_view(Drawing(), "A", [300, 100], True)
+    default_create_section_view(Drawing(), "A", [300, 100], False)
+    assert [a[4] for a in seen] == [4, 0]  # swCreateSectionView_ChangeDirection；1 是 NotAligned
+
+
+def types_ns(**kw):
+    import types
+
+    return types.SimpleNamespace(**kw)
