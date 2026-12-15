@@ -1,0 +1,282 @@
+"""最短距离测量（issue #31）的离线测试：假 COM 对象，不连 SolidWorks。"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+for extra in (ROOT, ROOT / "mcp-server"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+
+from scripts import sw_clearance as cl  # noqa: E402
+from scripts import sw_component_state as cs  # noqa: E402
+import policy  # noqa: E402
+
+IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+
+class FakeTransform:
+    def __init__(self, data):
+        self.ArrayData = list(data)
+
+
+class FakeBody:
+    def __init__(self, name, x_m):
+        self.Name = name
+        self.x_m = x_m  # 假的“几何”：沿 X 轴的位置（米）
+
+
+class FakeComp:
+    def __init__(self, name, xyz_mm=(0.0, 0.0, 0.0), fixed=False, suppressed=False, bodies=("B1",)):
+        self.Name2 = name
+        self.IsSuppressed = suppressed
+        self.fixed = fixed
+        self.Transform2 = FakeTransform(IDENTITY + [v / 1000.0 for v in xyz_mm] + [1.0])
+        self.bodies = [FakeBody(b, 0.0) for b in bodies]
+
+
+class FakeAsm:
+    def __init__(self, comps):
+        self.comps = comps
+
+    def GetComponents(self, top_only):
+        return self.comps
+
+
+def build(poses_x_mm=None):
+    a = FakeComp("A-1", xyz_mm=(0, 0, 0))
+    b = FakeComp("B-1", xyz_mm=(100, 0, 0))
+    return a, b, FakeAsm([a, b])
+
+
+def comp_ops(log=None, fail_on_apply=None):
+    log = log if log is not None else []
+    calls = {"n": 0}
+
+    def apply(comp, transform):
+        calls["n"] += 1
+        if fail_on_apply is not None and calls["n"] == fail_on_apply:
+            raise RuntimeError("boom")
+        comp.Transform2 = FakeTransform(transform.ArrayData)
+        log.append(("apply", list(transform.ArrayData[9:12])))
+
+    def set_fixed(asm, comp, fixed):
+        log.append(("fixed", fixed))
+        comp.fixed = fixed
+
+    return cs.ComponentOps(
+        is_fixed=lambda c: c.fixed, set_fixed=set_fixed,
+        make_transform=lambda sw, arr: FakeTransform(arr), apply_transform=apply,
+        rebuild=lambda asm: None), log
+
+
+def measure_ops(comps_by_body, methods=None):
+    """测距：用组件的 X 平移（米）之差当距离，最近点取两个组件原点。"""
+    owner = {}
+
+    def get_bodies(comp):
+        for b in comp.bodies:
+            owner[id(b)] = comp
+        return comp.bodies
+
+    def closest(model, ea, eb):
+        ca, cb = owner[id(ea)], owner[id(eb)]
+        xa, xb = ca.Transform2.ArrayData[9], cb.Transform2.ArrayData[9]
+        return abs(xb - xa), [xa, 0.0, 0.0], [xb, 0.0, 0.0]
+
+    return cl.ClearanceOps(get_bodies=get_bodies, methods=methods or (("ClosestDistance", closest),))
+
+
+def test_single_measure_units_and_points():
+    a, b, asm = build()
+    cops, _ = comp_ops()
+    out = cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], ops=measure_ops(None))
+    assert out["distance_mm"] == pytest.approx(100.0)
+    assert out["point_a_mm"] == [0.0, 0.0, 0.0]
+    assert out["point_b_mm"] == [100.0, 0.0, 0.0]
+    assert out["pair"]["component_a"] == "A-1" and out["pair"]["component_b"] == "B-1"
+    assert out["unit"] == "mm"
+
+
+def test_method_fallback_to_measure():
+    a, b, asm = build()
+    cops, _ = comp_ops()
+
+    def bad(model, ea, eb):
+        raise RuntimeError("no such method")
+
+    def ok(model, ea, eb):
+        return 0.05, None, None
+
+    ops = measure_ops(None, methods=(("ClosestDistance", bad), ("IMeasure", ok)))
+    out = cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], ops=ops)
+    assert out["method"] == "IMeasure" and out["distance_mm"] == pytest.approx(50.0)
+    assert out["point_a_mm"] is None
+
+
+def test_all_methods_fail_message():
+    a, b, asm = build()
+    cops, _ = comp_ops()
+
+    def bad(model, ea, eb):
+        raise RuntimeError("x")
+
+    with pytest.raises(RuntimeError, match="测距失败"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"],
+                             ops=measure_ops(None, methods=(("m1", bad),)))
+
+
+def test_min_over_pairs_and_body_filter():
+    a = FakeComp("A-1", (0, 0, 0))
+    b1 = FakeComp("B-1", (100, 0, 0), bodies=("S1", "S2"))
+    b2 = FakeComp("B-2", (30, 0, 0))
+    asm = FakeAsm([a, b1, b2])
+    cops, _ = comp_ops()
+    out = cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1", "B-2"], ops=measure_ops(None))
+    assert out["distance_mm"] == pytest.approx(30.0) and out["pair"]["component_b"] == "B-2"
+    out = cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1", "B-2"], bodies_b=["S2"], ops=measure_ops(None))
+    assert out["pair"]["component_b"] == "B-1" and out["pair"]["body_b"] == "S2"
+    with pytest.raises(RuntimeError, match="没有可测的实体"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], bodies_b=["nope"], ops=measure_ops(None))
+
+
+def test_poses_batch_and_restore():
+    a, b, asm = build()
+    cops, log = comp_ops()
+    poses = [{"xyz_mm": [10, 0, 0]}, {"xyz_mm": [40, 0, 0]}, {"xyz_mm": [90.0, 0, 0]}]
+    before = list(a.Transform2.ArrayData)
+    out = cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1", poses=poses,
+                               ops=measure_ops(None))
+    assert [r["distance_mm"] for r in out["results"]] == pytest.approx([90.0, 60.0, 10.0])
+    assert out["min_distance_mm"] == pytest.approx(10.0)
+    assert a.Transform2.ArrayData == before
+    assert out["restore"]["restored"] is True
+    assert out["restore"]["max_translation_dev_mm"] <= 1e-6
+
+
+def test_poses_restore_when_midway_error_and_fixed_restored():
+    a, b, asm = build()
+    a.fixed = True
+    cops, log = comp_ops(fail_on_apply=2)  # 第 2 次 apply（第 2 个位姿）抛错
+    before = list(a.Transform2.ArrayData)
+    poses = [{"xyz_mm": [10, 0, 0]}, {"xyz_mm": [40, 0, 0]}, {"xyz_mm": [90, 0, 0]}]
+    with pytest.raises(RuntimeError, match="第 1 个位姿失败.*已恢复"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1", poses=poses,
+                             ops=measure_ops(None))
+    assert a.Transform2.ArrayData == before
+    assert a.fixed is True
+    assert log[0] == ("fixed", False) and log[-1] == ("fixed", True)
+
+
+def test_measure_error_midway_restores():
+    a, b, asm = build()
+    cops, _ = comp_ops()
+    before = list(a.Transform2.ArrayData)
+    n = {"c": 0}
+
+    def flaky(model, ea, eb):
+        n["c"] += 1
+        if n["c"] == 2:
+            raise RuntimeError("measure broke")
+        return 0.01, None, None
+
+    with pytest.raises(RuntimeError, match="measure broke"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1",
+                             poses=[{"xyz_mm": [1, 0, 0]}, {"xyz_mm": [2, 0, 0]}],
+                             ops=cl.ClearanceOps(get_bodies=lambda c: c.bodies, methods=(("f", flaky),)))
+    assert a.Transform2.ArrayData == before
+
+
+def test_restore_failure_is_reported():
+    a, b, asm = build()
+    cops, _ = comp_ops()
+    real = cops.apply_transform
+    state = {"n": 0}
+
+    def apply(comp, tr):
+        state["n"] += 1
+        if state["n"] == 2:  # 恢复那一次不生效
+            return
+        real(comp, tr)
+
+    cops.apply_transform = apply
+    with pytest.raises(RuntimeError, match="恢复后回读与原变换不符"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1",
+                             poses=[{"xyz_mm": [10, 0, 0]}], ops=measure_ops(None))
+
+
+def test_nested_pose_component_rejected_before_touching_sw():
+    sub = FakeComp("SUB-1/K-1<1>")
+    b = FakeComp("B-1")
+    asm = FakeAsm([sub, b])
+    cops, log = comp_ops()
+    with pytest.raises(RuntimeError, match="子装配体"):
+        cl.measure_clearance(None, asm, cops, ["SUB-1/K-1<1>"], ["B-1"], pose_component="SUB-1/K-1<1>",
+                             poses=[{"xyz_mm": [1, 0, 0]}], ops=measure_ops(None))
+    assert log == []
+
+
+def test_pose_component_must_be_in_group_a():
+    a, b, asm = build()
+    cops, log = comp_ops()
+    with pytest.raises(ValueError, match="group_a"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="B-1",
+                             poses=[{"xyz_mm": [1, 0, 0]}], ops=measure_ops(None))
+    assert log == []
+
+
+def test_pose_limit_and_bad_pose_rejected_before_touching_sw():
+    a, b, asm = build()
+    cops, log = comp_ops()
+    with pytest.raises(ValueError, match="上限"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1",
+                             poses=[{"xyz_mm": [0, 0, 0]}] * (cl.MAX_POSES + 1), ops=measure_ops(None))
+    with pytest.raises(ValueError, match="位姿 1"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], pose_component="A-1",
+                             poses=[{"xyz_mm": [0, 0, 0]}, {"xyz_mm": [0, 0, 0], "rot3x3": [1, 0, 0, 0, 1, 0, 0, 0, 2]}],
+                             ops=measure_ops(None))
+    assert log == []
+
+
+def test_matrix4x4_is_transposed_to_row_convention():
+    # 绕 Z 转 90°（列向量 R = [[0,-1,0],[1,0,0],[0,0,1]]），平移 (5,6,7) mm
+    pose = cl.parse_pose({"matrix4x4": [[0, -1, 0, 5], [1, 0, 0, 6], [0, 0, 1, 7], [0, 0, 0, 1]]}, 0)
+    assert pose["xyz_mm"] == [5, 6, 7]
+    assert pose["rot3x3"] == [0, 1, 0, -1, 0, 0, 0, 0, 1]
+    with pytest.raises(ValueError, match="二选一"):
+        cl.parse_pose({"xyz_mm": [0, 0, 0], "matrix4x4": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]}, 0)
+
+
+def test_component_not_found_lists_candidates():
+    a, b, asm = build()
+    cops, _ = comp_ops()
+    with pytest.raises(RuntimeError, match=r"group_b.*未找到组件.*候选.*B-1"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-"], ops=measure_ops(None))
+
+
+def test_suppressed_and_overlap_rejected():
+    a = FakeComp("A-1", suppressed=True)
+    b = FakeComp("B-1")
+    asm = FakeAsm([a, b])
+    cops, _ = comp_ops()
+    with pytest.raises(RuntimeError, match="压缩"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["B-1"], ops=measure_ops(None))
+    with pytest.raises(ValueError, match="同一个组件"):
+        cl.measure_clearance(None, asm, cops, ["A-1"], ["A-1"], ops=measure_ops(None))
+
+
+def test_parse_closest_result():
+    assert cl.parse_closest_result([0.1, 1, 2, 3, 4, 5, 6]) == (0.1, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    assert cl.parse_closest_result(0.2) == (0.2, None, None)
+    with pytest.raises(RuntimeError):
+        cl.parse_closest_result(None)
+
+
+def test_policy_registered_and_poses_need_approval():
+    assert policy.classify("solidworks_measure_clearance", {"params": {"group_a": ["A"]}})[0] is policy.Effect.READ
+    eff, _ = policy.classify("solidworks_measure_clearance", {"params": {"poses": [{"xyz_mm": [0, 0, 0]}]}})
+    assert eff is policy.Effect.WRITE
+    assert "solidworks_measure_clearance" in policy.registered_names()
