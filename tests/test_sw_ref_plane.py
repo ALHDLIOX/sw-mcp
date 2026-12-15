@@ -932,7 +932,7 @@ def _volume_pipeline(server_mod, monkeypatch, volumes, deleted):
     seq = iter(volumes)
     monkeypatch.setattr(server_mod, "read_volume_mm3", lambda model: next(seq), raising=False)
     monkeypatch.setattr(server_mod, "delete_feature",
-                        lambda model, name, **kw: deleted.append(name) or {"status": "ok"}, raising=False)
+                        lambda model, name, **kw: deleted.append(name) or {"success": True}, raising=False)
 
 
 def _boss(server_mod, **kw):
