@@ -118,6 +118,95 @@ def _curve_span(curve_params):
     return start, end
 
 
+_CLOSED_TOL_M = 1e-7  # 起点终点距离小于它就当闭合边
+
+
+def _first_number(value):
+    """@brief COM 返回标量或数组时取第一个有限数；取不到返回 None。"""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _reverse_evaluate(curve, point_m):
+    """@brief ICurve.ReverseEvaluate：点（米）在 GetCurve 那条曲线参数空间里的参数；失败返回 None。
+
+    真机待验证：返回值是标量还是数组（这里两种都收，取第一个数）。
+    """
+    try:
+        return _first_number(get_com_member(curve, "ReverseEvaluate", *point_m))
+    except Exception:
+        return None
+
+
+def _curve_end_params(curve):
+    """@brief 曲线自身的参数范围 (起, 止)；读不到返回 None。
+
+    真机待验证：12-11 实测 IEdge.GetEndParams 报 "Parameter not optional"，
+    ICurve.GetEndParams 在 dynamic.Dispatch 下能否取回 ByRef 输出还没验证。
+    """
+    try:
+        values = list(get_com_member(curve, "GetEndParams") or [])
+        start, end = float(values[0]), float(values[1])
+    except Exception:
+        return None
+    if not (math.isfinite(start) and math.isfinite(end)) or end <= start:
+        return None
+    return start, end
+
+
+def _evaluate_point_m(curve, parameter):
+    """@brief ICurve.Evaluate2(参数, 0 阶导)：曲线上的点（米）；失败返回 None。真机待验证。"""
+    try:
+        point = [float(v) for v in list(get_com_member(curve, "Evaluate2", parameter, 0) or [])[:3]]
+    except Exception:
+        return None
+    return point if len(point) == 3 and all(math.isfinite(v) for v in point) else None
+
+
+def _edge_length_and_mid(curve, start_m, end_m, is_circle, circle_radius_m=None,
+                         reverse_evaluate=_reverse_evaluate, end_params=_curve_end_params,
+                         evaluate_point=_evaluate_point_m):
+    """@brief 求棱长（米）、曲线上的中点（米，可为 None）、length_source。
+
+    不用 GetCurveParams2 的 t0/t1（和 GetCurve 的参数空间对不上，见 #38），
+    改用它给的起点、终点（准确），经 ReverseEvaluate 换算成曲线自己的参数再 GetLength3。
+    闭合棱：圆取 2πr，其他取曲线自身参数范围。ReverseEvaluate 失败或结果不合理时退回弦长，
+    length_source 记 "chord_fallback"（闭合棱无弦长可退，返回 (None, None, ...) 由调用方记错误）。
+    COM 调用都可注入，真机待验证。
+    """
+    chord = math.dist(start_m, end_m)
+    if chord < _CLOSED_TOL_M:
+        if is_circle and circle_radius_m and circle_radius_m > 0:
+            return 2.0 * math.pi * circle_radius_m, None, "circle"
+        span = end_params(curve)
+        if span is None:
+            return None, None, "closed_unavailable"
+        return float(get_com_member(curve, "GetLength3", *span)), None, "curve_span"
+
+    t0 = reverse_evaluate(curve, start_m)
+    t1 = reverse_evaluate(curve, end_m)
+    if t0 is not None and t1 is not None and t0 != t1:
+        low, high = sorted((t0, t1))
+        length = float(get_com_member(curve, "GetLength3", low, high))
+        if not math.isfinite(length) or length <= 0:
+            raise ValueError("GetLength3 返回非有限或非正长度")
+        # 曲线长度不可能短于弦长；短了说明参数落错了位置（如周期曲线绕了反向）。
+        if length >= chord * (1 - 1e-6):
+            mid = evaluate_point(curve, (low + high) / 2.0)
+            if mid is not None:
+                d0, d1 = math.dist(mid, start_m), math.dist(mid, end_m)
+                limit = length * (1 + 1e-6)
+                if d0 <= limit and d1 <= limit and d0 + d1 >= chord * (1 - 1e-6):
+                    return length, mid, "reverse_evaluate"
+            return length, None, "reverse_evaluate"
+    return chord, None, "chord_fallback"
+
+
 def _positive_mm(value):
     """@brief 拒绝无效/非有限几何量，避免 NaN 在筛选比较中穿透。"""
     result = float(value) * _MM_PER_M
@@ -141,6 +230,7 @@ def describe_edge(edge, index=0):
     descriptor = {
         "index": index,
         "length_mm": None,
+        "length_source": None,
         "mid_point_mm": None,
         "direction": None,
         "is_line": None,
@@ -151,19 +241,11 @@ def describe_edge(edge, index=0):
         "edge": edge,
     }
 
-    curve_params = None
     curve = None
-    span = None
     try:
         curve = _edge_curve(edge)
     except Exception as exc:
         descriptor["errors"].append(f"读取曲线失败: {exc}")
-    if curve is not None:
-        try:
-            curve_params = list(get_com_member(edge, "GetCurveParams2") or [])
-            span = _curve_span(curve_params)
-        except Exception as exc:
-            descriptor["errors"].append(f"读取曲线参数失败: {exc}")
     try:
         if curve is not None:
             is_line, is_circle = get_com_member(curve, "IsLine"), get_com_member(curve, "IsCircle")
@@ -173,15 +255,8 @@ def describe_edge(edge, index=0):
     except Exception as exc:
         descriptor["errors"].append(f"读取曲线类型失败: {exc}")
 
-    # 边长：IEdge 没有 GetLength，长度在 ICurve::GetLength3(起参, 止参) 上。
-    try:
-        if curve is not None and span is not None:
-            descriptor["length_mm"] = _positive_mm(get_com_member(curve, "GetLength3", *span))
-    except Exception as exc:
-        descriptor["errors"].append(f"读取边长失败: {exc}")
-
-    # 中点优先用边的起止顶点（IEdge::GetStartVertex/GetEndVertex），
-    # 这是不受曲线参数排列差异影响的方式。
+    # 起止点：优先 IEdge::GetStartVertex/GetEndVertex；读不到再取 GetCurveParams2 前 6 个 double。
+    # 两者都是准的；GetCurveParams2 的 t0/t1 和 GetCurve 的参数空间对不上（#38），不再使用。
     start_mm = end_mm = None
     endpoint_error = None
     try:
@@ -193,30 +268,51 @@ def describe_edge(edge, index=0):
         endpoint_error = exc
         start_mm = end_mm = None
 
-    if span is not None and (not start_mm or not end_mm):
-        start_mm, end_mm = _to_mm(curve_params[:3]), _to_mm(curve_params[3:6])
-    if endpoint_error is not None and (not start_mm or not end_mm):
-        descriptor["errors"].append(f"读取端点失败: {endpoint_error}")
-    if start_mm and end_mm and len(start_mm) >= 3 and len(end_mm) >= 3 and all(math.isfinite(v) for v in start_mm + end_mm):
-        descriptor["mid_point_mm"] = [
-            round((start_mm[axis] + end_mm[axis]) / 2.0, 6) for axis in range(3)
-        ]
-        if descriptor["is_line"] is True:
-            descriptor["direction"] = _normalize(
-                [end_mm[axis] - start_mm[axis] for axis in range(3)]
-            )
+    if not start_mm or not end_mm:
+        try:
+            params = [float(v) for v in list(get_com_member(edge, "GetCurveParams2") or [])[:6]]
+            if len(params) != 6 or not all(math.isfinite(v) for v in params):
+                raise ValueError("GetCurveParams2 前 6 个值必须是有限坐标")
+            start_mm, end_mm = _to_mm(params[:3]), _to_mm(params[3:6])
+        except Exception as exc:
+            descriptor["errors"].append(f"读取端点失败: {endpoint_error or exc}")
 
-    # 直径：ICurve::CircleParams 的第 7 个元素是半径。
+    # 圆半径（米）：ICurve::CircleParams 第 7 项；闭合圆的棱长用 2πr。
     # 短圆弧的直径可以远大于弧长，不能用两者的比例限制直径。
+    radius_m = None
     if descriptor["is_circle"] and curve is not None:
         try:
             circle = list(get_com_member(curve, "CircleParams") or [])
             if len(circle) != 7 or not all(math.isfinite(float(value)) for value in circle):
                 raise ValueError("CircleParams 必须返回七个有限数值")
-            descriptor["diameter_mm"] = _positive_mm(float(circle[6]) * 2.0)
+            radius_m = float(circle[6])
+            descriptor["diameter_mm"] = _positive_mm(radius_m * 2.0)
         except Exception as exc:
             descriptor["errors"].append(f"读取直径失败: {exc}")
-    elif descriptor["is_line"] is True and descriptor["direction"] is None and curve is not None:
+
+    # 边长与曲线上的中点：参数由起止点经 ReverseEvaluate 反求，见 _edge_length_and_mid。
+    chord_mid_mm = None
+    if start_mm and end_mm:
+        chord_mid_mm = [(start_mm[axis] + end_mm[axis]) / 2.0 for axis in range(3)]
+        if descriptor["is_line"] is True:
+            descriptor["direction"] = _normalize([end_mm[axis] - start_mm[axis] for axis in range(3)])
+        if curve is not None:
+            try:
+                length_m, curve_mid_m, source = _edge_length_and_mid(
+                    curve, [v / _MM_PER_M for v in start_mm], [v / _MM_PER_M for v in end_mm],
+                    bool(descriptor["is_circle"]), radius_m)
+                if length_m is None:
+                    raise ValueError("闭合曲线取不到参数范围")
+                descriptor["length_mm"] = _positive_mm(length_m)
+                descriptor["length_source"] = source
+                if curve_mid_m is not None:
+                    chord_mid_mm = _to_mm(curve_mid_m)
+            except Exception as exc:
+                descriptor["errors"].append(f"读取边长失败: {exc}")
+    if chord_mid_mm is not None:
+        descriptor["mid_point_mm"] = [round(v, 6) for v in chord_mid_mm]
+
+    if descriptor["is_line"] is True and descriptor["direction"] is None and curve is not None:
         try:
             line = [float(value) for value in get_com_member(curve, "LineParams")]
             if len(line) != 6 or not all(math.isfinite(value) for value in line):
