@@ -167,10 +167,12 @@ def _simple_sheet(drawing, recipe, get):
     }
 
 
-def _leader_attachment(note, views, recipe, catalog, bounds):
+def _leader_attachment(note, views, recipe, catalog, bounds, crosscheck=None):
     """指引线注释：箭头点投影到所在视图，附着到最近的实体；容差内找不到会抛错。"""
     leader = note["leader"]
     view = views[leader["view"]]
+    if crosscheck:
+        crosscheck(view, leader["view"])
     center, scale = read_view_values(view)
     target = {k: leader[k] for k in ("pointMm", "edge") if k in leader}
     resolved = resolve_target(
@@ -180,7 +182,7 @@ def _leader_attachment(note, views, recipe, catalog, bounds):
     return view, resolved
 
 
-def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None):
+def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None, crosscheck=None):
     results = []
     for dim in recipe["dimensions"]:
         drawing.ClearSelection2(True)
@@ -217,7 +219,7 @@ def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None
         if note.get("entity"):
             entity = resolve_entity(note["entity"], catalog)
         elif note.get("leader"):
-            view, resolved = _leader_attachment(note, views, recipe, catalog, bounds)
+            view, resolved = _leader_attachment(note, views, recipe, catalog, bounds, crosscheck)
             entity = resolved["object"]
             if leader_out is not None:
                 leader_out.append({"text": note["text"], "attached": summary(resolved)})
@@ -371,9 +373,20 @@ def generate_drawing(recipe_source, output_dir, *, source_model=None, version=No
                     drawing, views, recipe, bounds
                 )
             leader_notes = []
+            crosscheck = None
+            if uses_model_targets(recipe):
+                from .drawing_model_target import default_transform_points, make_crosscheck
+
+                crosscheck = make_crosscheck(
+                    recipe, bounds,
+                    lambda v, pts: default_transform_points(session.sw, v, pts),
+                    recipe.get("projectionToleranceMm"),
+                )
             result["created_dimensions"] = _annotate(
-                drawing, views, recipe, catalog, get, bounds, leader_notes
+                drawing, views, recipe, catalog, get, bounds, leader_notes, crosscheck
             )
+            if crosscheck:
+                result["projection_crosscheck"] = crosscheck.report
             if leader_notes:
                 result["leader_notes"] = leader_notes
             if not drawing.ForceRebuild3(False) or not session.save(drawing, str(drw)):

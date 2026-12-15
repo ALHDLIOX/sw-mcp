@@ -287,3 +287,86 @@ def test_existing_entity_note_unchanged():
     drawing, out = _annotate(recipe, {"Front": front})
     assert front.selected == [("v_groove", False)] and out == []
     assert drawing.notes[0].annotation.leader[0] == 1
+
+
+# ---- 平局：前后重合的实体按模型三维距离选 ----
+
+def test_coincident_entities_prefer_nearest_in_model_space():
+    # Front 视图：z=0 与 z=40 的两个顶点投影重合；目录里远的排在前。
+    catalog = [
+        {"type": "vertex", "pointMm": [5, 5, 0], "object": "back"},
+        {"type": "vertex", "pointMm": [5, 5, 40], "object": "front"},
+    ]
+    for z, want in ((40, "front"), (0, "back")):
+        got = resolve_target({"pointMm": [5, 5, z]}, "Front", _recipe(), catalog, BOUNDS, [180, 187], 2.0)
+        assert got["object"] == want
+
+
+def test_coincident_edges_prefer_nearest_in_model_space():
+    catalog = [
+        {"type": "line", "startMm": [-5, 5, 0], "endMm": [5, 5, 0], "object": "back"},
+        {"type": "line", "startMm": [-5, 5, 40], "endMm": [5, 5, 40], "object": "front"},
+    ]
+    edge = {"edge": {"startMm": [5, 5, 40], "endMm": [-5, 5, 40]}}
+    assert resolve_target(edge, "Front", _recipe(), catalog, BOUNDS, [180, 187], 2.0)["object"] == "front"
+
+
+# ---- ModelToViewTransform 交叉核对 ----
+
+def _transform_for(view_name, scale=SCALE, flip_up=False):
+    from scripts.drawing_model_target import view_frame
+
+    axes = view_frame(view_name, _recipe())["axes"]
+
+    def tp(view, pts):
+        out = []
+        for p in pts:
+            u = axes[0][1] * p[axes[0][0]] * scale
+            v = axes[1][1] * p[axes[1][0]] * scale * (-1 if flip_up else 1)
+            out.append([u + 1234, v - 99])  # 任意视图原点：只比相对位移
+        return out
+
+    return tp
+
+
+def test_crosscheck_passes_and_reports_ok():
+    from scripts.drawing_model_target import make_crosscheck
+
+    check = make_crosscheck(_recipe(), BOUNDS, _transform_for("Section_B"))
+    view = FakeView("Section_B", CENTER, SCALE)
+    check(view, "Section_B")
+    check(view, "Section_B")
+    assert check.report == {"Section_B": "ok"}
+
+
+def test_crosscheck_mismatch_raises():
+    from scripts.drawing_model_target import make_crosscheck
+
+    check = make_crosscheck(_recipe(), BOUNDS, _transform_for("Section_B", flip_up=True))
+    with pytest.raises(ValueError, match="ModelToViewTransform 不一致"):
+        check(FakeView("Section_B", CENTER, SCALE), "Section_B")
+
+
+def test_crosscheck_unavailable_is_skipped_not_fatal():
+    from scripts.drawing_model_target import make_crosscheck
+
+    def boom(view, pts):
+        raise RuntimeError("no api")
+
+    check = make_crosscheck(_recipe(), BOUNDS, boom)
+    check(FakeView("Section_B", CENTER, SCALE), "Section_B")
+    assert check.report["Section_B"].startswith("skipped")
+
+
+def test_leader_note_runs_crosscheck_before_creating_note():
+    from scripts.drawing_model_target import make_crosscheck
+
+    recipe = load_recipe(_leader_recipe())
+    recipe["dimensions"] = []
+    drawing = FakeDrawing()
+    check = make_crosscheck(recipe, BOUNDS, _transform_for("Section_B", flip_up=True))
+    with pytest.raises(ValueError, match="不一致"):
+        native_drawing._annotate(
+            drawing, {"Section_B": FakeView("Section_B", CENTER, SCALE)}, recipe, CATALOG, _get, BOUNDS, [], check
+        )
+    assert drawing.notes == []
