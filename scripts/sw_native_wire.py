@@ -1,9 +1,11 @@
 """带显式目标与证据的原生圆截面路径、STEP 导入和组件替换。"""
 from __future__ import annotations
-import json, math, os, re, subprocess
+import json, logging, math, os, re, subprocess
 from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+log = logging.getLogger(__name__)
 
 # @brief 允许最大合法规格通过标准输入传输，同时限制本机子进程的请求体积。
 MAX_NATIVE_REQUEST_BYTES = 1024 * 1024
@@ -70,6 +72,7 @@ class ReplaceInput(Target):
     component_name: str = Field(min_length=1)
     replacement_path: str = Field(min_length=1)
     configuration: str = ''
+    all_instances: bool = False
 
 class DeleteInput(Target):
     body_names: list[str] = Field(min_length=1,max_length=256)
@@ -85,6 +88,13 @@ def invoke_native(sw, target, action, **values):
     model=get(sw,'ActiveDoc')
     if model is None or os.path.normcase(os.path.abspath(get(model,'GetPathName')))!=os.path.normcase(os.path.abspath(str(expected))):
         raise ValueError('Active document target mismatch')
+    if action=='replace':
+        # 组件替换走 Python COM（sw_component_replace），校验按对象对应而不是按实例名
+        from scripts.sw_component_replace import replace_components
+        result=replace_components(sw,model,values['component_name'],values['replacement_path'],values.get('configuration',''),bool(values.get('all_instances',False)))
+        if result.get('status')=='ok':
+            result.update(process_id=int(get(sw,'GetProcessID')),save_requested=False,manual_review_required=True,document={'title':get(model,'GetTitle'),'path':get(model,'GetPathName'),'type':int(get(model,'GetType'))})
+        return result
     install=Path(discover_installation('solidworks')['executable']).parent
     interop=next((p for p in [install/'api/redist',install] if (p/'SolidWorks.Interop.sldworks.dll').is_file()),None)
     if not interop: raise FileNotFoundError('Installed SOLIDWORKS PIA not found')
@@ -92,7 +102,11 @@ def invoke_native(sw, target, action, **values):
     request=json.dumps(payload,ensure_ascii=False,allow_nan=False)
     if len(request.encode('utf-8'))>MAX_NATIVE_REQUEST_BYTES: raise ValueError('Native request exceeds 1 MiB')
     proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(Path(__file__).with_suffix('.ps1')),'-InteropRoot',str(interop)],input=request,capture_output=True,encoding='utf-8',errors='replace',timeout=240,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    if proc.returncode: raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
+    if proc.returncode:
+        detail=(proc.stderr.strip() or proc.stdout.strip())
+        log.error('native %s failed (rc=%s): %s',action,proc.returncode,detail)
+        first=next((l.strip() for l in detail.splitlines() if l.strip()),'')
+        raise RuntimeError(f'原生操作 {action} 失败：{first[:200]}' if first else f'原生操作 {action} 失败')
     return json.loads(proc.stdout.lstrip('\ufeff'))
 
 
@@ -230,10 +244,10 @@ def register_tools(mcp, connect, run_locked, response_enum):
 
     @mcp.tool(name='solidworks_replace_component_preserving_transform',annotations={'readOnlyHint':False,'destructiveHint':False})
     def replace(params:ReplaceInput)->str:
-        """按精确实例名替换一个固定组件，保留变换并校验其余组件；不保存。"""
+        """按精确实例名替换固定组件，保留变换并校验其余组件；all_instances=true 时替换源零件的全部实例，返回新旧实例名对照；不保存。"""
         path=Path(params.replacement_path)
         if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in {'.sldprt','.sldasm'}: raise ValueError('Existing absolute native component required')
-        return run(params,'replace',component_name=params.component_name,replacement_path=str(path),configuration=params.configuration)
+        return run(params,'replace',component_name=params.component_name,replacement_path=str(path),configuration=params.configuration,all_instances=params.all_instances)
 
     @mcp.tool(name='solidworks_exclude_reviewed_bodies',annotations={'readOnlyHint':False,'destructiveHint':False})
     def exclude(params:DeleteInput)->str:
