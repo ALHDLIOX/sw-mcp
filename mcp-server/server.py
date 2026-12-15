@@ -3784,6 +3784,7 @@ def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
 
     def op():
         sw, asm = _active_assembly_required()
+        add_errors = []
         component = assembly_add_component(
             asm,
             params.path,
@@ -3792,9 +3793,10 @@ def solidworks_add_component(params: SolidWorksAddComponentInput) -> str:
             mm(params.z_mm),
             config_name=params.config_name,
             sw=sw,
+            error_sink=add_errors,
         )
         if component is None:
-            raise RuntimeError(f"AddComponent4 failed: {params.path}")
+            raise RuntimeError(f"AddComponent failed: {params.path}（{add_errors[-1] if add_errors else '未知步骤'}）")
         resolve_component(component)
         fixed = None
         transform = None
