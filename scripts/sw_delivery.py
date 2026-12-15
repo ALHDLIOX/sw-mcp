@@ -876,7 +876,7 @@ def _connect_comtypes_solidworks(client, progids: list[str], *, expected_pid=Non
             except Exception as exc:
                 last_error = exc
         if before is None:
-            raise SolidWorksConnectionError("SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go", "进程清单不可读，已阻止不确定的构造")
+            raise SolidWorksConnectionError("SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go", f"进程清单不可读，已阻止不确定的构造（附着失败: {type(last_error).__name__ if last_error else '无'}）")
         if expected_pid is not None and int(expected_pid) not in before:
             raise SolidWorksConnectionError("SW_INSTANCE_NOT_READY", "pack_and_go", "父实例已不可确认，已阻止回退启动")
         for progid in progids:
@@ -902,6 +902,7 @@ def _comtypes_pack_and_go(
     include_suppressed: bool,
     flatten: bool,
     dependencies: list[str] | None = None,
+    sw=None,
 ) -> dict[str, Any]:
     """@brief 进程隔离地执行 comtypes 兜底 Pack and Go。
 
@@ -909,7 +910,7 @@ def _comtypes_pack_and_go(
     服务引起，因此子进程仍须绑定父 PID，不能把进程隔离当成实例归属证据。
     """
     # 父进程只读确认身份；子进程必须附着到同一 2026 实例，不能自行拉起替代实例。
-    expected_pid = _pack_parent_pid()
+    expected_pid = _pack_parent_pid(sw)
     payload = {
         "expected_pid": expected_pid,
         "source_path": source_path,
@@ -1068,18 +1069,42 @@ def _comtypes_documents(sw):
         raise SolidWorksConnectionError("SW_DOCUMENT_STATE_UNAVAILABLE", "pack_and_go", f"回退无法回读文档清单: {type(error).__name__}: {error}") from error
 
 
-def _pack_parent_pid():
-    """@brief 优先使用 ROT 身份；隐藏实例未注册 ROT 时要求唯一明确的 2026 PID。"""
+def _pack_parent_pid(sw=None):
+    """@brief 确认回退要绑定的父实例 PID。
+
+    调用方已持有本次连接的 sw（服务里读文档、枚举依赖用的就是它）时，直接取它的 PID：
+    这是已验证的同一实例，不依赖线程里的 ROT 查询或进程清单（#46：ROT 在线程池线程里
+    取不到、进程清单读不出年份时，会把正常运行的单实例误判为身份不明）。没有 sw 时仍走
+    ROT，再退到“进程清单里唯一的 2026 实例”；都确认不了就拦截，错误里带上看到的情况。
+    """
+    if sw is not None:
+        try:
+            pid = int(get_com_member(sw, "GetProcessID"))
+            year = get_sw_version(sw)["year"]
+        except Exception as error:
+            raise SolidWorksConnectionError(
+                "SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go",
+                f"无法读取已连接实例的 PID/版本，已阻止回退（{type(error).__name__}）") from error
+        if pid <= 0:
+            raise SolidWorksConnectionError("SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go", f"已连接实例的 PID 无效（{pid}），已阻止回退")
+        if year != 2026:
+            raise SolidWorksConnectionError("SW_VERSION_MISMATCH", "pack_and_go", f"Pack and Go 回退只验收 SolidWorks 2026，当前实例为 {year}")
+        return pid
+    rot_notes = []
     for progid in ("SldWorks.Application.34", "SldWorks.Application"):
         try:
             active = win32com_client.GetActiveObject(progid)
             if get_sw_version(active)["year"] == 2026:
                 return int(get_com_member(active, "GetProcessID"))
-        except Exception:
-            continue
+            rot_notes.append(f"{progid}: 非 2026")
+        except Exception as error:
+            rot_notes.append(f"{progid}: {type(error).__name__}")
     processes = solidworks_processes()
     if processes is None or len(processes) != 1 or next(iter(processes.values())) != 2026:
-        raise SolidWorksConnectionError("SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go", "无法唯一确认父实例 PID，已阻止回退")
+        seen = "进程清单不可读" if processes is None else f"进程清单(PID→年份)={dict(processes)}"
+        raise SolidWorksConnectionError(
+            "SW_PROCESS_STATE_UNAVAILABLE", "pack_and_go",
+            f"无法唯一确认父实例 PID，已阻止回退；ROT: {'; '.join(rot_notes)}；{seen}")
     return next(iter(processes))
 
 
@@ -1094,6 +1119,7 @@ def pack_and_go(
     flatten: bool = False,
     overwrite: bool = False,
     fallback_policy: str = "stage_dependencies",
+    sw=None,
 ) -> dict[str, Any]:
     """执行原生 Pack and Go，并按策略处理不同版本的依赖枚举缺失。
 
@@ -1150,6 +1176,7 @@ def pack_and_go(
                 include_suppressed=include_suppressed,
                 flatten=flatten,
                 dependencies=required_dependencies,
+                sw=sw,
             )
         except Exception as comtypes_exc:
             if isinstance(comtypes_exc, SolidWorksConnectionError):

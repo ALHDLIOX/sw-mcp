@@ -4420,10 +4420,11 @@ def solidworks_pack_and_go_tool(params: SolidWorksPackAndGoInput) -> str:
     """Run the native Pack and Go API into a protected output directory."""
 
     def op():
-        _sw, model = _active_model_required()
+        sw, model = _active_model_required()
         result = pack_and_go(
             model,
             params.output_dir,
+            sw=sw,
             include_drawings=params.include_drawings,
             include_simulation_results=params.include_simulation_results,
             include_toolbox_components=params.include_toolbox_components,
