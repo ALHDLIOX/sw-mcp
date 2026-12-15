@@ -140,6 +140,13 @@ def _pair_text(item: Dict[str, Any]) -> str:
     return "\n".join(f"{c.get('name', '')}\n{c.get('path', '')}" for c in item.get("components") or []).lower()
 
 
+def _stable_key(item: Dict[str, Any]):
+    """体积从大到小，再按组件名。SolidWorks 每次检测返回的顺序不固定（318 真机，#92），
+    按检测顺序分页会重复和漏项，所以先排成确定的顺序再切页。"""
+    names = sorted(str(c.get("name") or "") for c in item.get("components") or [])
+    return (-(item.get("volume_mm3") or 0.0), names)
+
+
 def shape_interference(result: Dict[str, Any], *, summary_only: Optional[bool] = None,
                        limit: Optional[int] = None, offset: Optional[int] = None,
                        name_filter: str = "") -> Dict[str, Any]:
@@ -155,8 +162,9 @@ def shape_interference(result: Dict[str, Any], *, summary_only: Optional[bool] =
     if default_call and len(items) <= INTERFERENCE_THRESHOLD:
         return result
     base = {k: v for k, v in result.items() if k != "items"}
+    items = sorted(items, key=_stable_key)
     if summary_only is True or (summary_only is None and default_call):
-        ranked = sorted(items, key=lambda i: i.get("volume_mm3") or 0.0, reverse=True)
+        ranked = items
         involved = Counter(c.get("name") for i in items for c in i.get("components") or [])
         return {
             **base,
@@ -166,7 +174,7 @@ def shape_interference(result: Dict[str, Any], *, summary_only: Optional[bool] =
             "top_components": [{"name": n, "pairs": c} for n, c in involved.most_common(SUMMARY_TOP_N)],
             "next_offset": None,
             "detail_args": detail_args(DEFAULT_PAGE, name_filter),
-            "hint": "top_by_volume 不是全部；取全部干涉对请带上 detail_args 的参数（按检测顺序），再按 next_offset 翻页；查某个组件用 name_filter。",
+            "hint": "top_by_volume 不是全部；取全部干涉对请带上 detail_args 的参数（按体积从大到小、再按组件名排序），再按 next_offset 翻页；查某个组件用 name_filter。",
         }
     page, meta = paginate(items, limit, offset)
     return {**base, "items": page, **meta}

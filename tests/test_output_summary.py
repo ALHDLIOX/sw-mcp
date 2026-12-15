@@ -165,9 +165,27 @@ def test_interference_paging_covers_all_and_filter():
     result = interference_result(300)
     rows = walk(lambda offset: (lambda p: {**p, "_rows": p["items"]})(
         osum.shape_interference(result, limit=100, offset=offset)))
-    assert [r["index"] for r in rows] == list(range(300))
+    assert sorted(r["index"] for r in rows) == list(range(300))
+    vols = [r["volume_mm3"] for r in rows]
+    assert vols == sorted(vols, reverse=True)
     filt = osum.shape_interference(result, name_filter="b-0<1>", limit=1000)
     assert filt["total"] == len([i for i in range(300) if i % 13 == 0]) and filt["next_offset"] is None
+
+
+def test_interference_paging_stable_when_detection_order_changes():
+    # 318 真机：每次检测返回的顺序不同；按 offset 翻页仍要不重不漏（#92）
+    import random
+    result = interference_result(60)
+    calls = {"n": 0}
+
+    def page(offset):
+        shuffled = dict(result, items=random.Random(calls["n"]).sample(result["items"], 60))
+        calls["n"] += 1
+        p = osum.shape_interference(shuffled, limit=15, offset=offset)
+        return {**p, "_rows": p["items"]}
+
+    rows = walk(page)
+    assert sorted(r["index"] for r in rows) == list(range(60)) and calls["n"] == 4
 
 
 # ---- inspect_hole_features --------------------------------------------------
