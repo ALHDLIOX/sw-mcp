@@ -1833,7 +1833,7 @@ def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_cha
     if volume_before is None or after is None:
         return {"volume_check": "unavailable"}, None
     delta = after - volume_before
-    threshold = 0.01 * theory_mm3 if theory_mm3 else 1e-3
+    threshold = 0.01 * theory_mm3 if theory_mm3 else max(1e-3, 1e-9 * volume_before)
     fields = {"volume_check": "ok", "volume_delta_mm3": round(delta, 6)}
     if theory_mm3:
         fields["expected_volume_mm3"] = round(theory_mm3, 6)
@@ -1848,8 +1848,11 @@ def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_cha
         return fields, None
     deleted, delete_error = False, None
     try:
-        delete_feature(model, name, allow_sketch=False)
-        deleted = True
+        # delete_feature 删失败时不抛异常而是返回 success=False，按实际结果报
+        result = delete_feature(model, name, allow_sketch=False)
+        deleted = bool((result or {}).get("success"))
+        if not deleted:
+            delete_error = str((result or {}).get("message") or (result or {}).get("error") or result)
     except Exception as error:
         delete_error = str(error)
     err = {
@@ -1857,7 +1860,10 @@ def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_cha
         "feature_created": not deleted,
         "feature_name": name,
         "feature_deleted": deleted,
-        "message": hint + (" 已删除刚建的特征。" if deleted else f" 删除特征失败：{delete_error}，请手动 delete_feature。"),
+        "message": hint + (
+            " 已删除刚建的特征，草图保留，可换 direction 后用 solidworks_extrude_sketch 重建。" if deleted
+            else f" 删除特征失败，凸台仍在特征树里，请手动 solidworks_delete_feature。"),
+        **({"errors": [f"删除特征 {name} 失败: {delete_error}"]} if not deleted else {}),
         **{k: v for k, v in fields.items() if k != "status"},
     }
     return fields, err

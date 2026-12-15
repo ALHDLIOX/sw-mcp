@@ -998,3 +998,36 @@ def test_extrude_sketch_boss_warns_when_volume_unchanged(server_mod, monkeypatch
     payload = server_mod.solidworks_extrude_sketch(
         server_mod.SolidWorksExtrudeSketchInput(sketch_name="草图2", depth_mm=3.0))
     assert payload["status"] == "warning" and payload["volume_delta_mm3"] == 0.0
+
+
+def test_boss_fail_delete_returns_success_false_reports_not_deleted(server_mod, monkeypatch):
+    _volume_pipeline(server_mod, monkeypatch, [1000.0, 1000.0], [])
+    monkeypatch.setattr(server_mod, "delete_feature",
+                        lambda model, name, **kw: {"success": False, "message": "EditDelete 未生效"}, raising=False)
+    payload = _boss(server_mod, fail_on_no_volume_change=True)
+    assert payload["status"] == "error" and payload["feature_deleted"] is False
+    assert payload["feature_created"] is True
+    assert "EditDelete 未生效" in payload["errors"][0]
+
+
+def test_boss_fail_delete_raises_reports_not_deleted(server_mod, monkeypatch):
+    _volume_pipeline(server_mod, monkeypatch, [1000.0, 1000.0], [])
+
+    def boom(model, name, **kw):
+        raise LookupError("找不到特征")
+    monkeypatch.setattr(server_mod, "delete_feature", boom, raising=False)
+    payload = _boss(server_mod, fail_on_no_volume_change=True)
+    assert payload["feature_deleted"] is False and "找不到特征" in payload["errors"][0]
+
+
+def test_read_volume_mm3_branches():
+    from scripts import sw_measure
+
+    def model_with(mass_property):
+        ext = types.SimpleNamespace(CreateMassProperty=lambda: mass_property)
+        return types.SimpleNamespace(Extension=ext)
+
+    assert sw_measure.read_volume_mm3(model_with(types.SimpleNamespace(Volume=2e-6))) == pytest.approx(2000.0)
+    assert sw_measure.read_volume_mm3(model_with(types.SimpleNamespace(Volume=lambda: 1e-6))) == pytest.approx(1000.0)
+    assert sw_measure.read_volume_mm3(model_with(None)) is None
+    assert sw_measure.read_volume_mm3(object()) is None
