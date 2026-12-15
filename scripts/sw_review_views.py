@@ -64,15 +64,34 @@ def _same_numbers(first: Sequence[float], second: Sequence[float]) -> bool:
     )
 
 
+def _make_math(sw: Any, method: str, values: Sequence[float]) -> Any:
+    """用 MathUtility 按数组新建 MathTransform / MathVector。
+
+    真机待验证：带参方法要 _FlagAsMethod，参数用 SAFEARRAY(double)（做法同 sw_assembly.create_math_transform）。
+    """
+    import pythoncom  # noqa: PLC0415  仅真机路径需要
+    from win32com.client import VARIANT  # noqa: PLC0415
+    utility = _member(sw, "GetMathUtility")
+    if hasattr(utility, "_FlagAsMethod"):
+        utility._FlagAsMethod(method)
+    made = getattr(utility, method)(VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, tuple(float(v) for v in values)))
+    if made is None:
+        raise RuntimeError(f"MathUtility.{method} 返回空")
+    return made
+
+
 @dataclass
 class ViewOps:
     """会读写 SolidWorks 状态的 COM 调用；默认实现真机待验证，测试里整体替换。"""
 
-    # 读视图状态：返回 {"orientation": MathTransform, "orientation_data": [...], "scale": float, "translation": [...]}，
-    # 取不到活动视图返回 None。真机待验证：IModelDoc2.ActiveView 的 Orientation3 / Scale2 / Translation3
+    # 读视图状态：返回 {"orientation_data": [16 个数], "scale": float, "translation_data": [3 个数]}，
+    # 都是复制出来的数，不留 COM 对象（它们可能是活对象）；取不到活动视图返回 None，某项读不到抛错。
+    # 真机待验证：IModelDoc2.ActiveView 的 Orientation3（MathTransform）/ Scale2 / Translation3（MathVector），
+    # 两个对象都读 ArrayData
     read_view: Callable[[Any], Optional[Dict[str, Any]]] = None  # type: ignore[assignment]
-    # 写回视图状态。真机待验证：给 ModelView 的 Orientation3 / Scale2 / Translation3 属性赋值
-    write_view: Callable[[Any, Dict[str, Any]], None] = None  # type: ignore[assignment]
+    # 写回视图状态：(sw, model, state)。真机待验证：sw.GetMathUtility() 的 CreateTransform / CreateVector
+    # 重建后，赋给 ModelView 的 Orientation3 / Translation3，再写 Scale2
+    write_view: Callable[[Any, Any, Dict[str, Any]], None] = None  # type: ignore[assignment]
     # 偏好读写：kind 是 "toggle" 或 "int"。真机待验证：ISldWorks.Get/SetUserPreferenceToggle / IntegerValue
     read_preference: Callable[[Any, int, str], Any] = None  # type: ignore[assignment]
     write_preference: Callable[[Any, int, str, Any], None] = None  # type: ignore[assignment]
@@ -89,22 +108,25 @@ class ViewOps:
                 view = getattr(model, "ActiveView", None)
                 if view is None:
                     return None
-                orientation = _member(view, "Orientation3")
-                return {
-                    "orientation": orientation,
-                    "orientation_data": _numbers(_member(orientation, "ArrayData")) if orientation is not None else None,
-                    "scale": float(_member(view, "Scale2")),
-                    "translation": _numbers(_member(view, "Translation3")),
-                }
+                state: Dict[str, Any] = {}
+                for key, member, size in (("orientation_data", "Orientation3", 16), ("translation_data", "Translation3", 3)):
+                    try:
+                        obj = _member(view, member)
+                        data = _numbers(_member(obj, "ArrayData")) if obj is not None else None
+                    except Exception:
+                        data = None
+                    if data is None or len(data) != size:
+                        raise RuntimeError(f"读不到 {member} 的 ArrayData")
+                    state[key] = data
+                state["scale"] = float(_member(view, "Scale2"))
+                return state
             self.read_view = read_view
         if self.write_view is None:
-            def write_view(model: Any, state: Dict[str, Any]) -> None:
+            def write_view(sw: Any, model: Any, state: Dict[str, Any]) -> None:
                 view = model.ActiveView
-                if state.get("orientation") is not None:
-                    view.Orientation3 = state["orientation"]
+                view.Orientation3 = _make_math(sw, "CreateTransform", state["orientation_data"])
+                view.Translation3 = _make_math(sw, "CreateVector", state["translation_data"])
                 view.Scale2 = state["scale"]
-                if state.get("translation") is not None:
-                    view.Translation3 = state["translation"]
             self.write_view = write_view
         if self.read_preference is None:
             def read_preference(sw: Any, preference: int, kind: str) -> Any:
@@ -169,6 +191,9 @@ def resolve_components(model: Any, names: Sequence[str]) -> List[Tuple[str, Any]
         if len(same) == 1:
             resolved.append((same[0], by_name[same[0]]))
             continue
+        if len(same) > 1:
+            problems.append(f"组件名 {name!r} 有多个同名候选：{'、'.join(same[:CANDIDATE_LIMIT])}")
+            continue
         pool = list(by_name)
         near = [n for n in pool if name.lower() in n.lower() or n.lower() in name.lower()]
         near += [n for n in difflib.get_close_matches(name, pool, n=CANDIDATE_LIMIT, cutoff=0.3) if n not in near]
@@ -196,8 +221,17 @@ class ReviewStateGuard:
     preferences: Dict[int, Tuple[str, Any]] = field(default_factory=dict)
     pref_errors: Dict[int, str] = field(default_factory=dict)
     visibility: List[Tuple[str, Any, int]] = field(default_factory=list)
+    save_flag_before: Optional[bool] = None
+
+    def _save_flag(self) -> Optional[bool]:
+        """文档是否有未保存修改（GetSaveFlag）；读不到返回 None。真机待验证：属性或方法形态。"""
+        try:
+            return bool(_member(self.model, "GetSaveFlag"))
+        except Exception:
+            return None
 
     def snapshot(self) -> None:
+        self.save_flag_before = self._save_flag()
         try:
             self.view = self.ops.read_view(self.model)
             if self.view is None:
@@ -270,16 +304,15 @@ class ReviewStateGuard:
             failures.append(f"视图方向和缩放未恢复: {self.view_error or '没有记下原状态'}")
         else:
             try:
-                self.ops.write_view(self.model, self.view)
+                self.ops.write_view(self.sw, self.model, self.view)
                 _member(self.model, "GraphicsRedraw2")
                 now = self.ops.read_view(self.model) or {}
+                # 回读缺项一律算不一致，不能跳过核对
                 same = (
                     now.get("scale") is not None
                     and math.isclose(now["scale"], self.view["scale"], rel_tol=_NUMBER_TOL, abs_tol=_NUMBER_TOL)
-                    and (self.view.get("orientation_data") is None
-                         or _same_numbers(now.get("orientation_data") or [], self.view["orientation_data"]))
-                    and (self.view.get("translation") is None
-                         or _same_numbers(now.get("translation") or [], self.view["translation"]))
+                    and _same_numbers(now.get("orientation_data") or [], self.view["orientation_data"])
+                    and _same_numbers(now.get("translation_data") or [], self.view["translation_data"])
                 )
                 if not same:
                     raise RuntimeError("回读的方向、缩放或平移与原值不符")
@@ -287,8 +320,25 @@ class ReviewStateGuard:
             except Exception as exc:
                 result["view"] = "failed"
                 failures.append(f"视图方向和缩放未恢复: {exc}")
+        result["save_flag"] = {"before": self.save_flag_before, "after": self._save_flag()}
         result["failures"] = failures
         return result
+
+
+def validate_views(model: Any, views: Sequence[str]) -> None:
+    """views 里的名字必须是标准视角或模型里的命名视图，否则在动任何状态之前报错并列出可用名字。"""
+    from scripts import sw_review  # noqa: PLC0415
+
+    try:
+        named = [str(n) for n in (_member(model, "GetModelViewNames") or [])]
+    except Exception:
+        named = []
+    standard = list(sw_review.STANDARD_VIEWS)
+    bad = [v for v in views if v.lower() not in sw_review.STANDARD_VIEWS and v not in named]
+    if bad:
+        raise RuntimeError(
+            f"未知视角 {'、'.join(repr(v) for v in bad)}。标准视角: {'、'.join(standard)}；"
+            f"命名视图: {'、'.join(named[:20]) or '无'}")
 
 
 def make_preview_saver(views: Optional[Sequence[str]], targets: Sequence[Any], width: Optional[int],
@@ -338,7 +388,9 @@ def run_review_with_state_guard(
         from scripts import sw_review  # noqa: PLC0415
         run_review = sw_review.run_review
 
-    # 先解析名字：找不到就在动任何状态之前报错
+    # 先校验视角、解析名字：不对就在动任何状态之前报错
+    if views:
+        validate_views(model, views)
     resolved = resolve_components(model, zoom_to_components) if zoom_to_components else []
     targets = [comp for _name, comp in resolved]
 

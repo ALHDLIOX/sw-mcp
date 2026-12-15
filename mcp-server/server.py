@@ -1426,7 +1426,8 @@ class SolidWorksReviewInput(BaseInput):
     )
     hide_others: bool = Field(
         default=False,
-        description="Hide the other top-level components while capturing (needs zoom_to_components); visibility is restored afterwards.",
+        description="Hide the other top-level components while capturing (needs zoom_to_components); visibility is "
+                    "restored afterwards, but the document may stay flagged as modified (see restore.save_flag).",
     )
     image_width: Optional[int] = Field(default=None, ge=200, le=8000, description="Preview width in px. Default 1600.")
     image_height: Optional[int] = Field(default=None, ge=200, le=8000, description="Preview height in px. Default 1000.")
@@ -4485,8 +4486,9 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
 
     def op():
         sw, model = _active_model_required()
+        now = datetime.now()
         output_dir = params.output_dir or str(
-            SERVER_DIR.parent / "output" / "review" / datetime.now().strftime("%Y%m%d-%H%M%S")
+            SERVER_DIR.parent / "output" / "review" / f"{now:%Y%m%d-%H%M%S}-{now.microsecond // 1000:03d}"
         )
         outcome = sw_review_views.run_review_with_state_guard(
             sw, model, output_dir, params.basename,
@@ -4502,7 +4504,8 @@ def solidworks_review_active(params: SolidWorksReviewInput = SolidWorksReviewInp
         evaluation = report.get("evaluation") or {}
         status = "failed" if evaluation.get("status") == "fail" else "review_required" if evaluation.get("manual_review_required") else "ok"
         return {
-            "status": "restore_failed" if restore["failures"] else status,
+            # 审查结论 fail 时保持 failed；恢复失败此时只体现在 restore_failures
+            "status": "restore_failed" if restore["failures"] and status != "failed" else status,
             "output_dir": output_dir,
             "views": list(params.views) if params.views else None,
             "zoomed_components": outcome["zoomed_components"],

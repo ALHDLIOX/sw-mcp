@@ -615,6 +615,11 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
     return str(output_path)
 
 
+def _safe_view_filename(view):
+    """视图名转文件名片段：Windows 不允许的字符（如 *Front 里的 *）和空白换成下划线。"""
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", str(view)).strip("_") or "view"
+
+
 def save_review_previews(model, output_dir, basename="review", views=None, width=1600, height=1000, zoom_fn=None):
     """
     导出多视角预览图。
@@ -633,7 +638,7 @@ def save_review_previews(model, output_dir, basename="review", views=None, width
     views = views or ("isometric", "front", "top", "right")
     output_dir = _expand_path(output_dir)
     return [
-        save_preview(model, output_dir / f"{basename}_{view}.bmp", view, width, height, zoom_fn)
+        save_preview(model, output_dir / f"{basename}_{_safe_view_filename(view)}.bmp", view, width, height, zoom_fn)
         for view in views
     ]
 

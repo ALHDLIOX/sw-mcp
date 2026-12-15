@@ -37,11 +37,21 @@ class FakeTransform:
         self.ArrayData = list(data)
 
 
+IDENT16 = [1.0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+
+
+class FakeVector:
+    """MathVector 替身：只有 ArrayData，不可迭代（像真 COM 对象）。"""
+
+    def __init__(self, data):
+        self.ArrayData = tuple(data)
+
+
 class FakeView:
     def __init__(self):
-        self.Orientation3 = FakeTransform([1, 0, 0, 0, 1, 0, 0, 0, 1])
+        self.Orientation3 = FakeTransform(IDENT16)
         self.Scale2 = 0.5
-        self.Translation3 = (0.1, 0.2, 0.3)
+        self.Translation3 = FakeVector((0.1, 0.2, 0.3))
 
 
 class FakeComp:
@@ -59,6 +69,9 @@ class FakeComp:
 class FakeSW:
     def __init__(self):
         self.prefs = {691: True, 220: False, 579: 1}
+
+    def GetMathUtility(self):
+        return types.SimpleNamespace(CreateTransform=FakeTransform, CreateVector=FakeVector)
 
     def GetUserPreferenceToggle(self, p):
         return self.prefs[p]
@@ -83,6 +96,14 @@ class FakeModel:
         self.ActiveView = FakeView()
         self.calls = []
         self.selected = []
+        self.save_flag = False
+        self.view_names = ["*Front", "MyNamed"]
+
+    def GetSaveFlag(self):
+        return self.save_flag
+
+    def GetModelViewNames(self):
+        return self.view_names
 
     def GetType(self):
         return self.doc_type
@@ -92,8 +113,8 @@ class FakeModel:
 
     def ShowNamedView2(self, name, view_id):
         self.calls.append(("show", name, view_id))
-        # 摆视角会改方向 / 缩放
-        self.ActiveView.Orientation3 = FakeTransform([0, 1, 0, 1, 0, 0, 0, 0, -1])
+        # 摆视角会改方向 / 缩放；方向是活对象，原地改 ArrayData
+        self.ActiveView.Orientation3.ArrayData = [0.0, 1, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0]
         self.ActiveView.Scale2 = 9.0
 
     def ViewZoomtofit2(self):
@@ -103,7 +124,7 @@ class FakeModel:
     def ViewZoomToSelection(self):
         self.calls.append(("zoom_selection", tuple(c.Name2 for c in self.selected)))
         self.ActiveView.Scale2 = 7.0
-        self.ActiveView.Translation3 = (5.0, 5.0, 5.0)
+        self.ActiveView.Translation3 = FakeVector((5.0, 5.0, 5.0))
 
     def GraphicsRedraw2(self):
         pass
@@ -115,6 +136,11 @@ class FakeModel:
         self.calls.append(("save", Path(path).name, w, h))
         Path(path).write_bytes(b"BM")
         return True
+
+
+@pytest.fixture(autouse=True)
+def fake_math(monkeypatch):
+    monkeypatch.setattr(rv, "_make_math", lambda sw, method, values: getattr(sw.GetMathUtility(), method)(list(values)))
 
 
 def _ops(model, **overrides):
@@ -144,7 +170,7 @@ def _run(tmp_path, model, sw=None, ops=None, run_review=_fake_run_review, **kwar
 
 def _view_state(model):
     v = model.ActiveView
-    return list(v.Orientation3.ArrayData), v.Scale2, tuple(v.Translation3)
+    return list(v.Orientation3.ArrayData), v.Scale2, tuple(v.Translation3.ArrayData)
 
 
 def test_default_views_fit_and_restore(tmp_path):
@@ -273,6 +299,8 @@ def test_server_tool_runs_without_params(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "run_review", lambda *a, **k: None, raising=False)
     result = server.solidworks_review_active()
     assert result["status"] == "ok" and result["restore_failures"] == []
+    import re
+    assert re.fullmatch(r"\d{8}-\d{6}-\d{3}", Path(result["output_dir"]).name)
     assert Path(result["output_dir"]).parent == Path(server.SERVER_DIR).parent / "output" / "review"
     assert seen["views"] is None and seen["zoom_to_components"] == [] and seen["hide_others"] is False
 
@@ -281,3 +309,61 @@ def test_hide_others_without_targets_is_rejected():
     import server
     with pytest.raises(ValueError, match="zoom_to_components"):
         server.SolidWorksReviewInput(hide_others=True)
+
+
+def test_unreadable_view_fields_are_failed_not_restored(tmp_path):
+    model = _asm()
+    model.ActiveView.Translation3 = object()  # 没有 ArrayData
+    out = _run(tmp_path, model)
+    assert out["restore"]["view"] == "failed"
+    assert any("Translation3" in f for f in out["restore"]["failures"])
+
+
+def test_view_readback_mismatch_is_failed(tmp_path):
+    model = _asm()
+    ops = _ops(model, write_view=lambda sw, m, state: None)  # 写不回去
+    out = _run(tmp_path, model, ops=ops)
+    assert out["restore"]["view"] == "failed" and out["restore"]["failures"]
+
+
+def test_save_flag_before_and_after_are_returned(tmp_path):
+    model = _asm()
+
+    def run(model_, output_dir, basename, preview_saver=None):
+        model_.save_flag = True
+        return _fake_run_review(model_, output_dir, basename, preview_saver)
+
+    out = _run(tmp_path, model, run_review=run)
+    assert out["restore"]["save_flag"] == {"before": False, "after": True}
+
+
+def test_unknown_view_name_fails_before_any_change(tmp_path):
+    model = _asm()
+    with pytest.raises(RuntimeError, match=r"未知视角 'iso'.*isometric.*\*Front"):
+        _run(tmp_path, model, views=["front", "iso"])
+    assert model.calls == []
+
+
+def test_view_name_with_illegal_chars_gives_safe_filename(tmp_path):
+    model = _asm()
+    _run(tmp_path, model, views=["*Front"])
+    assert [c[1] for c in model.calls if c[0] == "save"] == ["t_Front.bmp"]
+
+
+def test_case_insensitive_ambiguity_is_reported(tmp_path):
+    model = FakeModel([FakeComp("Bolt-1"), FakeComp("BOLT-1")])
+    with pytest.raises(RuntimeError, match="有多个同名候选.*Bolt-1.*BOLT-1"):
+        _run(tmp_path, model, zoom_to_components=["bolt-1"])
+
+
+def test_failed_review_status_wins_over_restore_failure(monkeypatch):
+    import server
+    outcome = {"report": {"evaluation": {"status": "fail"}, "checks": {}, "previews": []}, "report_path": "r.json",
+               "restore": {"view": "failed", "failures": ["视图未恢复"]}, "zoomed_components": [], "hidden_components": []}
+    monkeypatch.setattr(server, "_run_locked", lambda op, fmt, *a, **k: op())
+    monkeypatch.setattr(server, "_active_model_required", lambda: (FakeSW(), _asm()))
+    monkeypatch.setattr(server, "_model_summary", lambda m: {})
+    monkeypatch.setattr(server.sw_review_views, "run_review_with_state_guard", lambda *a, **k: outcome)
+    monkeypatch.setattr(server, "run_review", lambda *a, **k: None, raising=False)
+    result = server.solidworks_review_active()
+    assert result["status"] == "failed" and result["restore_failures"] == ["视图未恢复"]
