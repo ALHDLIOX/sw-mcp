@@ -284,21 +284,48 @@ def _all_components(asm: Any, recursive: bool) -> List[Any]:
 
 
 def list_components(asm: Any, ops: ComponentOps, name_filter: str = "", recursive: bool = False,
-                    limit: int = 200) -> Dict[str, Any]:
-    """列出组件；name_filter 为不区分大小写的子串，limit 截断并返回 truncated。"""
+                    limit: Optional[int] = None, offset: Optional[int] = None,
+                    summary_only: Optional[bool] = None) -> Dict[str, Any]:
+    """列出组件；name_filter 为不区分大小写的子串。
+
+    - 没给 summary_only / limit / offset / name_filter 且组件数超过阈值：只返回汇总
+      （总数、按文件计数、隐藏/压缩数量，issue #77）；
+    - 否则返回明细，limit（默认 200）/ offset 分页，带 total / returned / next_offset，
+      仍保留 truncated。
+    """
+    from scripts import sw_output_summary as summary  # noqa: PLC0415
     needle = (name_filter or "").lower()
     matched = []
     for comp in _all_components(asm, recursive):
         if needle and needle not in str(_member(comp, "Name2")).lower():
             continue
         matched.append(comp)
-    shown = matched[:limit]
-    return {
+    default_call = summary.is_default_call(
+        summary_only=summary_only, limit=limit, offset=offset, name_filter=name_filter)
+    if summary_only is True or (default_call and len(matched) > summary.COMPONENTS_THRESHOLD):
+        rows = [{"path": _opt_member(c, "GetPathName"), "suppressed": bool(_member(c, "IsSuppressed")),
+                 "hidden": _hidden(c)} for c in matched]
+        return summary.summarize_components(rows, len(matched), name_filter)
+    start = max(int(offset or 0), 0)
+    size = int(limit or 200)
+    shown = matched[start:start + size]
+    end = start + len(shown)
+    result = {
         "total": len(matched),
         "returned": len(shown),
-        "truncated": len(matched) > limit,
+        "truncated": end < len(matched),
         "components": [read_component_state(c, ops) for c in shown],
     }
+    if start or end < len(matched):
+        # 分页信息只在确实分了页时出现，数据少时输出与改动前一致
+        result["offset"] = start
+        result["next_offset"] = end if end < len(matched) else None
+    return result
+
+
+def _hidden(component: Any) -> Optional[bool]:
+    visible = _opt_member(component, "Visible")
+    return None if visible is None else int(visible) == SW_COMPONENT_HIDDEN
 
 
 def find_component_exact(asm: Any, name: str) -> Any:

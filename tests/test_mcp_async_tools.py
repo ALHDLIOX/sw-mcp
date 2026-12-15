@@ -60,7 +60,7 @@ def blocking_connect(monkeypatch, fake_com):
         return object(), None
 
     monkeypatch.setattr(server, "connect_solidworks", connect, raising=False)
-    monkeypatch.setattr(server, "list_open_documents", lambda sw: {"documents": []}, raising=False)
+    monkeypatch.setattr(server, "list_open_documents", lambda sw, **_kw: {"documents": []}, raising=False)
     yield state
     state["release"].set()  # 兜底，别让线程池里留着卡住的线程
 

@@ -99,6 +99,14 @@ def read_save_flag(model) -> bool:
     return bool(get_com_member(model, "GetSaveFlag"))
 
 
+def read_visible(model) -> bool:
+    """文档窗口是否可见（IModelDoc2.Visible）。真机待验证：属性/方法形态；读不到按可见处理。"""
+    try:
+        return bool(get_com_member(model, "Visible", True))
+    except Exception:
+        return True
+
+
 def read_read_only(model) -> bool:
     """文档是否只读。真机待验证：``IsOpenedReadOnly`` 的属性/方法形态。"""
     return bool(get_com_member(model, "IsOpenedReadOnly", False))
@@ -160,7 +168,8 @@ def _describe(model) -> Dict[str, Any]:
 
 def list_documents(sw, *, documents: Callable = read_open_documents,
                    active: Callable = read_active_document,
-                   top_level: Callable = read_top_level_paths) -> Dict[str, Any]:
+                   top_level: Callable = read_top_level_paths,
+                   with_visible: bool = False) -> Dict[str, Any]:
     """列出已打开文档，并标出活动文档；``top_level`` 为 False 表示它是某个已打开装配体的组件（即使也单独开了窗口）。
 
     未保存的新文档没有路径，用标题区分（active 以对象标题比对）。
@@ -173,6 +182,8 @@ def list_documents(sw, *, documents: Callable = read_open_documents,
     items: List[Dict[str, Any]] = []
     for model in models:
         info = _describe(model)
+        if with_visible:  # 汇总/分页时输出；数据少时由 shape_documents 去掉
+            info["visible"] = read_visible(model)
         # 无路径的未保存新文档一定是用户新建的，算顶层
         info["top_level"] = (not info["path"]) or normalize_path(info["path"]) in top_paths
         if active_model is not None:

@@ -63,6 +63,7 @@ from scripts import sw_component_state  # noqa: E402
 from scripts import sw_selection  # noqa: E402
 from scripts import sw_import_step  # noqa: E402
 from scripts import sw_documents  # noqa: E402
+from scripts import sw_output_summary  # noqa: E402
 from scripts import sw_feature_tree  # noqa: E402
 from scripts import sw_ref_plane  # noqa: E402
 from scripts import sw_replace_body  # noqa: E402
@@ -1043,6 +1044,12 @@ class SolidWorksInterferenceInput(BaseInput):
         default=False,
         description="Off by default: mating faces of bolted joints are coincident and would flood the report.",
     )
+    summary_only: Optional[bool] = Field(
+        default=None,
+        description="true=only count + top pairs by volume; false=item list; omitted=summary automatically when many pairs.")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size for the interference pair list.")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
+    name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of a component name/path in the pair.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1138,6 +1145,11 @@ class SolidWorksOpenDocumentInput(BaseInput):
 class SolidWorksListDocumentsInput(BaseInput):
     """Input for listing open documents."""
 
+    summary_only: Optional[bool] = Field(default=None, description="true=only counts and titles.")
+    detail: bool = Field(default=False, description="true=full fields per document (type, read_only, top_level, active...).")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size (default 50 once paging applies).")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
+    name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of title or path.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1229,7 +1241,11 @@ class SolidWorksListComponentsInput(BaseInput):
         description="Absolute path of an already-open assembly; omitted = active document (never activates).")
     name_filter: str = Field(default="", max_length=240, description="Case-insensitive substring of component name.")
     recursive: bool = Field(default=False, description="Include components inside sub-assemblies.")
-    limit: int = Field(default=200, ge=1, le=2000, description="Max components returned; extra marks truncated=true.")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size (default 200 when listing details); extra marks truncated=true.")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
+    summary_only: Optional[bool] = Field(
+        default=None,
+        description="true=counts only (total, by file, hidden/suppressed); false=details; omitted=summary automatically when many components.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1609,6 +1625,14 @@ class SolidWorksHoleInspectionInput(BaseInput):
     expected_holes: list[HoleExpectationInput] = Field(default_factory=list)
     position_tolerance_mm: float = Field(default=0.1, gt=0.0, le=10.0)
     diameter_tolerance_mm: float = Field(default=0.05, gt=0.0, le=10.0)
+    summary_only: Optional[bool] = Field(
+        default=None,
+        description="true=hole counts by diameter only; false=full measurements; omitted=summary automatically when many holes.")
+    detail: bool = Field(default=False, description="true=full measurements, also when expected_holes fail.")
+    section: Literal["holes", "hole_groups", "slot_arc_candidates", "cylindrical_faces"] = Field(
+        default="holes", description="Which list limit/offset pages through.")
+    limit: Optional[int] = Field(default=None, ge=1, le=2000, description="Page size for the chosen section.")
+    offset: Optional[int] = Field(default=None, ge=0, description="Start index (use next_offset from the previous page).")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -3667,6 +3691,9 @@ def solidworks_interference_check(params: SolidWorksInterferenceInput = SolidWor
             treat_subassemblies_as_components=params.treat_subassemblies_as_components,
             treat_coincidence_as_interference=params.treat_coincidence_as_interference,
         )
+        result = sw_output_summary.shape_interference(
+            result, summary_only=params.summary_only, limit=params.limit,
+            offset=params.offset, name_filter=params.name_filter)
         result["document"] = _model_summary(asm_model)
         result["review_note"] = (
             "Interference results require engineering review: suppression state, press fits, and "
@@ -3852,11 +3879,13 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_list_documents(params: SolidWorksListDocumentsInput = SolidWorksListDocumentsInput()) -> str:
-    """List open documents with title, path, type, unsaved-changes flag, read-only flag and which one is active. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
+    """List open documents (title, path, unsaved flag, visible). With more than a few documents the default is a compact paged list (limit/offset/name_filter); detail=true adds type, read-only, active and top_level. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
-        result = list_open_documents(sw)
+        result = sw_output_summary.shape_documents(
+            list_open_documents(sw, with_visible=True), summary_only=params.summary_only,
+            detail=params.detail, limit=params.limit, offset=params.offset, name_filter=params.name_filter)
         result["status"] = "ok"
         return result
 
@@ -3985,7 +4014,8 @@ def solidworks_list_components(params: SolidWorksListComponentsInput = SolidWork
     def op():
         _sw, asm = _component_state_target(params)
         result = sw_component_state.list_components(
-            asm, sw_component_state.ComponentOps(), params.name_filter, params.recursive, params.limit)
+            asm, sw_component_state.ComponentOps(), params.name_filter, params.recursive, params.limit,
+            params.offset, params.summary_only)
         return {"status": "ok", **result, "document": _model_summary(asm)}
 
     return _run_locked(op, params.response_format)
@@ -4882,7 +4912,11 @@ def solidworks_replace_imported_body(params: SolidWorksReplaceImportedBodyInput)
     },
 )
 def solidworks_inspect_hole_features(params: SolidWorksHoleInspectionInput = SolidWorksHoleInspectionInput()) -> str:
-    """Read B-Rep holes, compound segments, slot arcs, and optional hole-position acceptance."""
+    """Read B-Rep holes, compound segments, slot arcs, and optional hole-position acceptance.
+
+    Many holes: default is a summary (count, counts by diameter); page details with section/limit/offset or
+    detail=true. A failed expected_holes check returns only the reason and the mismatched items (detail=true adds measurements).
+    """
 
     def op():
         _sw, model = _active_part_required()
@@ -4896,10 +4930,12 @@ def solidworks_inspect_hole_features(params: SolidWorksHoleInspectionInput = Sol
                 position_tolerance_mm=params.position_tolerance_mm,
                 diameter_tolerance_mm=params.diameter_tolerance_mm,
             )
+        shaped = sw_output_summary.shape_hole_result(
+            measurements, position_checks, summary_only=params.summary_only, detail=params.detail,
+            limit=params.limit, offset=params.offset, section=params.section)
         return {
             "status": "ok" if position_checks is None or position_checks["status"] == "pass" else "failed",
-            "measurements": measurements,
-            "position_checks": position_checks,
+            **shaped,
             "document": _model_summary(model),
         }
 
