@@ -206,13 +206,14 @@ _FUNCFLAG_FRESTRICTED = 1
 
 
 def _is_obsolete(name: str, doc: str | None) -> bool | None:
-    """True：名字带 Obsolete，或帮助字符串有 obsolete / 已过时。
+    """True：名字带 Obsolete，或帮助字符串有 obsolete / 已过时。其余一律 None：无法判断，不等于“没过时”。
 
-    False：有帮助字符串且没有标记。None：没有帮助字符串可看，无法判断（不等于“没过时”）。
+    12-16 真机（318，SW 2024 sldworks.tlb / swconst.tlb）：帮助字符串从不标过时，
+    官方已过时的 IModelDoc2.SaveAs / SaveAs2 也没有标记，所以不给 False。
     """
     if "obsolete" in name.casefold() or "obsolete" in (doc or "").casefold() or "已过时" in (doc or ""):
         return True
-    return False if doc else None
+    return None
 
 
 def _describe_func(info: Any, desc: Any, names: Any) -> dict[str, Any]:

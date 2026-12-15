@@ -407,7 +407,7 @@ def test_list_members_validates_input():
 def test_obsolete_detection_and_similar_helpers():
     assert api._is_obsolete("GetFooObsolete", None) is True
     assert api._is_obsolete("Foo", "This method is Obsolete. Use Bar") is True
-    assert api._is_obsolete("Foo", "Gets foo") is False
+    assert api._is_obsolete("Foo", "Gets foo") is None  # 类型库不标过时，没标记不等于没过时
     assert api._is_obsolete("Foo", None) is None and api._is_obsolete("Foo", "") is None
     names = [f"Name{i}" for i in range(30)] + ["FirstReferenceEntity"]
     assert len(api._similar("Name1", names)) <= 10
@@ -517,7 +517,7 @@ def test_typelib_walk_maps_invkind_filters_dispatch_and_tristate_obsolete(monkey
     by = {(m["name"], m["kind"]): m for m in result["members"]}
     assert ("QueryInterface", "method") not in by and ("AddRef", "method") not in by and ("Invoke", "method") not in by
     assert ("HiddenButRestrictedOther", "method") in by  # 只过滤那 7 个固定名字
-    assert by[("Count", "property_get")]["obsolete"] is False
+    assert by[("Count", "property_get")]["obsolete"] is None  # 有帮助字符串但没标记，也无法判断
     assert by[("Count", "property_put")]["obsolete"] is None  # 没有帮助字符串
     assert by[("Save2", "method")]["obsolete"] is True
     assert by[("swConst", "constant")]["obsolete"] is None
