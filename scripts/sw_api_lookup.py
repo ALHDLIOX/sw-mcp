@@ -199,9 +199,20 @@ def _similar(name: str, candidates: Any) -> list[str]:
     return [by_fold[item] for item in hits]
 
 
-def _is_obsolete(name: str, doc: str | None) -> bool:
-    """名字带 Obsolete，或帮助字符串里有 obsolete / 已过时 标记。"""
-    return "obsolete" in name.casefold() or "obsolete" in (doc or "").casefold() or "已过时" in (doc or "")
+# IDispatch / IUnknown 继承来的方法：dual 接口的类型信息里会带上，不是 SolidWorks API。
+_DISPATCH_RESTRICTED = frozenset({"queryinterface", "addref", "release", "gettypeinfocount",
+                                  "gettypeinfo", "getidsofnames", "invoke"})
+_FUNCFLAG_FRESTRICTED = 1
+
+
+def _is_obsolete(name: str, doc: str | None) -> bool | None:
+    """True：名字带 Obsolete，或帮助字符串有 obsolete / 已过时。
+
+    False：有帮助字符串且没有标记。None：没有帮助字符串可看，无法判断（不等于“没过时”）。
+    """
+    if "obsolete" in name.casefold() or "obsolete" in (doc or "").casefold() or "已过时" in (doc or ""):
+        return True
+    return False if doc else None
 
 
 def _describe_func(info: Any, desc: Any, names: Any) -> dict[str, Any]:
@@ -279,6 +290,9 @@ def _list_typelib_members_initialized(path: Path, interface: str) -> dict[str, A
             desc = info.GetFuncDesc(i)
             names = info.GetNames(desc.memid)
             if not names:
+                continue
+            if (int(getattr(desc, "wFuncFlags", 0)) & _FUNCFLAG_FRESTRICTED
+                    and str(names[0]).casefold() in _DISPATCH_RESTRICTED):
                 continue
             try:
                 doc = info.GetDocumentation(desc.memid)[1]

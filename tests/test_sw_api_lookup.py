@@ -405,9 +405,10 @@ def test_list_members_validates_input():
 
 
 def test_obsolete_detection_and_similar_helpers():
-    assert api._is_obsolete("GetFooObsolete", None)
-    assert api._is_obsolete("Foo", "This method is Obsolete. Use Bar")
-    assert not api._is_obsolete("Foo", "Gets foo")
+    assert api._is_obsolete("GetFooObsolete", None) is True
+    assert api._is_obsolete("Foo", "This method is Obsolete. Use Bar") is True
+    assert api._is_obsolete("Foo", "Gets foo") is False
+    assert api._is_obsolete("Foo", None) is None and api._is_obsolete("Foo", "") is None
     names = [f"Name{i}" for i in range(30)] + ["FirstReferenceEntity"]
     assert len(api._similar("Name1", names)) <= 10
     assert api._similar("FirstReference", names) == ["FirstReferenceEntity"]
@@ -443,3 +444,114 @@ def test_input_model_accepts_interface_only_and_rejects_bad_combinations():
     for bad in ({}, {"member": "M"}, {"task": "x", "interface": "I"}, {"interface": "I", "member": "M", "name_filter": "a"}):
         with pytest.raises(Exception):
             M(**bad)
+
+
+# ---- 假 pythoncom 走真实的类型库遍历 ----
+
+class _Desc:
+    def __init__(self, memid, args=(), invkind=1, flags=0, rettype=(3,), opt=0, value=None):
+        self.memid, self.args, self.invkind, self.wFuncFlags = memid, args, invkind, flags
+        self.rettype, self.cParamsOpt, self.value = rettype, opt, value
+
+
+class _Info:
+    def __init__(self, funcs, vars_=(), docs=None, doc_error=False):
+        self.funcs, self.vars_, self.docs, self.doc_error = funcs, list(vars_), docs or {}, doc_error
+        self._names = {d.memid: n for d, n in funcs + self.vars_}
+
+    def GetTypeAttr(self):
+        return type("A", (), {"cFuncs": len(self.funcs), "cVars": len(self.vars_)})()
+
+    def GetFuncDesc(self, i):
+        return self.funcs[i][0]
+
+    def GetVarDesc(self, i):
+        return self.vars_[i][0]
+
+    def GetNames(self, memid):
+        name = self._names[memid]
+        return (name, "arg1") if memid in (1, 2) else (name,)
+
+    def GetDocumentation(self, memid):
+        if self.doc_error:
+            raise RuntimeError("boom")
+        return (self._names[memid], self.docs.get(memid), 0, None)
+
+
+class _Library:
+    def __init__(self, infos):
+        self.infos = infos
+
+    def GetTypeInfoCount(self):
+        return len(self.infos)
+
+    def GetDocumentation(self, i):
+        return (self.infos[i][0],)
+
+    def GetTypeInfo(self, i):
+        return self.infos[i][1]
+
+
+def _fake_pythoncom(monkeypatch, library):
+    fake = type(sys)("pythoncom")
+    fake.LoadTypeLib = lambda path: library
+    fake.CoInitialize = fake.CoUninitialize = lambda: None
+    fake.VT_I4 = 3
+    monkeypatch.setitem(sys.modules, "pythoncom", fake)
+
+
+def _sample_info(doc_error=False):
+    funcs = [(_Desc(1, args=((3, 1),)), "Save2"),
+             (_Desc(2, invkind=2), "Count"),
+             (_Desc(3, invkind=4, args=((3, 1),)), "Count"),
+             (_Desc(10, flags=1), "QueryInterface"), (_Desc(11, flags=1), "AddRef"),
+             (_Desc(12, flags=1), "Invoke"),
+             (_Desc(13, flags=1), "HiddenButRestrictedOther")]
+    return _Info(funcs, vars_=[(_Desc(20, value=7), "swConst")],
+                 docs={1: "Obsolete. Use Save3", 2: "Gets count"}, doc_error=doc_error)
+
+
+def test_typelib_walk_maps_invkind_filters_dispatch_and_tristate_obsolete(monkeypatch):
+    _fake_pythoncom(monkeypatch, _Library([("IFoo", _sample_info())]))
+    result = api._list_typelib_members(Path("x.tlb"), "ifoo")
+    by = {(m["name"], m["kind"]): m for m in result["members"]}
+    assert ("QueryInterface", "method") not in by and ("AddRef", "method") not in by and ("Invoke", "method") not in by
+    assert ("HiddenButRestrictedOther", "method") in by  # 只过滤那 7 个固定名字
+    assert by[("Count", "property_get")]["obsolete"] is False
+    assert by[("Count", "property_put")]["obsolete"] is None  # 没有帮助字符串
+    assert by[("Save2", "method")]["obsolete"] is True
+    assert by[("swConst", "constant")]["obsolete"] is None
+
+
+def test_typelib_walk_survives_help_string_failure(monkeypatch):
+    _fake_pythoncom(monkeypatch, _Library([("IFoo", _sample_info(doc_error=True))]))
+    result = api._list_typelib_members(Path("x.tlb"), "IFoo")
+    assert result["interface_found"] and all(m["obsolete"] in (None, True) for m in result["members"])
+
+
+def test_typelib_lookup_collects_similar_members_and_interfaces(monkeypatch):
+    _fake_pythoncom(monkeypatch, _Library([("IFoo", _sample_info())]))
+    found = api._lookup_typelib(Path("x.tlb"), "IFoo", "Cout")
+    assert not found["member_found"] and "Count" in found["similar_members"]
+    missing = api._lookup_typelib(Path("x.tlb"), "IFo", "Count")
+    assert not missing["interface_found"] and missing["similar_interfaces"] == ["IFoo"]
+
+
+def test_list_members_conflict_and_read_error_and_no_target(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "_running_target", lambda version, pid: None)
+    monkeypatch.setattr(api, "_installed_target", lambda version: _target(tmp_path))
+    (tmp_path / "swmotionstudy.tlb").write_bytes(b"x")
+    monkeypatch.setattr(api, "_list_typelib_members",
+                        lambda path, interface: {"interface_found": True, "members": [_member("A")]})
+    conflict = api.list_members("IFoo", 2026)
+    assert conflict["status"] == "conflict" and conflict["members"] == []
+
+    def boom(path, interface):
+        raise OSError("bad tlb")
+    monkeypatch.setattr(api, "_list_typelib_members", boom)
+    failed = api.list_members("IFoo", 2026)
+    assert failed["status"] == "unknown" and any("OSError" in w for w in failed["warnings"])
+
+    monkeypatch.setattr(api, "_installed_target", lambda version: None)
+    none = api.list_members("IFoo", 2026)
+    assert none["status"] == "unknown" and none["target"] is None
