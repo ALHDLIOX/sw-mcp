@@ -134,6 +134,22 @@ def test_build_section_views_with_fake_com():
     assert out[0]["view_scale"] == 1.0 and out[0]["view_position_mm"] == pytest.approx([300, 187])
 
 
+def test_section_reports_real_name_when_rename_refused():
+    # 12-16 真机（SW 2024）：剖视 SetName2 返回 False，名字保持 "Section View B-B"。
+    class FixedName(FakeView):
+        def SetName2(self, name):
+            return False
+
+    views = {"Front": FakeView("Front", [180, 187], 2.0)}
+    out = build_section_views(
+        FakeDrawing(), views, _recipe(scale=1.0), BOUNDS,
+        create_cut_line=lambda *a: None,
+        create_section_view=lambda d, label, pos, flip: FixedName("Section View B-B", pos, 2.0),
+    )
+    assert out[0]["name"] == "Section_B" and out[0]["sw_view_name"] == "Section View B-B"
+    assert "Section_B" in views
+
+
 def test_flip_for_left_direction():
     recipe = _recipe(direction="left")
     seen = []

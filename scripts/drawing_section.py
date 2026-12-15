@@ -238,7 +238,10 @@ def build_section_views(
         if view is None:
             raise RuntimeError(f"剖视 {section['label']} 创建失败")
         name = section.get("name") or f"Section_{section['label']}"
+        # 12-16 真机（SW 2024）：剖视的 SetName2 返回 False，视图名固定是 "Section View A-A"。
+        # 配方里的 name 只在配方内当别名（尺寸、指引线按它找视图），实际名字另外回报。
         view.SetName2(name)
+        sw_name = str(get(view, "Name"))
         if "scale" in section:
             view.UseSheetScale = 0
             view.ScaleDecimal = float(section["scale"])
@@ -260,6 +263,7 @@ def build_section_views(
             {
                 "label": section["label"],
                 "name": name,
+                "sw_view_name": sw_name,
                 "parent": parent_name,
                 "cut_axis": cut["model_axis"],
                 "cut_position_mm": section["cut"]["positionMm"],

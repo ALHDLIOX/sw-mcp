@@ -4,7 +4,7 @@ Use this path for an existing SLDPRT with explicit dimensions, standard views an
 
 ## 剖视图（section_views）
 
-配方可选字段 `section_views`，每项：`label`（1–2 个大写字母，如 "B"）、`parent`（Front/Top/Right，Isometric 不行）、`cut`（`orientation` 为 `vertical`/`horizontal` 指切线在父视图上的方向，`positionMm` 是切线的模型坐标，mm：竖直线取图纸水平轴对应的模型轴，Front→X、Top→X、Right→Z；水平线取图纸竖直轴，Front→Y、Top→Z、Right→Y）、`direction`（看向哪边：竖直线用 `left`/`right`，水平线用 `up`/`down`）、`positionMm`（剖视图在图纸上的位置）、可选 `scale`（默认随父视图）、可选 `name`（默认 `Section_<label>`）。
+配方可选字段 `section_views`，每项：`label`（1–2 个大写字母，如 "B"）、`parent`（Front/Top/Right，Isometric 不行）、`cut`（`orientation` 为 `vertical`/`horizontal` 指切线在父视图上的方向，`positionMm` 是切线的模型坐标，mm：竖直线取图纸水平轴对应的模型轴，Front→X、Top→X、Right→Z；水平线取图纸竖直轴，Front→Y、Top→Z、Right→Y）、`direction`（看向哪边：竖直线用 `left`/`right`，水平线用 `up`/`down`）、`positionMm`（剖视图在图纸上的位置；剖视和父视图对齐，竖直切线的要和父视图同一高度、水平切线的要同一列，不在对齐线上 SolidWorks 会挪回去，出图报错）、可选 `scale`（默认随父视图）、可选 `name`（默认 `Section_<label>`；只在配方里当别名用，SolidWorks 2024 不让改剖视的视图名，图里实际叫 `Section View B-B`，返回的 `section_views[].sw_view_name` 是这个实际名字）。
 
 执行器按第一角投影（Front 右=+X 上=+Y，Top 右=+X 上=-Z，Right 右=-Z 上=+Y）把模型坐标投影到父视图，在其中画贯穿轮廓的切线，再用 `CreateSectionViewAt5` 建剖视。模型范围始终取零件实测包围盒；配方可选的 `modelBoundsMm`（`{"min":[x,y,z],"max":[x,y,z]}`）只用来核对，与实测相差超过 0.5 mm 就报错。切线两端各伸出轮廓 4 mm，走向统一（竖线自下而上、横线自左向右）。切线落在模型范围外时，在建图前报错并写出模型范围。示例见 `examples/peek_bracket_section.json`。本版尚未在真机验证，剖视图暂不参与尺寸标注和自动审查。
 
