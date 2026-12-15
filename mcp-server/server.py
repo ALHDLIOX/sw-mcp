@@ -61,6 +61,7 @@ from scripts.sw_preflight import missing_com_dependencies, solidworks_installed 
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
 from scripts import sw_selection  # noqa: E402
+from scripts import sw_clearance  # noqa: E402
 from scripts import sw_import_step  # noqa: E402
 from scripts import sw_documents  # noqa: E402
 from scripts import sw_output_summary  # noqa: E402
@@ -1286,6 +1287,43 @@ class SolidWorksSetComponentStateInput(BaseInput):
             raise ValueError("hidden / suppressed / xyz_mm / delta_mm 至少给一个。")
         if self.rot3x3 is not None and self.xyz_mm is None and self.delta_mm is None:
             raise ValueError("rot3x3 需要同时给 xyz_mm 或 delta_mm。")
+        return self
+
+
+class SolidWorksClearancePose(BaseModel):
+    """One pose of the moved component: either matrix4x4, or xyz_mm with optional rot3x3."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    xyz_mm: Optional[list[float]] = Field(default=None, min_length=3, max_length=3, description="Component origin in assembly coords, mm.")
+    rot3x3: Optional[list[float]] = Field(
+        default=None, min_length=9, max_length=9,
+        description="Same convention as solidworks_add_component rot3x3 (row i = component axis i in assembly coords). Omitted = keep the current rotation. Give exact values (orthogonal within 1e-6).")
+    matrix4x4: Optional[list[list[float]]] = Field(
+        default=None, min_length=4, max_length=4,
+        description="Alternative to xyz_mm/rot3x3: usual column-vector 4x4 [R | t; 0 0 0 1], t in mm. Converted to the SolidWorks row convention internally.")
+
+
+class SolidWorksMeasureClearanceInput(BaseInput):
+    """Input for the shortest distance between two groups of assembly components."""
+
+    group_a: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names (as in list_components), group A.")
+    group_b: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names, group B. Must not share components with group A.")
+    bodies_a: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: only measure group A bodies with these names (default all solid bodies).")
+    bodies_b: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: same for group B.")
+    pose_component: Optional[str] = Field(default=None, max_length=512, description="With poses: the TOP-LEVEL component (one of group_a) to move. Nested sub-assembly components are rejected.")
+    poses: Optional[list[SolidWorksClearancePose]] = Field(
+        default=None, min_length=1, max_length=500,
+        description="Optional batch: set pose_component to each pose in turn and measure. The original transform is restored afterwards (read back). The document is never saved but may be marked modified.")
+    assembly_path: Optional[str] = Field(
+        default=None, max_length=1024,
+        description="Absolute path of an already-open assembly; omitted = active document (never activates).")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def _pose_pair(self):
+        if bool(self.poses) != bool(self.pose_component):
+            raise ValueError("poses 与 pose_component 需要同时给。")
         return self
 
 
@@ -4033,6 +4071,26 @@ def solidworks_get_selection(params: SolidWorksGetSelectionInput = SolidWorksGet
         _sw, model = _active_model_required()
         result = sw_selection.get_selection(model, params.max_items)
         return {"status": "ok", **result, "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_measure_clearance",
+    title="Measure Clearance Between Components",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_measure_clearance(params: SolidWorksMeasureClearanceInput) -> str:
+    """Shortest distance (mm) and closest points (assembly coords, mm) between two groups of components, plus which pair it falls between. Optional poses temporarily move one top-level group_a component through a batch of transforms, then restore it (read back); nothing is saved."""
+
+    def op():
+        sw, asm = _component_state_target(params)
+        poses = [p.model_dump(exclude_none=True) for p in params.poses] if params.poses else None
+        result = sw_clearance.measure_clearance(
+            sw, asm, sw_component_state.ComponentOps(), params.group_a, params.group_b,
+            bodies_a=params.bodies_a, bodies_b=params.bodies_b,
+            pose_component=params.pose_component, poses=poses)
+        return {"status": "ok", **result, "document": _model_summary(asm)}
 
     return _run_locked(op, params.response_format)
 

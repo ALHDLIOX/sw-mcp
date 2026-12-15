@@ -46,6 +46,7 @@ _READ: frozenset[str] = frozenset({
     "solidworks_list_documents",
     "solidworks_list_components",
     "solidworks_get_selection",
+    "solidworks_measure_clearance",
     "solidworks_inspect_features",
 })
 
@@ -200,6 +201,10 @@ def classify(tool_name: str, arguments: Any = None) -> tuple[Effect, str]:
         if params.get("offline") is True or params.get("auto_install") is False:
             return Effect.READ, "本次关闭自动安装；查证可读取本地资料及历史缓存。"
         return Effect.WRITE, _NOTES[tool_name]
+    if tool_name == "solidworks_measure_clearance" and isinstance(arguments, dict):
+        params = arguments.get("params", {})
+        if isinstance(params, dict) and params.get("poses"):
+            return Effect.WRITE, "批量位姿会临时改组件变换（测完恢复，不保存），可能把文档标成已修改。"
     effect = _EFFECTS.get(tool_name, Effect.UNKNOWN)
     if effect is Effect.UNKNOWN:
         return effect, "未登记副作用的工具：默认拒绝，请先在 policy.py 补充分级。"
