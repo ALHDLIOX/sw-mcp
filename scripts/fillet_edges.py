@@ -8,6 +8,8 @@ win32com 相关依赖延迟导入，无 SolidWorks 的环境也能 import 本模
 
 import math
 
+_CONNECT_TOL_MM = 0.01                                  # 端点相连的容差，同 select_edges 的 id_tol_mm
+
 def _default_get_member():
     from scripts.sw_connect import get_com_member
     return get_com_member
@@ -43,6 +45,11 @@ def _chord_mid_mm(q):
 def _edge_mid_mm(edge, gm):
     """棱的参考点（mm，不取整），见 _chord_mid_mm。"""
     return _chord_mid_mm(list(gm(edge, "GetCurveParams2") or ()))
+
+
+def _ends_mm(q):
+    """棱的起点、终点（mm），取自已读到的 GetCurveParams2，不额外调 COM。"""
+    return (tuple(float(q[i]) * 1000 for i in range(3)), tuple(float(q[3 + i]) * 1000 for i in range(3)))
 
 
 def _round_key(mid):
@@ -95,10 +102,11 @@ def _edge_id(q):
 
 
 def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, get_member=None,
-                                 with_mid=False, with_pair=False):
+                                 with_mid=False, with_pair=False, with_ends=False):
     """从目标直径的圆柱面出发枚举相贯棱，返回 [(edge, key)]，每条棱一项。
     with_mid=True 时返回 [(edge, key, 参考点 mm)]，参考点见 _chord_mid_mm。
     with_pair=True 时返回 [(edge, key, 参考点 mm, 圆柱对)]，圆柱对见 _pair_id（成组倒角时不拆开同一对上的棱）。key 是参考点取整 0.1 mm；
+    with_pair 且 with_ends=True 时再多一项 (起点, 终点) mm，用来把同一圆柱对的棱按端点相连分成几圈（见 _chain_order）。
     两条棱撞到同一个 key 时后一条的 key 末尾加序号（四元组），保证一条棱一个 key。
 
     相贯棱：两侧的面都是目标圆柱面（两个不同的面），且轴向 |cos| ≤ parallel_cos（同向的是台阶或同一孔）。
@@ -121,7 +129,8 @@ def enumerate_intersection_edges(part, diameters, tol=0.02, parallel_cos=0.999, 
         mid = _chord_mid_mm(q)
         key = _unique_key(mid, seen)
         if with_pair:
-            out.append((edge, key, mid, _pair_id(a, b) if a is not None and b is not None else None))
+            item = (edge, key, mid, _pair_id(a, b) if a is not None and b is not None else None)
+            out.append(item + (_ends_mm(q),) if with_ends else item)
         else:
             out.append((edge, key, mid) if with_mid else (edge, key))
 
@@ -172,8 +181,36 @@ def _is_intersection(edge, diameters, tol, parallel_cos, gm):
     return _intersection_cyls(edge, diameters, tol, parallel_cos, gm) is not None
 
 
-def _chain_order(keys, pairs):
-    """按圆柱对把 key 排成连续的几段（各段按首次出现的先后，段内保持原顺序）。没有圆柱对的 key 各自成段。"""
+def _loops(ks, ends, tol_mm):
+    """把同一圆柱对的 ks 按端点相连分成几圈（端点距离 ≤ tol_mm 算相连，传递）。
+    各圈按首次出现的先后，圈内保持原顺序。有棱缺端点信息时不拆，整体算一圈。"""
+    if len(ks) < 2 or any(ends.get(k) is None for k in ks):
+        return [list(ks)]
+    parent = list(range(len(ks)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(ks)):
+        for j in range(i + 1, len(ks)):
+            if any(math.dist(p, q) <= tol_mm for p in ends[ks[i]] for q in ends[ks[j]]):
+                parent[find(j)] = find(i)
+    order, buckets = [], {}
+    for i, k in enumerate(ks):
+        r = find(i)
+        if r not in buckets:
+            buckets[r] = []
+            order.append(r)
+        buckets[r].append(k)
+    return [buckets[r] for r in order]
+
+
+def _chain_order(keys, pairs, ends=None, tol_mm=_CONNECT_TOL_MM):
+    """按圆柱对把 key 排成连续的几段（各段按首次出现的先后，段内保持原顺序）。没有圆柱对的 key 各自成段。
+    给了 ends 时，同一圆柱对里再按端点是否相连分成几圈，每圈一段（交叉通孔的入口、出口两圈相贯线不混在一起）。"""
     order, buckets = [], {}
     for k in keys:
         g = pairs.get(k)
@@ -182,14 +219,17 @@ def _chain_order(keys, pairs):
             buckets[g] = []
             order.append(g)
         buckets[g].append(k)
-    return [buckets[g] for g in order]
+    if not ends:
+        return [buckets[g] for g in order]
+    return [c for g in order for c in _loops(buckets[g], ends, tol_mm)]
 
 
-def _split_half(group, pairs):
+def _split_half(group, pairs, ends=None):
     """对半拆组，但不把同一对圆柱上的棱拆到两边：在最靠近中间的段边界处切。
-    只有一段（全在同一对圆柱上）时才从中间切开。
+    给了 ends 时，同一对圆柱上端点相连的一圈算一段，切口只放在圈与圈之间。
+    只有一段（整组只有一圈）时才从中间切开。
     12-11 真机：P099 同一条相贯曲线被切成几段，拆散后单段 R2 倒不成功、退到 R1.5；放在一组里 R2 能倒成。"""
-    chains = _chain_order(group, pairs)
+    chains = _chain_order(group, pairs, ends)
     if len(chains) == 1:
         h = len(group) // 2
         return group[:h], group[h:]
@@ -353,12 +393,13 @@ def _edge_alive(edge, mid, get_member=None, tol_mm=0.01):
 
 def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, fillet_fn=None,
                        select_fn=None, say=print, rounds=4, name_fmt="圆角_相贯棱_R{r:g}_{n:02d}", nbodies=None,
-                       edges=None, alive_fn=None, persist_fn=None, resolve_fn=None, passes=2, pairs=None):
+                       edges=None, alive_fn=None, persist_fn=None, resolve_fn=None, passes=2, pairs=None, ends=None):
     """对每个半径：成组倒角，失败对半拆分到单条。
 
     keys: 初始相贯棱 key 集合，或 {key: 参考点 mm}（枚举时 with_mid=True 得到）。
     edges: {key: IEdge}，与 keys 同一次枚举得到的对象；给全了就不再枚举，缺了就开头先枚举一次。
     pairs: {key: 圆柱对}（枚举时 with_pair=True 得到）。拆组时同一对圆柱上的棱不拆开，见 _split_half；缺了就按原顺序对半拆。
+    ends: {key: (起点, 终点) mm}（枚举时 with_ends=True 得到）。同一对圆柱里再按端点相连分圈，切口只放在圈与圈之间；缺了不分圈。
     nbodies: 期望实体数，缺省为每次试倒前的实体数（多实体零件也能用）。
     diameters / enumerate_fn: 需要重新枚举时用，二选一。
     选棱：枚举时给每条棱记持久引用（persist_fn），每次试倒前用 resolve_fn 把引用解析成当前有效的 IEdge
@@ -374,7 +415,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     EnableFeatureTree 关闭期间执行，退出时恢复为原值；恢复失败会抛出。回滚失败（FilletRollbackError）直接停止。
     """
     if enumerate_fn is None:
-        enumerate_fn = lambda p: enumerate_intersection_edges(p, diameters, with_mid=True, with_pair=True)
+        enumerate_fn = lambda p: enumerate_intersection_edges(p, diameters, with_mid=True, with_pair=True, with_ends=True)
     fillet_fn = fillet_fn or (lambda p, r: fillet_selected(p, r, nbodies=nbodies))
     select_fn = select_fn or select_edges
     mids = dict(keys) if isinstance(keys, dict) else {}   # key -> 参考点
@@ -386,6 +427,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
     cache = {}                                            # key -> IEdge，最近一次枚举或解析的结果
     pids = {}                                             # key -> 持久引用
     pairs = dict(pairs or {})                             # key -> 圆柱对
+    ends = dict(ends or {})                               # key -> (起点, 终点) mm
     drops = []                                            # 本次判断中从组里丢掉的棱的原因
 
     def report(where):
@@ -412,6 +454,8 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         mids.update((it[1], it[2]) for it in items if len(it) > 2)
         pairs.clear()
         pairs.update((it[1], it[3]) for it in items if len(it) > 3 and it[3] is not None)
+        ends.clear()
+        ends.update((it[1], it[4]) for it in items if len(it) > 4 and it[4] is not None)
         cache.clear()
         pids.clear()
         done.clear()
@@ -474,7 +518,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
         if len(group) == 1:
             failed.append(group[0])
             return
-        left, right = _split_half(group, pairs)
+        left, right = _split_half(group, pairs, ends)
         attempt(left, r, failed)
         attempt(right, r, failed)
 
@@ -509,7 +553,7 @@ def fillet_edge_groups(part, keys, radii, *, diameters=None, enumerate_fn=None, 
             for r in radii:
                 failed = failed_all.setdefault(r, [])
                 for _ in range(rounds):
-                    todo = [k for c in _chain_order(cur, pairs) for k in c if k not in failed]
+                    todo = [k for c in _chain_order(cur, pairs, ends) for k in c if k not in failed]
                     if not todo:
                         break
                     before = state["count"]

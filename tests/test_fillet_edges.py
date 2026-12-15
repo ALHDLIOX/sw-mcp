@@ -748,3 +748,25 @@ def test_same_edge_from_two_faces_as_distinct_wrappers_paired_once():
     part.Extension = type("Ext", (), {"GetPersistReference3": lambda self, w: b"pid-%d" % id(w.e)})()
     keys = sorted(k for _e, k in enumerate_intersection_edges(part, (19, 39.878), get_member=gm))
     assert keys == [(1.0, 0, 0), (2.0, 0, 0)]
+
+
+def test_split_half_splits_between_loops_not_inside():
+    """同一对圆柱上入口、出口两圈相贯线交错枚举（a1,b1,a2,b2）：按圈拆，不把一圈拆开。"""
+    from scripts.fillet_edges import _split_half
+    pairs = {k: "P" for k in ("a1", "b1", "a2", "b2")}
+    ends = {"a1": ((0, 0, 0), (1, 0, 0)), "a2": ((1, 0, 0), (0, 0, 0.0)),
+            "b1": ((0, 0, 9), (1, 0, 9)), "b2": ((1, 0, 9.005), (0, 0, 9))}
+    assert _split_half(["a1", "b1", "a2", "b2"], pairs, ends) == (["a1", "a2"], ["b1", "b2"])
+    # 单圈：行为同原来，从中间切
+    assert _split_half(["a1", "a2"], pairs, ends) == (["a1"], ["a2"])
+    # 没有端点信息：同原来
+    assert _split_half(["a1", "b1", "a2", "b2"], pairs) == (["a1", "b1"], ["a2", "b2"])
+
+
+def test_enumerate_with_ends_returns_endpoints_mm():
+    fa, fb = Face(19, X), Face(19, Y)
+    Edge((1.0, 0, 0), fa, fb)
+    out = enumerate_intersection_edges(Part([Body([fa, fb])]), (19,), get_member=gm, with_pair=True, with_ends=True)
+    assert len(out) == 1 and len(out[0]) == 5
+    s0, s1 = out[0][4]
+    assert len(s0) == 3 and len(s1) == 3
