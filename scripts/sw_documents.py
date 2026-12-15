@@ -231,19 +231,47 @@ def activate_document(sw, path: str, *, open_if_needed: bool = False,
         if found is None:
             raise ActivationMismatchError(f"打开后仍未在已打开文档中找到: {path}")
     title = str(get_com_member(found, "GetTitle") or "")
-    full_path = str(get_com_member(found, "GetPathName") or "")
-    activate(sw, title)
-    now_path = _active_path(sw, active)
-    if normalize_path(now_path) != target:
-        # 隐藏扩展名的机器上 X.SLDPRT 与 X.SLDASM 标题可能相同，改用完整路径再试一次
+    _activate_and_verify(sw, found, lambda: normalize_path(_active_path(sw, active)) == target,
+                         activate, active, path)
+    return {"status": "ok", "activated_path": _active_path(sw, active), "title": title, "opened": opened}
+
+
+def ensure_active(sw, model, *, active: Callable = read_active_document,
+                  activate: Callable = activate_by_name) -> None:
+    """让 ``model`` 成为活动文档：已经是就不动，否则激活并回读 ActiveDoc，仍不是则抛 ActivationMismatchError。"""
+    if _is_active(sw, model, active):
+        return
+    label = str(get_com_member(model, "GetPathName") or "") or str(get_com_member(model, "GetTitle") or "")
+    _activate_and_verify(sw, model, lambda: _is_active(sw, model, active), activate, active, label)
+
+
+def _is_active(sw, model, active: Callable) -> bool:
+    """按路径比较；两边都没有路径（未保存文档）时按标题比较。"""
+    now = active(sw)
+    if now is None:
+        return False
+    path = normalize_path(get_com_member(model, "GetPathName"))
+    now_path = normalize_path(get_com_member(now, "GetPathName"))
+    if path or now_path:
+        return path == now_path
+    return str(get_com_member(now, "GetTitle") or "") == str(get_com_member(model, "GetTitle") or "")
+
+
+def _activate_and_verify(sw, model, is_target: Callable[[], bool], activate: Callable,
+                         active: Callable, label: str) -> None:
+    activate(sw, str(get_com_member(model, "GetTitle") or ""))
+    if is_target():
+        return
+    # 隐藏扩展名的机器上 X.SLDPRT 与 X.SLDASM 标题可能相同，改用完整路径再试一次
+    full_path = str(get_com_member(model, "GetPathName") or "")
+    if full_path:
         activate(sw, full_path)
-        now_path = _active_path(sw, active)
-        if normalize_path(now_path) != target:
-            raise ActivationMismatchError(
-                f"激活后活动文档与目标不符: 期望 {path}，实际 {now_path or '（无活动文档）'}"
-                "（标题重名时可能激活了同名的另一个文档）"
-            )
-    return {"status": "ok", "activated_path": now_path, "title": title, "opened": opened}
+        if is_target():
+            return
+    raise ActivationMismatchError(
+        f"激活后活动文档与目标不符: 期望 {label}，实际 {_active_path(sw, active) or '（无活动文档）'}"
+        "（标题重名时可能激活了同名的另一个文档）"
+    )
 
 
 def _active_path(sw, active: Callable) -> str:
