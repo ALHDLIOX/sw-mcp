@@ -16,6 +16,12 @@ notes 可加 `leader`：`{"view": 视图名, "pointMm": [x,y,z]}`（箭头指向
 
 **投影检查**：容差内（默认 0.5 mm 图纸距离，配方顶层 `projectionToleranceMm` 可改）找不到实体就报错，并列出最近的 3 个候选（类型、图纸坐标、距离），不会静默选错。剖视图里的剖面线是切出来的，不是零件的边，目前找不到；要标就选剖视图里仍可见的零件边或顶点。有 `section_views` 时先建剖视图再加注释。示例见 `examples/peek_bracket_section.json` 的最后一条 note。
 
+### 尺寸按模型坐标选实体
+
+`dimensions` 的每项用 `targets`（1–2 个）代替 `entities`（二选一）：`{"pointMm": [x,y,z]}` 是模型点，`{"edge": {"startMm": [...], "endMm": [...]}}` 是直线边。`view` 可以是 Front/Top/Right 或剖视图名。`kind` 可选 `horizontal`、`vertical`、`aligned`（`aligned` 也可用于 `entities`；直径只能用 `entities`）。组合：点到点（两个 `pointMm`）、点到边、边到边、单条边的长度。
+
+点目标只认顶点（不会悄悄贴到旁边的边上），边目标要求两端都对上同一条直线边；两个目标落在同一个实体上会报错。投影检查与注释指引线相同：容差内（默认 0.5 mm 图纸距离，`projectionToleranceMm` 可改）找不到就报错，列出最近的 3 个候选，信息里带尺寸 id。`expectedMm` 仍会和 SolidWorks 实测值核对，选错实体时数值对不上也会报错。返回的 `created_dimensions[].targets` 回读每个目标选到了什么实体（类型、图纸坐标、距离）。示例见 `examples/peek_bracket_section.json` 的 `F_BASE_STEP`、`F_RIB_TO_STEP`。
+
 ## Run
 
 ```powershell

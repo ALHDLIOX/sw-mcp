@@ -13,7 +13,14 @@ import subprocess
 import traceback
 from pathlib import Path
 
-from .drawing_model_target import read_view_values, resolve_target, summary, uses_model_targets
+from .drawing_model_target import (
+    KIND_ANY,
+    ProjectionError,
+    read_view_values,
+    resolve_target,
+    summary,
+    uses_model_targets,
+)
 from .drawing_recipe import SIMPLE_TITLE_BOX, drawing_spec, load_recipe, resolve_entity
 
 
@@ -180,20 +187,52 @@ def _leader_attachment(note, views, recipe, catalog, bounds):
     return view, resolved
 
 
+# aligned 用智能尺寸 AddDimension2（真机待验证）；值由 expectedMm 回读校验兜底。
+DIMENSION_METHODS = {
+    "horizontal": "AddHorizontalDimension2",
+    "vertical": "AddVerticalDimension2",
+    "aligned": "AddDimension2",
+    "diameter": "AddDiameterDimension2",
+}
+
+
+def _resolve_dimension_targets(dim, view, recipe, catalog, bounds):
+    """尺寸的模型坐标目标：点只认顶点，边认直线边；每个都做投影检查。"""
+    center, scale = read_view_values(view)
+    resolved = []
+    for target in dim["targets"]:
+        try:
+            resolved.append(
+                resolve_target(
+                    target, dim["view"], recipe, catalog, bounds, center, scale,
+                    recipe.get("projectionToleranceMm"),
+                    kinds=("vertex",) if "pointMm" in target else KIND_ANY,
+                )
+            )
+        except ProjectionError as exc:
+            raise ProjectionError(f"尺寸 {dim['id']}：{exc}", exc.candidates) from exc
+    objects = [r["object"] for r in resolved]
+    if len(objects) == 2 and objects[0] is objects[1]:
+        raise ValueError(f"尺寸 {dim['id']}：两个目标落在同一个实体上")
+    return objects, resolved
+
+
 def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None):
     results = []
     for dim in recipe["dimensions"]:
         drawing.ClearSelection2(True)
         view = views[dim["view"]]
         drawing.ActivateView(view.Name)
-        for i, descriptor in enumerate(dim["entities"]):
-            if not view.SelectEntity(resolve_entity(descriptor, catalog), i > 0):
+        if "targets" in dim:
+            objects, resolved = _resolve_dimension_targets(
+                dim, view, recipe, catalog, bounds
+            )
+        else:
+            objects, resolved = [resolve_entity(d, catalog) for d in dim["entities"]], None
+        for i, entity in enumerate(objects):
+            if not view.SelectEntity(entity, i > 0):
                 raise RuntimeError("Dimension selection failed: " + dim["id"])
-        method = {
-            "horizontal": "AddHorizontalDimension2",
-            "vertical": "AddVerticalDimension2",
-            "diameter": "AddDiameterDimension2",
-        }[dim["kind"]]
+        method = DIMENSION_METHODS[dim["kind"]]
         x, y = [v / 1000 for v in dim["positionMm"]]
         dd = get(drawing, method, x, y, 0)
         if dd is None:
@@ -210,7 +249,10 @@ def _annotate(drawing, views, recipe, catalog, get, bounds=None, leader_out=None
             if key in dim:
                 dd.SetText(index, dim[key])
         _font(get(dd, "GetAnnotation"), get)
-        results.append({"id": dim["id"], "value_mm": actual})
+        item = {"id": dim["id"], "value_mm": actual}
+        if resolved:
+            item["targets"] = [summary(r) for r in resolved]
+        results.append(item)
     for note in recipe.get("notes", []):
         drawing.ActivateView("")
         view, entity = views.get(note.get("view")), None

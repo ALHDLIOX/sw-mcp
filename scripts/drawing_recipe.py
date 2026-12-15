@@ -73,7 +73,15 @@ def load_recipe(source):
                 raise ValueError("Leader note cannot also set entity or view")
             if leader["view"] not in {*names, *section_view_names} - {"Isometric"}:
                 raise ValueError("Leader references an absent or unprojectable view")
+    for dim in recipe["dimensions"]:
+        if "targets" in dim:
+            if dim["kind"] == "diameter":
+                raise ValueError("Model-coordinate targets do not support diameter dimensions")
+            if dim["view"] not in {*names, *section_view_names} - {"Isometric"}:
+                raise ValueError("Dimension targets reference an absent or unprojectable view")
     for item in [*recipe["dimensions"], *recipe.get("notes", [])]:
+        if "targets" in item:
+            continue
         if item.get("view") and item["view"] not in names:
             raise ValueError("Annotation references an absent view")
         if item.get("entity") and not item.get("view"):

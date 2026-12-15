@@ -423,6 +423,65 @@
       "expectedMm": 3.5,
       "prefix": "4X Ø",
       "suffix": " THRU"
+    },
+    {
+      "id": "F_BASE_STEP",
+      "view": "Front",
+      "kind": "vertical",
+      "targets": [
+        {
+          "pointMm": [
+            20,
+            0,
+            40
+          ]
+        },
+        {
+          "pointMm": [
+            20,
+            5,
+            40
+          ]
+        }
+      ],
+      "positionMm": [
+        250,
+        170
+      ],
+      "expectedMm": 5
+    },
+    {
+      "id": "F_RIB_TO_STEP",
+      "view": "Front",
+      "kind": "vertical",
+      "targets": [
+        {
+          "pointMm": [
+            20,
+            5,
+            40
+          ]
+        },
+        {
+          "edge": {
+            "startMm": [
+              -12.5,
+              13,
+              40
+            ],
+            "endMm": [
+              12.5,
+              13,
+              40
+            ]
+          }
+        }
+      ],
+      "positionMm": [
+        262,
+        190
+      ],
+      "expectedMm": 8
     }
   ],
   "titleBlock": {
