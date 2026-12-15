@@ -634,3 +634,28 @@ def test_pack_parent_pid_blocks_non_positive_connected_pid():
         sw_delivery._pack_parent_pid(sw)
 
     assert error.value.code == "SW_PROCESS_STATE_UNAVAILABLE"
+
+
+def test_pack_and_go_blocked_fallback_reports_native_error(tmp_path, monkeypatch):
+    """@brief 回退被拦时，错误里要带原生 pywin32 为什么失败（#46 真机上只看得到拦截）。"""
+    source = tmp_path / "assembly.sldasm"
+    source.write_text("assembly", encoding="utf-8")
+    model = FakeAssembly(source, [])
+
+    def failing_pywin32(*_args, **_kwargs):
+        raise RuntimeError("SolidWorks 未返回 IPackAndGo 对象: zero-arg: boom")
+
+    def blocked_comtypes(*_args, **_kwargs):
+        raise sw_delivery.SolidWorksConnectionError("SW_VERSION_MISMATCH", "pack_and_go", "回退只验收 2026")
+
+    monkeypatch.setattr(sw_delivery, "_pywin32_pack_and_go", failing_pywin32)
+    monkeypatch.setattr(sw_delivery, "_comtypes_pack_and_go", blocked_comtypes)
+
+    with pytest.raises(sw_delivery.SolidWorksConnectionError) as error:
+        sw_delivery.pack_and_go(model, tmp_path / "package")
+
+    assert error.value.code == "SW_VERSION_MISMATCH"
+    assert error.value.stage == "pack_and_go"
+    message = str(error.value)
+    assert message.startswith("[SW_VERSION_MISMATCH] pack_and_go: 回退只验收 2026")
+    assert "IPackAndGo" in message and "boom" in message

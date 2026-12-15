@@ -1181,7 +1181,16 @@ def pack_and_go(
         except Exception as comtypes_exc:
             if isinstance(comtypes_exc, SolidWorksConnectionError):
                 # 超时/未知身份可能留下进行中的 CAD 操作，禁止另起暂存覆盖这次交付。
-                raise
+                # 带上原生路径为什么失败，否则只看得到回退被拦（#46）。
+                prefix = f"[{comtypes_exc.code}] {comtypes_exc.stage}: "
+                detail = str(comtypes_exc)
+                detail = detail[len(prefix):] if detail.startswith(prefix) else detail
+                native_detail = f"{type(exc).__name__}: {exc}"[:400]
+                raise SolidWorksConnectionError(
+                    comtypes_exc.code,
+                    comtypes_exc.stage,
+                    f"{detail}；原生 pywin32 路径先失败：{native_detail}",
+                ) from comtypes_exc
             fallback_errors.append(f"comtypes: {comtypes_exc}")
             native_error = str(comtypes_exc)
             result = {
