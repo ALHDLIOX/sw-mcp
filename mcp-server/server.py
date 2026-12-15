@@ -1239,6 +1239,12 @@ class SolidWorksSetComponentStateInput(BaseInput):
     hidden: Optional[bool] = Field(default=None, description="True=hide, False=show.")
     suppressed: Optional[bool] = Field(default=None, description="True=suppress, False=resolve.")
     xyz_mm: Optional[list[float]] = Field(default=None, min_length=3, max_length=3, description="New translation in mm.")
+    delta_mm: Optional[list[float]] = Field(
+        default=None, min_length=3, max_length=3,
+        description="Translate by this offset (mm) from the current position. Mutually exclusive with xyz_mm; may be combined with rot3x3 (rotation = rot3x3 absolute about the component origin, translation = current + delta).")
+    keep_fixed: bool = Field(
+        default=True,
+        description="Fixed component: unfix, move, then fix again (True, default). False leaves it floating after the move.")
     rot3x3: Optional[list[float]] = Field(
         default=None, min_length=9, max_length=9,
         description="Same convention as list_components rot3x3 (SolidWorks ArrayData[0:9], row i = component axis i in assembly coords; transpose of the usual column-vector R). Omitted = keep current. Read back with 1e-6 tolerance, give exact values.")
@@ -1246,10 +1252,13 @@ class SolidWorksSetComponentStateInput(BaseInput):
 
     @model_validator(mode="after")
     def _need_a_change(self):
-        if self.hidden is None and self.suppressed is None and self.xyz_mm is None:
-            raise ValueError("hidden / suppressed / xyz_mm 至少给一个。")
-        if self.rot3x3 is not None and self.xyz_mm is None:
-            raise ValueError("rot3x3 需要同时给 xyz_mm。")
+        if self.delta_mm is not None and self.xyz_mm is not None:
+            raise ValueError("delta_mm 与 xyz_mm 不能同时给。")
+        if (self.hidden is None and self.suppressed is None
+                and self.xyz_mm is None and self.delta_mm is None):
+            raise ValueError("hidden / suppressed / xyz_mm / delta_mm 至少给一个。")
+        if self.rot3x3 is not None and self.xyz_mm is None and self.delta_mm is None:
+            raise ValueError("rot3x3 需要同时给 xyz_mm 或 delta_mm。")
         return self
 
 
@@ -3897,14 +3906,19 @@ def solidworks_get_selection(params: SolidWorksGetSelectionInput = SolidWorksGet
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_set_component_state(params: SolidWorksSetComponentStateInput) -> str:
-    """Hide/show, suppress/resolve or move one component (exact name); returns before and after values."""
+    """Move or rotate an existing assembly component (absolute xyz_mm/rot3x3, or relative delta_mm), and hide/show or suppress/resolve it.
+
+    Use this tool to move or rotate an existing component. A fixed component is unfixed, moved and re-fixed
+    automatically (keep_fixed=True). The result is read back; if the position did not change (mate-constrained)
+    it errors and lists the component's mates. Components inside a sub-assembly are rejected. Returns before/after values."""
 
     def op():
         sw, asm = _component_state_target(params)
         result = sw_component_state.set_component_state(
             sw, asm, sw_component_state.ComponentOps(), params.component,
             hidden=params.hidden, suppressed=params.suppressed,
-            xyz_mm=params.xyz_mm, rot3x3=params.rot3x3)
+            xyz_mm=params.xyz_mm, rot3x3=params.rot3x3,
+            delta_mm=params.delta_mm, keep_fixed=params.keep_fixed)
         return {"status": "ok", **result, "document": _model_summary(asm)}
 
     return _run_locked(op, params.response_format)
