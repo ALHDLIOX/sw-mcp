@@ -448,8 +448,9 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     多个同会话实例分不清时拒绝（SW_RESTART_PREEMPT_AMBIGUOUS）。文档清单一律走带超时的探活线程；
     读得到未存盘（含状态读不出）时即使有 ``force`` 也拒绝；读不到（卡死）才凭 ``force`` 继续，
     返回里 ``unsaved_check`` 为 ``unreadable``、``message`` 写明“无法确认未存盘文档”。
-    ``after_kill(killed_pids)`` 在进程确认退出后、启动前调用，返回字典表示中止并作为失败结果的附加字段
-    （抢占用它等持锁线程释放锁）；没有进程可杀时不调用。启动前若已有别的调用拉起了新实例，则不再重复启动。
+    文档清单读到的实例 PID 必须等于目标 PID，对不上按读不到处理（``unsaved_check: "unreadable"``）。
+    ``after_kill(killed_pids)`` 在进程确认退出后、启动前调用（没有进程可杀时 killed_pids 为空，也调用），
+    返回字典表示中止并作为失败结果的附加字段（抢占用它等持锁线程释放锁、拿到锁才拉起）。启动前若已有别的调用拉起了新实例，则不再重复启动。
     """
     plat = platform or Platform()
     log: list[str] = []
@@ -464,9 +465,12 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         note(logging.WARNING, f"拒绝重启 [{code}] {message}")
         return {"status": "blocked", "error_code": code, "message": message, "restarted": False, "log": log, **extra}
 
+    preempt_info: dict[str, Any] = {}  # 抢占路径上，杀进程后的失败返回也要带上“凭 force 强杀、未确认未存盘”
+
     def failed(code: str, message: str, **extra: Any) -> dict[str, Any]:
         note(logging.ERROR, f"重启失败 [{code}] {message}")
-        return {"status": "error", "error_code": code, "message": message, "restarted": False, "log": log, **extra}
+        return {"status": "error", "error_code": code, "message": message, "restarted": False, "log": log,
+                **preempt_info, **extra}
 
     if not confirm:
         return blocked("SW_RESTART_CONFIRM_REQUIRED",
@@ -481,6 +485,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         if not force:
             return blocked("SW_RESTART_PREEMPT_FORCE_REQUIRED", "抢占重启（不拿锁结束进程）需要 force=true。")
         target = [pid for pid in (only_pids or []) if pid in all_pids]
+        target_source = "last_connected" if target else "only_same_session"
         if not target:
             same = [pid for pid in all_pids if plat.same_session(pid) is True]
             if len(same) > 1:
@@ -498,6 +503,15 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         note(logging.WARNING, f"另有 SLDWORKS 进程 {untouched} 不在本服务所在会话（或会话读不到），不会被重启")
 
     documents = _snapshot_documents(plat, pids, timed=preempt or unresponsive or probe_timeout_seconds(environ) > 0)
+    if preempt and documents["readable"]:
+        # 文档清单来自 ROT 里的那个实例，必须确认它就是要杀的目标，否则按读不到处理。
+        doc_pid = documents.get("process_id")
+        if not (doc_pid in pids or (doc_pid is None and len(all_pids) == 1 and len(pids) == 1)):
+            documents = {"readable": False, "com_reachable": documents.get("com_reachable", True), "documents": [],
+                         "error": f"读不到目标 PID {pids} 的文档：ROT 里的实例是 PID {doc_pid}，不是目标"}
+    if preempt:
+        preempt_info.update({"preempted": True, "target_source": target_source,
+                             "unsaved_check": "readable" if documents["readable"] else "unreadable"})
     docs = documents["documents"]
     dirty = [d for d in docs if d["dirty"]]
     unknown = [d for d in docs if d["dirty"] is None]
@@ -556,7 +570,7 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     note(logging.INFO, f"已结束进程 {pids}，启动新实例")
     if shared_probe().abandon():  # 卡在旧实例上的探活线程不再有意义，换新线程服务新实例
         note(logging.INFO, "已丢弃卡在旧实例上的探活线程")
-    if after_kill is not None and pids:
+    if after_kill is not None:  # 没有进程可杀时也调：抢占方要先拿到锁才能拉起，避免和排队的请求各起一个实例
         stop = after_kill(list(pids))
         if stop:
             extra = dict(stop)
@@ -604,7 +618,8 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         result["preempted"] = True
         result["unsaved_check"] = "readable" if documents["readable"] else "unreadable"
         if not documents["readable"]:
-            result["message"] = "已抢占重启：无法确认未存盘文档（SolidWorks 无响应，读不到文档清单），按 force=true 强杀。"
+            result["message"] = "已抢占重启：无法确认未存盘文档（SolidWorks 无响应或读到的不是目标实例），按 force=true 强杀。"
+        result["target_source"] = target_source
     return result
 
 

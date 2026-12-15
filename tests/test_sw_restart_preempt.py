@@ -58,6 +58,7 @@ def holder():
     yield h
     h.stop()
     server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
+    server._preempt_state.update({"until": 0.0, "pids": []})
 
 
 @pytest.fixture
@@ -142,12 +143,98 @@ def test_holder_never_releases_returns_within_cap(holder, world):
     assert payload["killed_pids"] == [100] and world.launched == []
 
 
-def test_retry_after_kill_launches_without_waiting_for_lock(holder, world):
+def test_retry_without_process_takes_lock_before_launching(holder, world):
+    """没有进程可杀时也先拿锁再拉起：持锁线程还没退出就不拉起，退出后才拉起。"""
     holder.start()
     call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
     assert world.pids == []
     payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
-    assert payload["status"] == "ok" and world.launched == [world.exe]  # 没有进程可杀，不再等锁，直接拉起
+    assert payload["error_code"] == "SW_RESTART_HOLDER_STILL_RUNNING" and "已不在" in payload["message"]
+    assert "重启 MCP 服务" in payload["message"] and world.launched == []
+    holder.rpc_dead.set()
+    holder.thread.join(5)
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+    assert payload["status"] == "ok" and world.launched == [world.exe]
+
+
+def test_failure_after_kill_still_reports_preempt_and_unsaved_check(holder, world):
+    holder.start()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+    assert payload["preempted"] is True and payload["unsaved_check"] == "unreadable"
+    assert payload["target_source"] == "only_same_session"
+
+
+@pytest.mark.parametrize("tool", ["solidworks_save_document", "solidworks_export_active", "solidworks_pack_and_go"])
+def test_preempt_refused_while_holder_is_saving_or_exporting(world, tool):
+    h = StuckHolder(tool).start()
+    try:
+        payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
+        assert payload["error_code"] == "SW_RESTART_PREEMPT_REFUSED" and tool in payload["message"]
+        assert payload["holder"]["tool"] == tool and world.killed == [] and not h.rpc_dead.is_set()
+    finally:
+        h.stop()
+        server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
+
+
+def test_preempt_refused_while_holder_is_cold_starting(holder, world):
+    holder.start()
+    server._lock_state["operation"] = server.LAUNCHING_PREFIX + "，最长约 125 秒"
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05)
+    assert payload["error_code"] == "SW_RESTART_PREEMPT_REFUSED" and world.killed == []
+
+
+def test_force_default_lock_wait_is_long(monkeypatch):
+    monkeypatch.delenv("SW_MCP_RESTART_LOCK_TIMEOUT", raising=False)
+    assert server._restart_lock_timeout() == 60.0
+
+
+def test_document_from_other_instance_is_not_reported_as_readable(holder, world, monkeypatch):
+    """ROT 里是另一个实例（PID 100，有未存盘文档），目标是 101：按读不到处理，不误拒也不谎报 readable。"""
+    fake_connect(monkeypatch, 101)
+    world.pids = [100, 101]
+    world.com_docs = [FakeDoc("other.SLDPRT", True)]   # FakeWorld 的 ROT 实例是 pids[0]=100
+    world.kill_hook.append(holder)
+    holder.start()
+    payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=5)
+    assert payload["status"] == "ok" and world.killed == [101]
+    assert payload["unsaved_check"] == "unreadable" and payload["target_source"] == "last_connected"
+    assert "无法确认未存盘文档" in payload["message"]
+
+
+def test_queued_request_takes_lock_then_second_restart_does_not_kill_new_instance(holder, world):
+    """排队请求在抢占后先拿到锁并冷启动：抢占方说明“被接手”，窗口内再次 restart 不杀新实例。"""
+    got_lock, hold = threading.Event(), threading.Event()
+
+    def queued():
+        holder.thread.join(5)            # 等原持锁线程退出再拿锁，模拟排队请求抢先
+        assert server._acquire_sw_lock(5)
+        world.pids.append(200)           # 它冷启动起了新实例
+        got_lock.set()
+        hold.wait(10)
+        server._release_sw_lock()
+
+    queued_thread = threading.Thread(target=queued)
+    real_kill = world.kill
+
+    def kill(pid):
+        real_kill(pid)
+        queued_thread.start()
+        assert got_lock.wait(5)
+
+    world.kill = kill
+    world.kill_hook.append(holder)
+    holder.start()
+    try:
+        payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+        assert payload["error_code"] == "SW_RESTART_HOLDER_CHANGED" and "接手" in payload["message"]
+        killed_before = list(world.killed)
+        again = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
+        assert again["error_code"] == "SW_RESTART_PREEMPT_IN_PROGRESS"
+        assert world.killed == killed_before and 200 in world.pids
+    finally:
+        hold.set()
+        queued_thread.join(5)
+        server._preempt_state.update({"until": 0.0, "pids": []})
 
 
 def test_preempt_kills_only_the_connected_pid(holder, world, monkeypatch):

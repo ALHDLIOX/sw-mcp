@@ -565,12 +565,12 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
 
 def _remember_pid(pid) -> None:
-    """记下最近连上的 SLDWORKS 进程号；读不到就不动。"""
+    """记下最近连上的 SLDWORKS 进程号；读不到就清空（抢占时退回“唯一同会话实例”）。"""
     global last_connected_pid
     try:
-        last_connected_pid = int(pid) if pid else last_connected_pid
+        last_connected_pid = int(pid) if pid else None
     except (TypeError, ValueError):
-        pass
+        last_connected_pid = None  # 读不到就清掉，不让旧 PID 被当成目标
 
 
 def get_sw_version(sw):
