@@ -17,11 +17,16 @@ class StagedRebuildResult:
     reasons: list[str] = field(default_factory=list)
 
 
-def _close_solidworks_documents():
-    from win32com.client import GetActiveObject
+def _close_temp_document(tmp_path, sw=None):
+    """只关闭临时文档（按完整路径），不动会话里其他文档。
 
-    sw = GetActiveObject("SldWorks.Application")
-    return sw.CloseAllDocuments(False)
+    真机待验证：CloseDoc 是否接受完整路径、返回值（可能为 None）。
+    """
+    if sw is None:
+        from win32com.client import GetActiveObject
+
+        sw = GetActiveObject("SldWorks.Application")
+    return sw.CloseDoc(str(tmp_path))
 
 
 def staged_rebuild(
@@ -30,8 +35,9 @@ def staged_rebuild(
     """先构建并验证同目录临时文件，通过后才执行替换。
 
     build_fn 写入临时 Path，verify_fn 返回 (ok, reasons)。
-    keep_old 控制是否保留旧件，now 接受 datetime，closer 默认关闭当前
-    SolidWorks 会话中已保存的文档。
+    keep_old 控制是否保留旧件，now 接受 datetime。
+    closer 默认只按完整路径关闭本次构建的临时文档；需要关闭全部文档时
+    由调用方显式传入 closer（无参可调用，返回 False 表示关闭失败）。
 
     返回 StagedRebuildResult。失败留下的 __new 会阻止下次构建，重试前先检查并移走。
     """
@@ -73,7 +79,7 @@ def staged_rebuild(
             return result
 
         try:
-            close_documents = _close_solidworks_documents if closer is None else closer
+            close_documents = closer or (lambda: _close_temp_document(tmp_path))
             if close_documents() is False:
                 raise OSError("SolidWorks 未能关闭文档")
         except Exception as exc:
