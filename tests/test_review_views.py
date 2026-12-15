@@ -48,10 +48,23 @@ class FakeVector:
 
 
 class FakeView:
+    """写 Scale2 会把当前平移乘上新缩放（318 真机实测：先写 Translation3 再写 Scale2，回读的平移是原值乘缩放）。"""
+
     def __init__(self):
         self.Orientation3 = FakeTransform(IDENT16)
-        self.Scale2 = 0.5
         self.Translation3 = FakeVector((0.1, 0.2, 0.3))
+        self._scale = 0.5
+
+    @property
+    def Scale2(self):
+        return self._scale
+
+    @Scale2.setter
+    def Scale2(self, value):
+        self._scale = value
+        data = getattr(self.Translation3, "ArrayData", None)
+        if data is not None:
+            self.Translation3 = FakeVector(tuple(v * value for v in data))
 
 
 class FakeComp:

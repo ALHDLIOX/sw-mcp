@@ -89,8 +89,8 @@ class ViewOps:
     # 真机待验证：IModelDoc2.ActiveView 的 Orientation3（MathTransform）/ Scale2 / Translation3（MathVector），
     # 两个对象都读 ArrayData
     read_view: Callable[[Any], Optional[Dict[str, Any]]] = None  # type: ignore[assignment]
-    # 写回视图状态：(sw, model, state)。真机待验证：sw.GetMathUtility() 的 CreateTransform / CreateVector
-    # 重建后，赋给 ModelView 的 Orientation3 / Translation3，再写 Scale2
+    # 写回视图状态：(sw, model, state)。sw.GetMathUtility() 的 CreateTransform / CreateVector 重建后，
+    # 按 Orientation3 → Scale2 → Translation3 的顺序写（318 真机确认，顺序反了平移会被缩放带偏）
     write_view: Callable[[Any, Any, Dict[str, Any]], None] = None  # type: ignore[assignment]
     # 偏好读写：kind 是 "toggle" 或 "int"。真机待验证：ISldWorks.Get/SetUserPreferenceToggle / IntegerValue
     read_preference: Callable[[Any, int, str], Any] = None  # type: ignore[assignment]
@@ -124,9 +124,11 @@ class ViewOps:
         if self.write_view is None:
             def write_view(sw: Any, model: Any, state: Dict[str, Any]) -> None:
                 view = model.ActiveView
+                # 顺序要紧：写 Scale2 会改动当前平移（318 实测，先平移后缩放时回读的平移 = 原值 × 缩放），
+                # 所以先方向、再缩放、最后平移
                 view.Orientation3 = _make_math(sw, "CreateTransform", state["orientation_data"])
-                view.Translation3 = _make_math(sw, "CreateVector", state["translation_data"])
                 view.Scale2 = state["scale"]
+                view.Translation3 = _make_math(sw, "CreateVector", state["translation_data"])
             self.write_view = write_view
         if self.read_preference is None:
             def read_preference(sw: Any, preference: int, kind: str) -> Any:
