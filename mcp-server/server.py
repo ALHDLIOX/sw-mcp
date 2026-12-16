@@ -1209,6 +1209,10 @@ class SolidWorksCloseDocumentsInput(BaseInput):
         default_factory=list, max_length=50,
         description="Documents to close: full path, or bare file name (case-insensitive) when it matches exactly one open document. Only these are closed, without activating them.",
     )
+    pathless_titles: list[str] = Field(
+        default_factory=list, max_length=50,
+        description="Titles (as in solidworks_list_documents) of documents that have NO path (imported or new, never saved). Closes only path-less documents, never a same-titled file on disk; unsaved content is discarded. Cannot be combined with paths, close_all or save_changes.",
+    )
     close_all: bool = Field(default=False, description="Close all documents when true; otherwise close active document.")
     save_changes: bool = Field(default=False, description="Save changed documents before closing (applies to paths, the active document and close_all; an assembly is saved together with its changed components); false discards changes.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
@@ -1217,6 +1221,8 @@ class SolidWorksCloseDocumentsInput(BaseInput):
     def _paths_exclude_close_all(self):
         if self.paths and self.close_all:
             raise ValueError("paths 与 close_all 不能同时使用")
+        if self.pathless_titles and (self.paths or self.close_all or self.save_changes):
+            raise ValueError("pathless_titles 不能与 paths、close_all、save_changes 同时使用")
         return self
 
 
@@ -4413,7 +4419,7 @@ def _save_before_close(model) -> bool:
     },
 )
 def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWorksCloseDocumentsInput()) -> str:
-    """Close specific documents (`paths`), or, with no target, only the ACTIVE document (possibly opened by another session) or all documents (`close_all`).
+    """Close specific documents (`paths`), path-less unsaved documents by title (`pathless_titles`), or, with no target, only the ACTIVE document (possibly opened by another session) or all documents (`close_all`).
 
     With `paths` (full path or file name), only the listed documents are closed, without activating them;
     the previously active document is restored and the result reports what was closed and the active document afterwards.
@@ -4422,6 +4428,13 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
     """
 
     def op():
+        if params.pathless_titles:
+            sw, _ = connect_solidworks(wait_seconds=1)
+            try:
+                return sw_documents.close_pathless_documents(
+                    sw, params.pathless_titles, on_closed=clear_sketch_selection_cache)
+            except sw_documents.CloseTargetError as exc:
+                return {"status": "error", "error_type": "CloseTargetError", "message": str(exc)}
         if params.paths:
             sw, _ = connect_solidworks(wait_seconds=1)
             try:

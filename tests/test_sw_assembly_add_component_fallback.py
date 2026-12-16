@@ -83,7 +83,7 @@ def _setup(monkeypatch, part_file, title, path, switch_works=True):
     sw.docs = {"asm": asm, "part": part}
     sw.ActiveDoc = asm
 
-    def fake_open(sw_, p, read_only=False, silent=True):
+    def fake_open(sw_, p, read_only=False, silent=True, raise_on_error=False):
         sw_.part_open = True
         sw_.ActiveDoc = part  # 打开零件会把它切成活动文档
         return part

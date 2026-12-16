@@ -95,6 +95,9 @@ def invoke_native(sw, target, action, **values):
         if result.get('status')=='ok':
             result.update(process_id=int(get(sw,'GetProcessID')),save_requested=False,manual_review_required=True,document={'title':get(model,'GetTitle'),'path':get(model,'GetPathName'),'type':int(get(model,'GetType'))})
         return result
+    if action=='import':
+        from scripts.sw_documents import assert_import_title_free
+        assert_import_title_free(sw,values['step_path'])
     install=Path(discover_installation('solidworks')['executable']).parent
     interop=next((p for p in [install/'api/redist',install] if (p/'SolidWorks.Interop.sldworks.dll').is_file()),None)
     if not interop: raise FileNotFoundError('Installed SOLIDWORKS PIA not found')

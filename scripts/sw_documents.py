@@ -317,6 +317,53 @@ def find_open_document(models: List[Any], target: Any) -> Optional[Any]:
     return hits[0] if hits else None
 
 
+# ---- 同名文档冲突（SolidWorks 不允许两个同标题文档，issue #103） -----------
+
+_DOC_EXTENSIONS = (".sldprt", ".sldasm", ".slddrw")
+
+
+class DocumentTitleConflictError(RuntimeError):
+    """导入后的标题会和已打开文档重名；在导入前抛出，什么都没改。"""
+    code = "DOCUMENT_TITLE_CONFLICT"
+
+
+def _same_name(model, name: str) -> bool:
+    """文档是否占用了文件名 ``name``（带扩展名）；有路径看文件名，没路径看标题（标题可能隐藏扩展名）。"""
+    own = _file_name_or_title(model).casefold()
+    wanted = name.casefold()
+    if own == wanted:
+        return True
+    return os.path.splitext(own)[1] not in _DOC_EXTENSIONS and own == os.path.splitext(wanted)[0]
+
+
+def describe_title_conflicts(models: List[Any], names: List[str]) -> str:
+    """列出占用了这些文件名的已打开文档和解决办法（最多 3 个）；没有返回空串。"""
+    found = []
+    for model in models:
+        if not any(_same_name(model, n) for n in names):
+            continue
+        title = str(get_com_member(model, "GetTitle") or "")
+        path = str(get_com_member(model, "GetPathName") or "")
+        if path:
+            found.append(f"{title}（{path}；先用 solidworks_close_documents paths=[该路径] 关掉，注意保存）")
+        else:
+            found.append(f"{title}（无路径的未保存文档，多为导入产生；先用 solidworks_close_documents "
+                         f'pathless_titles=["{title}"] 关掉，需要保留就先另存为别的名字）')
+    return "；".join(found[:3])
+
+
+def assert_import_title_free(sw, source_path: str, documents: Callable = read_open_documents) -> None:
+    """导入 STEP/IGES 前检查：导入出来的标题是“文件主名 + .SLDPRT/.SLDASM”，已被占用就抛错。
+
+    真机待验证：同名时 LoadFile4 产生的无路径文档会挡住按路径打开/插入同名文件（318 只实测过 STEP）。
+    """
+    stem = os.path.splitext(os.path.basename(str(source_path).replace("\\", "/")))[0]
+    blockers = describe_title_conflicts(documents(sw), [f"{stem}.SLDPRT", f"{stem}.SLDASM"])
+    if blockers:
+        raise DocumentTitleConflictError(
+            f"没有导入: {stem} 导入后的标题会和已打开文档重名: {blockers}。也可以把导入源文件改名后再导入。")
+
+
 def not_open_error(models: List[Any], target: Any) -> DocumentNotOpenError:
     """目标未打开的统一错误：只列前 10 个已打开文档的文件名加总数。"""
     names = [_file_name_or_title(m) for m in models]
@@ -556,4 +603,69 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
         result["error"] = error
     if restore_error:
         result["restore_error"] = restore_error
+    return result
+
+
+def close_pathless_documents(sw, titles: List[str], *, documents: Callable = read_open_documents,
+                             active: Callable = read_active_document, close: Callable = close_by_name,
+                             on_closed: Optional[Callable[[Any], None]] = None) -> Dict[str, Any]:
+    """按标题关没有路径的文档（导入或新建后从未保存），不保存；有路径的同名文档绝不关。
+
+    同一标题的无路径文档会全部关掉。标题和别的文档重名时，先用 ``SetTitle2`` 换成一次性唯一标题
+    再关（``sw_step_bodies.retitle_unique``，318 实测可行）；换不了就不关。任一标题没有匹配时一个都不关。
+    """
+    from scripts.sw_step_bodies import retitle_unique, title_close_is_safe  # noqa: PLC0415  避免循环导入
+
+    def path_of(model) -> str:
+        return str(get_com_member(model, "GetPathName") or "")
+
+    def paths() -> set:
+        return {normalize_path(path_of(m)) for m in documents(sw) if path_of(m)}
+
+    pending = [m for m in documents(sw) if not path_of(m)]
+    targets: List[Any] = []
+    missing = []
+    for title in titles:
+        hits = [m for m in pending if _same_name(m, title)]
+        if not hits:
+            missing.append(title)
+        targets.extend(m for m in hits if m not in targets)
+    if missing:
+        raise CloseTargetError(f"没有这个标题的无路径文档: {', '.join(missing)}；标题用 solidworks_list_documents 查。")
+
+    before = active(sw)
+    before_closed = before is not None and not path_of(before) and any(_same_name(before, t) for t in titles)
+    closed: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    result: Dict[str, Any] = {}
+    try:
+        for model in targets:
+            title = str(get_com_member(model, "GetTitle") or "")
+            dirty = read_save_flag(model)
+            name = title
+            if not title_close_is_safe(sw, title, ""):
+                name = retitle_unique(sw, model, "")
+                if name is None:
+                    failed.append({"title": title, "reason": "与别的文档重名且改不了标题，为免关错没有关闭，请手动关闭"})
+                    continue
+            count, kept = len(documents(sw)), paths()
+            close(sw, name)
+            lost = kept - paths()
+            if lost:
+                raise CloseMismatchError("关闭后发现有路径的文档少了，已停止: " + _short_listing(sorted(lost)))
+            if len(documents(sw)) >= count:
+                failed.append({"title": name, "reason": "关闭后仍在已打开文档中"})
+                continue
+            if on_closed is not None:
+                on_closed(model)
+            closed.append({"title": title, "discarded_changes": dirty})
+        if before is not None and not before_closed:
+            ensure_active(sw, before, active=active)
+    except Exception as exc:  # 保住已关闭的进度
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    now = active(sw)
+    result.update(status="partial" if failed or result.get("error") else "ok", closed=closed,
+                  active_path=(path_of(now) if now is not None else None))
+    if failed:
+        result["failed"] = failed
     return result

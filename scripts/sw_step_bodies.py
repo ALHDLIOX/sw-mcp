@@ -459,7 +459,8 @@ def load_step_raw(sw: Any, path: str) -> Any:
         except Exception:
             pass  # 属性不存在或不可写时按默认导入，不当作失败
 
-    return open_document(sw, path, raise_on_error=True, configure_import=configure)
+    # 临时文档读完即改成唯一标题关掉（close_temp_document），允许和目标零件同名（#58）
+    return open_document(sw, path, raise_on_error=True, configure_import=configure, allow_title_conflict=True)
 
 
 def load_step_with_options(sw: Any, path: str, ops: OptionOps, use_3d_interconnect: bool,

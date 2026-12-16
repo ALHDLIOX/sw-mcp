@@ -33,7 +33,7 @@ class SolidWorksDocumentOpenError(RuntimeError):
         self.warnings = int(warnings or 0)
         bits = self.error_code
         self.code = "SW_FILE_LOAD_FAILED"
-        for mask, name in ((2, "SW_FILE_NOT_FOUND"), (2097152 | 4194304, "SW_FILE_REQUIRES_REPAIR"), (8192, "SW_FILE_FUTURE_VERSION"), (262144, "SW_LOW_RESOURCES"), (8388608, "SW_FILE_APPLICATION_BUSY")):
+        for mask, name in ((2, "SW_FILE_NOT_FOUND"), (2097152 | 4194304, "SW_FILE_REQUIRES_REPAIR"), (8192, "SW_FILE_FUTURE_VERSION"), (262144, "SW_LOW_RESOURCES"), (8388608, "SW_FILE_APPLICATION_BUSY"), (65536, "DOCUMENT_TITLE_CONFLICT")):
             if bits & mask:
                 self.code = name
                 break
