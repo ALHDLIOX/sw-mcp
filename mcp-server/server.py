@@ -915,6 +915,15 @@ class SolidWorksSketchOnPlaneInput(BaseInput):
         description="Fully define the sketch and return its driving dimension names for later in-place edits.",
     )
     feature_name: Optional[str] = Field(default=None, max_length=120)
+    named_dimensions: Optional[dict[str, str]] = Field(
+        default=None,
+        description="Add driving dimensions with your own names so they can be changed later with "
+                    "solidworks_update_dimension, e.g. {\"width\": \"W\", \"height\": \"H\", \"depth\": \"T\"}. "
+                    "Keys: width, height (rectangle, corner_rectangle), diameter (circle), depth (any shape, the "
+                    "extrude depth). Names must not contain '@'. The result's named_dimensions gives each full "
+                    "name to pass to update_dimension (e.g. W@Sketch3); driving=false means SolidWorks made it a "
+                    "driven (read-only) dimension because it conflicts with existing constraints.",
+    )
     fail_on_no_volume_change: bool = Field(
         default=False,
         description="Boss only: when the part volume does not grow (the boss sits entirely inside existing "
@@ -3496,6 +3505,8 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         if params.shape == "slot" and params.radius_mm is None:
             raise ValueError("shape='slot' requires radius_mm (slot half-width).")
 
+        named = _check_named_dimensions(params.shape, params.named_dimensions)
+        named_results = {}
         plane = _sketch_plane_arg(params)
         points = [center] + ([corner2] if params.shape == "corner_rectangle" else []) + (
             [slot_end] if params.shape == "slot" else [])
@@ -3508,16 +3519,25 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                     active = get_com_member(model.SketchManager, "ActiveSketch")
                 sketch_xy, placement = sw_ref_plane.place_points(active, points, plane)
                 (cx, cy) = sketch_xy[0]
+                segments = None
                 if params.shape == "circle":
-                    sketch_circle(model, cx, cy, mm(params.radius_mm))
+                    segments = sketch_circle(model, cx, cy, mm(params.radius_mm))
                 elif params.shape == "rectangle":
-                    sketch_rectangle(model, cx, cy, mm(params.width_mm), mm(params.height_mm))
+                    segments = sketch_rectangle(model, cx, cy, mm(params.width_mm), mm(params.height_mm))
                 elif params.shape == "corner_rectangle":
-                    sketch_corner_rectangle(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1])
+                    segments = sketch_corner_rectangle(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1])
                 elif params.shape == "slot":
                     sketch_slot(model, cx, cy, sketch_xy[1][0], sketch_xy[1][1], mm(params.radius_mm))
                 elif params.shape == "polygon":
                     sketch_polygon(model, cx, cy, mm(params.radius_mm or 10.0), params.sides)
+                # 命名尺寸先加，再 fully_define：自动补的尺寸只补剩下的自由度
+                profile_names = {k: v for k, v in named.items() if k != "depth"}
+                if profile_names:
+                    from scripts.sw_part import add_profile_named_dimensions, dimension_prompt_off
+                    with dimension_prompt_off(sw):
+                        named_results.update(add_profile_named_dimensions(
+                            model, params.shape, segments, profile_names,
+                            center=(cx, cy), radius=mm(params.radius_mm) if params.radius_mm else None))
                 sketch_quality = None
                 if params.fully_define:
                     from scripts.sw_sketch_quality import fully_define_sketch
@@ -3568,6 +3588,15 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 warnings.append(
                     f"特征未能改名为 {params.feature_name!r}（可能重名），实际名称是 {actual_name!r}。")
 
+        if "depth" in named:
+            from scripts.sw_part import name_feature_dimension
+            try:
+                named_results["depth"] = name_feature_dimension(
+                    model, str(get_com_member(feature, "Name")), named["depth"])
+            except Exception as error:
+                named_results["depth"] = {"name": named["depth"], "error": str(error)}
+        named_warnings = _named_dimension_warnings(named_results)
+
         # 按模型坐标给的圆心、槽端回读圆柱面轴核对；对不上报错（特征已建，提示删除）
         checks = None
         if params.shape in ("circle", "slot"):
@@ -3587,9 +3616,12 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 sketch_plane["face_point_mm"] = list(params.face_point_mm)
             if checks is not None:
                 sketch_plane["axis_check"] = checks
-        warnings = warnings + volume_fields.pop("warnings", [])
+        warnings = warnings + volume_fields.pop("warnings", []) + named_warnings
+        status = volume_fields.pop("status", "ok")
+        if named_warnings and status == "ok":
+            status = "warning"
         return {
-            "status": volume_fields.pop("status", "ok"),
+            "status": status,
             "shape": params.shape,
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
@@ -3600,6 +3632,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             "operation": "cut" if params.cut else ("midplane" if params.midplane else "boss"),
             "fully_defined": bool(sketch_quality and sketch_quality.get("status") == "pass"),
             "sketch_quality": sketch_quality,
+            **({"named_dimensions": named_results} if named else {}),
             "dimensions": list_feature_dimensions(model, str(sketch_ref)),
             "feature_dimensions": list_feature_dimensions(model, str(get_com_member(feature, "Name"))),
             "document": _model_summary(model),
@@ -3607,6 +3640,52 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         }
 
     return _run_locked(op, params.response_format)
+
+
+_NAMED_DIMENSION_ROLES = {
+    "rectangle": ("width", "height", "depth"),
+    "corner_rectangle": ("width", "height", "depth"),
+    "circle": ("diameter", "depth"),
+    "slot": ("depth",),
+    "polygon": ("depth",),
+}
+
+
+def _check_named_dimensions(shape, named):
+    """校验 named_dimensions：角色要和形状对得上，名字不能带 @、不能重复。画图前就报错。"""
+    if not named:
+        return {}
+    from scripts.sw_part import check_dimension_name
+    allowed = _NAMED_DIMENSION_ROLES.get(shape, ("depth",))
+    result = {}
+    for role, name in named.items():
+        key = str(role).strip().lower()
+        if key not in allowed:
+            raise ValueError(
+                f"named_dimensions 的 {role!r} 不适用于 shape={shape!r}，可用的是 {', '.join(allowed)}。")
+        result[key] = check_dimension_name(name)
+    names = [value.lower() for value in result.values()]
+    duplicated = sorted({value for value in names if names.count(value) > 1})
+    if duplicated:
+        raise ValueError(f"named_dimensions 里的尺寸名重复：{', '.join(duplicated)}。")
+    return result
+
+
+def _named_dimension_warnings(results):
+    """命名尺寸没加上、没改上名或被判成从动时给出提示。"""
+    warnings = []
+    for role, item in results.items():
+        name = item.get("name")
+        if item.get("error"):
+            warnings.append(f"命名尺寸 {role}={name!r} 没加上：{item['error']}")
+        elif item.get("renamed") is False:
+            warnings.append(
+                f"尺寸 {role} 没能改名为 {name!r}（可能重名），实际是 {item.get('full_name')!r}。")
+        if item.get("driving") is False:
+            warnings.append(
+                f"尺寸 {item.get('full_name') or name!r} 和已有约束冲突，SolidWorks 把它当成从动尺寸，"
+                "update_dimension 改不了它。")
+    return warnings
 
 
 @mcp.tool(

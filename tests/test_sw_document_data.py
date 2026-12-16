@@ -162,6 +162,20 @@ def test_rejects_missing_dimension_and_invalid_value():
         raise AssertionError("non-positive dimension should fail")
 
 
+def test_rejects_driven_dimension_with_clear_message():
+    model = FakeModel()
+    model.dimension.DrivenState = 1  # 从动
+    try:
+        document_data.update_dimension_mm(model, "D1@Boss-Extrude1", 50)
+    except ValueError as error:
+        assert "从动尺寸" in str(error) and "D1@Boss-Extrude1" in str(error)
+    else:
+        raise AssertionError("driven dimension should fail")
+    assert model.dimension.values == {"默认": 0.01, "加工": 0.02}
+    model.dimension.DrivenState = 2  # 驱动：照常修改
+    assert document_data.update_dimension_mm(model, "D1@Boss-Extrude1", 50)["success"] is True
+
+
 def test_sets_and_reads_back_configuration_properties():
     model = FakeModel()
     result = document_data.set_custom_properties(
