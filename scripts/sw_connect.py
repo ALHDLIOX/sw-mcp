@@ -824,7 +824,7 @@ def new_document(sw, doc_type="part", template_path=None, *, max_documents=None)
 
 
 def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=False, configure_import=None,
-                  state=None):
+                  state=None, allow_title_conflict=False):
     """
     打开已有文档。
 
@@ -835,6 +835,8 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         silent: 是否静默打开
         raise_on_error: 打开失败时是否抛出异常
         configure_import: 可选回调，仅外来 CAD 文件用：LoadFile4 前拿到导入数据对象，可改其属性
+        allow_title_conflict: 仅外来 CAD 文件用。默认导入前检查标题重名并抛 DocumentTitleConflictError；
+            只有读完立刻改名关掉临时文档的内部流程传 True
         state: 可选字典，成功时写入 reused（复用了已打开文档）和 active（回读确认是活动文档）
 
     返回:
@@ -884,6 +886,14 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
             print("提示: LoadFile4 导入外来 CAD 文件时不支持 read_only，已忽略该参数")
         if silent:
             print("提示: LoadFile4 导入外来 CAD 文件时不支持 OpenDoc6 silent 选项，已忽略该参数")
+        if not allow_title_conflict:
+            try:
+                sw_documents.assert_import_title_free(sw, file_path)
+            except sw_documents.DocumentTitleConflictError as exc:
+                if raise_on_error:
+                    raise
+                print(str(exc))
+                return None
         ensure_default_templates(sw)
         import_data = sw.GetImportFileData(file_path)
         if import_data is None:
@@ -934,6 +944,13 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         print(f"已打开: {file_path}")
     else:
         message = f"打开失败, 错误码: {errors.value} ({classify_sw_file_load_errors(errors.value)}), 警告码: {warnings.value} ({classify_sw_file_load_warnings(warnings.value)})"
+        if errors.value & 65536:  # swFileWithSameTitleAlreadyOpen
+            try:
+                blockers = sw_documents.describe_title_conflicts(
+                    sw_documents.read_open_documents(sw), [os.path.basename(file_path)])
+            except Exception:
+                blockers = ""
+            message += "。挡住它的同名文档: " + (blockers or "没能定位，用 solidworks_list_documents 查同名文档并关掉")
         if raise_on_error:
             raise SolidWorksDocumentOpenError(message, errors.value, warnings.value)
         print(message)

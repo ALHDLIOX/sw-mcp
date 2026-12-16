@@ -159,3 +159,14 @@ def test_save_before_close_passes_silent_and_save_referenced_to_save3(monkeypatc
     assert server._save_before_close(Doc("A.SLDASM", r"C:\W\A.SLDASM", doc_type=2))
     assert server._save_before_close(Doc("b.SLDPRT", r"C:\W\b.SLDPRT"))
     assert options == [1 | 4, 1]  # swSaveAsOptions_Silent | SaveReferenced；零件只 Silent
+
+
+def test_pathless_titles_option(monkeypatch):
+    for extra in ({"paths": ["a.SLDPRT"]}, {"close_all": True}, {"save_changes": True}):
+        with pytest.raises(ValueError, match="pathless_titles"):
+            server.SolidWorksCloseDocumentsInput(pathless_titles=["x"], **extra)
+    saved = FakeDoc("a.SLDPRT", r"C:\W\a.SLDPRT")
+    sw = CloseSW([saved], active=saved)
+    monkeypatch.setattr(server, "sw_documents", docs, raising=False)
+    result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(pathless_titles=["a.SLDPRT"]))
+    assert result["status"] == "error" and sw.closed == []
