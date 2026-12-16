@@ -126,3 +126,29 @@ def test_same_title_open_error_names_blocker(tmp_path):
         sw_connect.open_document(sw, str(part), raise_on_error=True)
     assert info.value.code == "DOCUMENT_TITLE_CONFLICT"
     assert 'pathless_titles=["pA.SLDPRT"]' in str(info.value)
+
+
+class AsmSW(SW):
+    """关无路径装配体时，随它加载的有路径组件一起卸载。"""
+
+    def __init__(self, documents, component):
+        super().__init__(documents, documents[0])
+        self.component = component
+
+    def CloseDoc(self, name):
+        super().CloseDoc(name)
+        if name == "Assem1" and self.component in self.documents:
+            self.documents.remove(self.component)
+
+
+def test_close_pathless_assembly_unloading_component_is_not_mismatch():
+    comp = Doc("c.SLDPRT", r"C:\W\c.SLDPRT")
+    other = Doc("d.SLDPRT", r"C:\W\d.SLDPRT")
+    asm = Doc("Assem1")
+    sw = AsmSW([other, asm, comp], comp)
+    result = docs.close_pathless_documents(
+        sw, ["Assem1"], top_level=lambda _sw: {docs.normalize_path(other.GetPathName())})
+    assert result["status"] == "ok" and sw.documents == [other]
+    # 不给 top_level 时仍按多关处理（旧行为）
+    sw = AsmSW([other, Doc("Assem1"), comp], comp)
+    assert "error" in docs.close_pathless_documents(sw, ["Assem1"])

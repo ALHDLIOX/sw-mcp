@@ -4432,7 +4432,8 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             sw, _ = connect_solidworks(wait_seconds=1)
             try:
                 return sw_documents.close_pathless_documents(
-                    sw, params.pathless_titles, on_closed=clear_sketch_selection_cache)
+                    sw, params.pathless_titles, on_closed=clear_sketch_selection_cache,
+                    top_level=read_top_level_paths)
             except sw_documents.CloseTargetError as exc:
                 return {"status": "error", "error_type": "CloseTargetError", "message": str(exc)}
         if params.paths:

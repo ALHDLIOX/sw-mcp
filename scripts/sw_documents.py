@@ -608,8 +608,11 @@ def close_documents(sw, targets: List[str], *, save_changes: bool = False,
 
 def close_pathless_documents(sw, titles: List[str], *, documents: Callable = read_open_documents,
                              active: Callable = read_active_document, close: Callable = close_by_name,
-                             on_closed: Optional[Callable[[Any], None]] = None) -> Dict[str, Any]:
+                             on_closed: Optional[Callable[[Any], None]] = None,
+                             top_level: Optional[Callable[[Any], set]] = None) -> Dict[str, Any]:
     """按标题关没有路径的文档（导入或新建后从未保存），不保存；有路径的同名文档绝不关。
+
+    关后核对有路径的文档一个没少；给了 ``top_level`` 时只核对顶层文档，随无路径装配体卸载的组件不算多关。
 
     同一标题的无路径文档会全部关掉。标题和别的文档重名时，先用 ``SetTitle2`` 换成一次性唯一标题
     再关（``sw_step_bodies.retitle_unique``，318 实测可行）；换不了就不关。任一标题没有匹配时一个都不关。
@@ -649,6 +652,8 @@ def close_pathless_documents(sw, titles: List[str], *, documents: Callable = rea
                     failed.append({"title": title, "reason": "与别的文档重名且改不了标题，为免关错没有关闭，请手动关闭"})
                     continue
             count, kept = len(documents(sw)), paths()
+            if top_level is not None:
+                kept &= top_level(sw)
             close(sw, name)
             lost = kept - paths()
             if lost:
