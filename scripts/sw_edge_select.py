@@ -23,8 +23,10 @@ import math
 import struct
 
 try:
+    from .sw_com_errors import ReadGuard
     from .sw_connect import create_empty_dispatch_variant, get_com_member
 except ImportError:
+    from sw_com_errors import ReadGuard
     from sw_connect import create_empty_dispatch_variant, get_com_member
 
 
@@ -950,10 +952,12 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
 
     body_edges = []
     face_counts = []
+    guard = ReadGuard(lambda: get_com_member(model, "GetBodies2", 0, False))
     for index, body in enumerate(bodies):
         try:
             body_edges.append(list(get_com_member(body, "GetEdges") or []))
         except Exception as exc:
+            guard.failed(exc)
             errors.append(f"实体 {index} 读取边线失败: {exc}")
             body_edges.append([])
         face_counts.append(_body_face_count(body))
@@ -1010,6 +1014,7 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
     stopped_early = False
     global_index = 0
     want = offset + limit + 1  # 多要一条，只为判断后面还有没有
+    guard.scanned = guard.streak = 0  # 之后按边计数
     for body_index, edges in enumerate(body_edges):
         for edge_index, edge in enumerate(edges):
             position = global_index
@@ -1026,18 +1031,26 @@ def list_model_edges(model, *, axis="all", circular=None, diameter_mm=None,
                 bounds = _edge_bounds_mm(edge)
                 # 包围盒与框不相交才排除；读不到几何不能当作排除依据。
                 if bounds is not None and not _boxes_intersect(bounds, box):
+                    guard.ok()
                     continue
             if face_type is not None:
                 try:
                     if not _edge_touches_face_type(edge, face_type):
+                        guard.ok()
                         continue
                 except Exception as exc:
+                    guard.failed(exc)
                     if len(face_errors) < 10:
                         face_errors.append(f"边 {position} 读取相邻面失败: {exc}")
                     continue
             descriptor = describe_edge(edge, index=position)
             descriptor["body_index"] = body_index
             descriptor["edge_index"] = edge_index
+            # describe_edge 自己吞异常；曲线类型都读不出才算这条边读失败
+            if descriptor["is_line"] is None and descriptor["is_circle"] is None:
+                guard.failed()
+            else:
+                guard.ok()
             if box is not None and bounds is None and not _point_in_box(descriptor.get("mid_point_mm"), box):
                 continue  # 包围盒读不到时的兜底：只能用描述里的弦中点判断
             descriptors.append(descriptor)

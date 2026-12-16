@@ -14,10 +14,12 @@ import sys
 from pathlib import Path
 
 try:
+    from .sw_com_errors import ReadGuard, SwGoneError
     from .sw_connect import connect_solidworks, get_com_member, open_document
     from .sw_preflight import import_com_dependencies
     from .sw_review_budget import ReviewBudget, plan_degradation, DEFAULT_PREVIEW_SIZE
 except ImportError:
+    from sw_com_errors import ReadGuard, SwGoneError
     from sw_connect import connect_solidworks, get_com_member, open_document
     from sw_preflight import import_com_dependencies
     from sw_review_budget import ReviewBudget, plan_degradation, DEFAULT_PREVIEW_SIZE
@@ -349,6 +351,25 @@ def _read_bmp_size(path):
         return None, None
 
 
+def _pdf_line_is_horizontal(line):
+    """@brief 判断 PDF 文字行是否为正向水平书写。"""
+    direction = line.get("dir") or (1.0, 0.0)
+    return direction[0] > 0.999 and abs(direction[1]) < 0.001
+
+
+def _pdf_overlap_box(record):
+    """@brief 返回用于重叠判断的文字框。
+
+    字体 bbox 高于单倍行距，会让上下相邻的两行相交；水平文字的上下沿改按基线和
+    字号收紧，水平方向不变。旋转文字或缺少基线信息时仍用字体 bbox。
+    """
+    x0, y0, x1, y1 = record["bboxPt"]
+    origin, size = record["originPt"], record["fontSizePt"]
+    if record["horizontal"] and len(origin) == 2 and size > 0:
+        y0, y1 = origin[1] - 0.75 * size, origin[1] + 0.2 * size
+    return x0, y0, x1, y1
+
+
 def inspect_pdf_text_layout(path, *, maximum_spans=20000, minimum_overlap_area_pt2=0.5):
     """@brief 读取 SolidWorks PDF 矢量文字边界并筛查文字重叠。
 
@@ -405,6 +426,8 @@ def inspect_pdf_text_layout(path, *, maximum_spans=20000, minimum_overlap_area_p
                                 "bboxPt": [float(value) for value in box],
                                 "font": str(span.get("font") or ""),
                                 "fontSizePt": float(span.get("size") or 0.0),
+                                "originPt": [float(value) for value in span.get("origin") or []],
+                                "horizontal": _pdf_line_is_horizontal(line),
                                 "dimensionCandidate": bool(_PDF_DIMENSION_TEXT.search(text)),
                             }
                             page_spans.append(record)
@@ -426,12 +449,12 @@ def inspect_pdf_text_layout(path, *, maximum_spans=20000, minimum_overlap_area_p
         ordered = sorted(page["textSpans"], key=lambda item: item["bboxPt"][0])
         active = []
         for current in ordered:
-            x0, y0, x1, y1 = current["bboxPt"]
+            x0, y0, x1, y1 = _pdf_overlap_box(current)
             active = [item for item in active if item["bboxPt"][2] > x0]
             for other in active:
                 if not _pdf_text_overlap_candidate(other["text"]) or not _pdf_text_overlap_candidate(current["text"]):
                     continue
-                ox0, oy0, ox1, oy1 = other["bboxPt"]
+                ox0, oy0, ox1, oy1 = _pdf_overlap_box(other)
                 width = min(x1, ox1) - max(x0, ox0)
                 height = min(y1, oy1) - max(y0, oy0)
                 area = width * height if width > 0 and height > 0 else 0.0
@@ -888,6 +911,7 @@ def collect_geometry_measurements(model):
     except Exception as exc:
         measurements["errors"].append(f"包围盒读取失败: {exc}")
 
+    guard = ReadGuard(lambda: get_com_member(model, "GetBodies2", 0, False))
     try:
         bodies = get_com_member(model, "GetBodies2", 0, False) or []
         for body_index, body in enumerate(bodies):
@@ -895,9 +919,11 @@ def collect_geometry_measurements(model):
                 try:
                     surface = get_com_member(face, "GetSurface")
                     if not surface or not get_com_member(surface, "IsCylinder"):
+                        guard.ok()
                         continue
                     params = list(get_com_member(surface, "CylinderParams") or [])
                     if len(params) < 7:
+                        guard.ok()
                         continue
                     internal = bool(get_com_member(face, "FaceInSurfaceSense"))
                     area_mm2 = float(get_com_member(face, "GetArea") or 0.0) * 1_000_000.0
@@ -931,9 +957,14 @@ def collect_geometry_measurements(model):
                         else:
                             evidence["classification_reason"] = "internal cylinder has more than two boundary edges"
                             measurements["slot_arc_candidates"].append(evidence)
+                    guard.ok()
                 except Exception as exc:
+                    guard.failed(exc)
                     measurements["errors"].append(f"圆柱面读取失败 body={body_index} face={face_index}: {exc}")
+    except SwGoneError:
+        raise
     except Exception as exc:
+        guard.failed(exc)
         measurements["errors"].append(f"实体拓扑读取失败: {exc}")
     measurements["hole_count"] = len(measurements["holes"])
     measurements["hole_groups"] = group_coaxial_hole_segments(measurements["holes"])
