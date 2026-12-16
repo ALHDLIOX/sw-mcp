@@ -229,6 +229,16 @@ def update_dimension_mm(
     dimension = model.Parameter(dimension_name)
     if dimension is None:
         raise LookupError(f"找不到尺寸: {dimension_name}")
+    try:
+        # swDimensionDrivenState_e：1=从动。从动尺寸 SetSystemValue3 只会失败，先讲清原因
+        driven = int(get_com_member(dimension, "DrivenState")) == 1
+    except Exception:
+        driven = False
+    if driven:
+        raise ValueError(
+            f"尺寸 {dimension_name} 是从动尺寸（和其他约束重复，值由几何决定），不能直接改；"
+            "改驱动它的那个尺寸，或先删掉冲突的约束。"
+        )
 
     requested_names = [str(name).strip() for name in (configuration_names or []) if str(name).strip()]
     if configuration_mode == "specific" and not requested_names:

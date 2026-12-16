@@ -775,6 +775,188 @@ def add_dimension(model, x, y):
     return model.AddDimension2(x, y, 0)
 
 
+# swUserPreferenceToggle_e.swInputDimValOnCreate（SW2024 swconst.tlb 读出 10）。
+# 打开时 AddDimension2 每加一个驱动尺寸都弹“修改”框，COM 调用卡住等人点（#14 在 318 实测）。
+SW_INPUT_DIM_VAL_ON_CREATE = 10
+
+
+def read_dimension_prompt(sw):
+    """读“创建尺寸时输入值”的当前值；读不到就抛错。
+
+    调用方应在开始画草图之前读，读失败时直接报错，不留下半截草图。
+    """
+    return bool(get_com_member(sw, "GetUserPreferenceToggle", SW_INPUT_DIM_VAL_ON_CREATE))
+
+
+@contextmanager
+def dimension_prompt_off(sw, original=None):
+    """临时关掉“创建尺寸时输入值”，退出时按原值恢复。
+
+    original 是事先用 read_dimension_prompt 读好的原值；不给就在这里读，读不到就抛错，
+    不去加尺寸：开着这个选项时 AddDimension2 会弹模态框卡住整个服务。
+    """
+    if original is None:
+        original = read_dimension_prompt(sw)
+    original = bool(original)
+    if original:
+        sw.SetUserPreferenceToggle(SW_INPUT_DIM_VAL_ON_CREATE, False)
+    try:
+        yield original
+    finally:
+        if original:
+            sw.SetUserPreferenceToggle(SW_INPUT_DIM_VAL_ON_CREATE, True)
+
+
+def check_dimension_name(name):
+    """尺寸名不能为空、不能带 @（@ 用来接草图或特征名）。返回去掉首尾空白的名字。"""
+    text = str(name or "").strip()
+    if not text:
+        raise ValueError("尺寸名不能为空。")
+    if "@" in text:
+        raise ValueError(f"尺寸名 {text!r} 不能带 @，只写尺寸自己的名字，例如 W。")
+    if len(text) > 60:
+        raise ValueError(f"尺寸名 {text!r} 太长（最多 60 个字符）。")
+    return text
+
+
+def name_dimension(dimension, name):
+    """给一个 Dimension 改名并回读。
+
+    返回 name（要的名字）、full_name（如 W@草图1，可直接传给 update_dimension）、value_mm、
+    driving（False 表示 SW 把它判成了从动尺寸，改不了值）和 renamed（改名是否生效）。
+    """
+    name = check_dimension_name(name)
+    error = None
+    try:
+        dimension.Name = name
+    except Exception as exc:  # 重名等情况 SW 拒绝改名
+        error = str(exc)
+    full = str(get_com_member(dimension, "FullName") or "")
+    # FullName 形如 W@草图1@零件1.Part；update_dimension 用前两段
+    short = "@".join(full.split("@")[:2]) if full else ""
+    renamed = full.split("@")[0] == name if full else False
+    try:
+        value_mm = round(float(get_com_member(dimension, "SystemValue")) * 1000.0, 6)
+    except Exception:
+        value_mm = None
+    try:
+        # swDimensionDrivenState_e：1=从动，2=驱动
+        driving = int(get_com_member(dimension, "DrivenState")) != 1
+    except Exception:
+        driving = None
+    result = {"name": name, "full_name": short, "value_mm": value_mm, "driving": driving, "renamed": renamed}
+    if error is not None and not renamed:
+        result["error"] = error
+    return result
+
+
+def add_named_dimension(model, segment, name, x, y):
+    """给当前草图里的一个实体加驱动尺寸并命名（单位: 米）。
+
+    segment 是草图线段或圆；(x, y) 是尺寸文字位置。调用方要先用 dimension_prompt_off
+    关掉“创建尺寸时输入值”，否则会弹“修改”框。和已有约束冲突时 SW 不报错，把新尺寸
+    判成从动，返回里 driving 为 False。
+    """
+    name = check_dimension_name(name)
+    model.ClearSelection2(True)
+    try:
+        if not get_com_member(segment, "Select4", False, _empty_callout()):
+            raise RuntimeError(f"选不中要标尺寸 {name!r} 的草图实体。")
+        display = get_com_member(model, "AddDimension2", float(x), float(y), 0.0)
+    finally:
+        model.ClearSelection2(True)
+    if display is None:
+        raise RuntimeError(f"AddDimension2 没有为 {name!r} 生成尺寸。")
+    return name_dimension(get_com_member(display, "GetDimension2", 0), name)
+
+
+def _segment_ends(segment):
+    start = get_com_member(segment, "GetStartPoint2")
+    end = get_com_member(segment, "GetEndPoint2")
+    return (float(get_com_member(start, "X")), float(get_com_member(start, "Y")),
+            float(get_com_member(end, "X")), float(get_com_member(end, "Y")))
+
+
+def rectangle_sides(segments):
+    """从画矩形返回的线段里挑出上边和左边（跳过构造线），给宽、高标尺寸用。
+
+    返回 (top, left)，每项是 (segment, (x1, y1, x2, y2))；找不到就是 None。
+    """
+    horizontal, vertical = [], []
+    for segment in _as_tuple(segments):
+        if _safe_com_member(segment, "ConstructionGeometry", default=False):
+            continue
+        try:
+            ends = _segment_ends(segment)
+        except Exception:
+            continue
+        dx, dy = abs(ends[2] - ends[0]), abs(ends[3] - ends[1])
+        if dx > 1e-9 and dy <= 1e-9 * max(1.0, dx):
+            horizontal.append((segment, ends))
+        elif dy > 1e-9 and dx <= 1e-9 * max(1.0, dy):
+            vertical.append((segment, ends))
+    top = max(horizontal, key=lambda item: item[1][1], default=None)
+    left = min(vertical, key=lambda item: item[1][0], default=None)
+    return top, left
+
+
+def add_profile_named_dimensions(model, shape, segments, names, center=None, radius=None):
+    """按角色给刚画好的轮廓加命名驱动尺寸。
+
+    names 是 {角色: 尺寸名}：矩形用 width / height，圆用 diameter（其他角色忽略，由调用方处理）。
+    center、radius 是圆心和半径（米，草图坐标），圆的尺寸文字放在右上方。
+    返回 {角色: name_dimension 的结果}；某一项失败时该项带 error，不影响其他项。
+    """
+    results = {}
+    if shape in ("rectangle", "corner_rectangle"):
+        top, left = rectangle_sides(segments)
+        plan = []
+        if "width" in names:
+            plan.append(("width", top))
+        if "height" in names:
+            plan.append(("height", left))
+        span = 0.0
+        if top is not None:
+            span = abs(top[1][2] - top[1][0])
+        if left is not None:
+            span = max(span, abs(left[1][3] - left[1][1]))
+        offset = max(span * 0.15, 0.002)
+        for role, side in plan:
+            if side is None:
+                results[role] = {"name": names[role], "error": "没找到对应的矩形边。"}
+                continue
+            segment, (x1, y1, x2, y2) = side
+            if role == "width":
+                x, y = (x1 + x2) / 2.0, max(y1, y2) + offset
+            else:
+                x, y = min(x1, x2) - offset, (y1 + y2) / 2.0
+            results[role] = _try_named(model, segment, names[role], x, y)
+    elif shape == "circle" and "diameter" in names:
+        circle = next(iter(_as_tuple(segments)), None)
+        if circle is None:
+            results["diameter"] = {"name": names["diameter"], "error": "没拿到圆的草图实体。"}
+        else:
+            cx, cy = center
+            x, y = cx + radius * 1.2, cy + radius * 1.2
+            results["diameter"] = _try_named(model, circle, names["diameter"], x, y)
+    return results
+
+
+def _try_named(model, segment, name, x, y):
+    try:
+        return add_named_dimension(model, segment, name, x, y)
+    except Exception as exc:
+        return {"name": name, "error": str(exc)}
+
+
+def name_feature_dimension(model, feature_name, name, dimension_id="D1"):
+    """给特征尺寸（如拉伸深度 D1@凸台-拉伸1）改名，返回 name_dimension 的结果。"""
+    dimension = get_com_member(model, "Parameter", f"{dimension_id}@{feature_name}")
+    if dimension is None:
+        return {"name": check_dimension_name(name), "error": f"找不到尺寸 {dimension_id}@{feature_name}。"}
+    return name_dimension(dimension, name)
+
+
 def add_sketch_relation(model, relation_type):
     """
     添加草图几何关系
