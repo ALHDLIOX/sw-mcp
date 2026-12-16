@@ -130,6 +130,24 @@ def test_prompt_off_turns_toggle_off_and_restores_it():
         with sw_part.dimension_prompt_off(sw):
             raise RuntimeError("boom")
     assert sw.toggle is True
+    # 事先读好的原值直接用，不再读
+    sw = Sw(True)
+    sw.GetUserPreferenceToggle = None
+    with sw_part.dimension_prompt_off(sw, True):
+        assert sw.toggle is False
+    assert sw.toggle is True
+    # 读原值失败：抛错，不改选项
+    sw = Sw(True)
+
+    def boom(_which):
+        raise RuntimeError("读不到")
+    sw.GetUserPreferenceToggle = boom
+    with pytest.raises(RuntimeError):
+        sw_part.read_dimension_prompt(sw)
+    with pytest.raises(RuntimeError):
+        with sw_part.dimension_prompt_off(sw):
+            pass
+    assert sw.sets == []
     # 原来就关着：不动
     sw = Sw(False)
     with sw_part.dimension_prompt_off(sw):

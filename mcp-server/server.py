@@ -3507,6 +3507,12 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
 
         named = _check_named_dimensions(params.shape, params.named_dimensions)
         named_results = {}
+        profile_names = {k: v for k, v in named.items() if k != "depth"}
+        prompt_original = None
+        if profile_names:
+            # 画草图之前读选项原值：读不到就直接报错，不留下没有特征的草图
+            from scripts.sw_part import read_dimension_prompt
+            prompt_original = read_dimension_prompt(sw)
         plane = _sketch_plane_arg(params)
         points = [center] + ([corner2] if params.shape == "corner_rectangle" else []) + (
             [slot_end] if params.shape == "slot" else [])
@@ -3531,10 +3537,9 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 elif params.shape == "polygon":
                     sketch_polygon(model, cx, cy, mm(params.radius_mm or 10.0), params.sides)
                 # 命名尺寸先加，再 fully_define：自动补的尺寸只补剩下的自由度
-                profile_names = {k: v for k, v in named.items() if k != "depth"}
                 if profile_names:
                     from scripts.sw_part import add_profile_named_dimensions, dimension_prompt_off
-                    with dimension_prompt_off(sw):
+                    with dimension_prompt_off(sw, prompt_original):
                         named_results.update(add_profile_named_dimensions(
                             model, params.shape, segments, profile_names,
                             center=(cx, cy), radius=mm(params.radius_mm) if params.radius_mm else None))
@@ -3663,6 +3668,8 @@ def _check_named_dimensions(shape, named):
         if key not in allowed:
             raise ValueError(
                 f"named_dimensions 的 {role!r} 不适用于 shape={shape!r}，可用的是 {', '.join(allowed)}。")
+        if key in result:
+            raise ValueError(f"named_dimensions 的键 {role!r} 和另一个键重复（不分大小写），每个角色只能给一个名字。")
         result[key] = check_dimension_name(name)
     names = [value.lower() for value in result.values()]
     duplicated = sorted({value for value in names if names.count(value) > 1})

@@ -780,13 +780,24 @@ def add_dimension(model, x, y):
 SW_INPUT_DIM_VAL_ON_CREATE = 10
 
 
+def read_dimension_prompt(sw):
+    """读“创建尺寸时输入值”的当前值；读不到就抛错。
+
+    调用方应在开始画草图之前读，读失败时直接报错，不留下半截草图。
+    """
+    return bool(get_com_member(sw, "GetUserPreferenceToggle", SW_INPUT_DIM_VAL_ON_CREATE))
+
+
 @contextmanager
-def dimension_prompt_off(sw):
+def dimension_prompt_off(sw, original=None):
     """临时关掉“创建尺寸时输入值”，退出时按原值恢复。
 
-    读不到原值就抛错，不去加尺寸：开着这个选项时 AddDimension2 会弹模态框卡住整个服务。
+    original 是事先用 read_dimension_prompt 读好的原值；不给就在这里读，读不到就抛错，
+    不去加尺寸：开着这个选项时 AddDimension2 会弹模态框卡住整个服务。
     """
-    original = bool(get_com_member(sw, "GetUserPreferenceToggle", SW_INPUT_DIM_VAL_ON_CREATE))
+    if original is None:
+        original = read_dimension_prompt(sw)
+    original = bool(original)
     if original:
         sw.SetUserPreferenceToggle(SW_INPUT_DIM_VAL_ON_CREATE, False)
     try:

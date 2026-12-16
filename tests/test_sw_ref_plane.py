@@ -1047,6 +1047,9 @@ def test_named_dimensions_validated_before_drawing(server_mod):
         check("circle", {"diameter": "D@草图1"})
     with pytest.raises(ValueError, match="重复"):
         check("rectangle", {"width": "W", "height": "w"})
+    # 键只差大小写：报错，不静默覆盖
+    with pytest.raises(ValueError, match="不分大小写"):
+        check("rectangle", {"Width": "A", "width": "B"})
 
 
 def test_sketch_and_extrude_adds_named_dimensions(server_mod, monkeypatch):
@@ -1057,8 +1060,8 @@ def test_sketch_and_extrude_adds_named_dimensions(server_mod, monkeypatch):
     from contextlib import contextmanager
 
     @contextmanager
-    def prompt_off(sw):
-        events.append("off")
+    def prompt_off(sw, original=None):
+        events.append(("off", original))
         yield True
         events.append("restore")
 
@@ -1073,6 +1076,7 @@ def test_sketch_and_extrude_adds_named_dimensions(server_mod, monkeypatch):
     fake.name_feature_dimension = lambda model, feature, name: events.append(("depth", feature, name)) or {
         "name": name, "full_name": f"{name}@{feature}", "value_mm": 10.0, "driving": True, "renamed": True}
     fake.check_dimension_name = lambda name: str(name).strip()
+    fake.read_dimension_prompt = lambda sw: events.append("read") or True
     monkeypatch.setitem(sys.modules, "scripts.sw_part", fake)
     monkeypatch.setattr(sys.modules["scripts"], "sw_part", fake, raising=False)
     monkeypatch.setattr(server_mod, "_boss_volume_check", lambda *a, **k: ({}, None))
@@ -1081,7 +1085,7 @@ def test_sketch_and_extrude_adds_named_dimensions(server_mod, monkeypatch):
     payload = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
         shape="corner_rectangle", center_x_mm=-20, center_y_mm=-10, corner_x2_mm=20, corner_y2_mm=10,
         depth_mm=10.0, feature_name="Body", named_dimensions={"width": "W", "height": "H", "depth": "T"}))
-    assert events == ["off", ("add", "corner_rectangle", ("seg",), {"width": "W", "height": "H"}), "restore",
+    assert events == ["read", ("off", True), ("add", "corner_rectangle", ("seg",), {"width": "W", "height": "H"}), "restore",
                       ("depth", "Body", "T")]
     named = payload["named_dimensions"]
     assert named["width"]["full_name"] == "W@草图1" and named["depth"]["full_name"] == "T@Body"
@@ -1094,3 +1098,25 @@ def test_sketch_and_extrude_adds_named_dimensions(server_mod, monkeypatch):
     plain = server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
         shape="corner_rectangle", corner_x2_mm=20, corner_y2_mm=10, depth_mm=10.0))
     assert events == [] and "named_dimensions" not in plain and plain["status"] == "ok"
+
+
+def test_named_dimensions_prompt_read_failure_leaves_no_sketch(server_mod, monkeypatch):
+    """读“创建尺寸时输入值”失败时在画草图之前报错，不留下没有特征的草图。"""
+    seen = {}
+    _fake_sketch_pipeline(server_mod, monkeypatch, FakeOps(), seen)
+    drawn = []
+    monkeypatch.setattr(server_mod, "sketch_corner_rectangle", lambda *a: drawn.append(a) or ("seg",), raising=False)
+
+    def read_fails(sw):
+        raise RuntimeError("GetUserPreferenceToggle 失败")
+
+    fake = types.ModuleType("scripts.sw_part")
+    fake.read_dimension_prompt = read_fails
+    fake.check_dimension_name = lambda name: str(name).strip()
+    monkeypatch.setitem(sys.modules, "scripts.sw_part", fake)
+    monkeypatch.setattr(sys.modules["scripts"], "sw_part", fake, raising=False)
+    with pytest.raises(RuntimeError, match="GetUserPreferenceToggle"):
+        server_mod.solidworks_sketch_and_extrude(server_mod.SolidWorksSketchOnPlaneInput(
+            shape="corner_rectangle", corner_x2_mm=20, corner_y2_mm=10, depth_mm=10.0,
+            named_dimensions={"width": "W"}))
+    assert "plane" not in seen and drawn == []
