@@ -63,6 +63,8 @@ def test_rpc_error_stops_scan(hresult):
     with pytest.raises(SwGoneError) as info:
         run(Model(edges_failing(50, {5}, error=ComError(hresult))))
     assert info.value.code == "SW_PROCESS_GONE" and info.value.details["scanned"] == 6
+    assert info.value.details["error"].startswith("ComError")
+    assert f"hresult 0x{hresult & 0xFFFFFFFF:08X}" in info.value.details["error"]
 
 
 @pytest.mark.parametrize("dies_at", [5, 49])  # 49：最后一条才死
@@ -73,6 +75,9 @@ def test_process_gone_without_hresult(dies_at):
     with pytest.raises(SwGoneError) as info:
         run(model)
     assert info.value.details["scanned"] == dies_at + 1
+    # 读项和探测各自的异常都带出来，便于在真机上看进程被杀后的报错形态
+    assert info.value.details["error"] == "AttributeError: GetEdges.GetTwoAdjacentFaces2"
+    assert info.value.details["probe_error"] == "AttributeError: GetBodies2"
 
 
 def test_consecutive_failures_stop_scan():
