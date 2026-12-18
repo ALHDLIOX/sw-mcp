@@ -36,7 +36,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，84 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，85 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -49,7 +49,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 84 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 85 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -158,7 +158,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-84 个工具全部可见。
+85 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -210,7 +210,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 84 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 85 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -333,8 +333,8 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_restart` | 强杀 SLDWORKS.exe 后普通方式重新启动并等 COM 注册，返回新 PID、内存和耗时；需 `confirm=true`，有未存盘或读不到文档时需 `force=true` | 是，未存盘修改会丢失 |
 | `solidworks_new_document` | 新建零件/装配体/工程图 | 是 |
 | `solidworks_create_basic_part` | 创建基础盒体/圆柱零件，可保存并设置文档颜色 | 是 |
-| `solidworks_open_document` | 打开已有 SolidWorks 文档 | 是 |
-| `solidworks_list_documents` | 列出已打开文档（标题、路径、类型、未保存、只读、是否活动、top_level：false 表示是某个已打开装配体的组件）和 `active_path` | 否 |
+| `solidworks_open_document` | 打开已有 SolidWorks 文档，返回 load_warnings、needs_rebuild 和装配体会话待重建列表 | 是 |
+| `solidworks_list_documents` | 列出已打开文档（标题、路径、类型、未保存、needs_rebuild、needs_rebuild_count、只读、是否活动、top_level：false 表示是某个已打开装配体的组件）和 `active_path` | 否 |
 | `solidworks_activate_document` | 把已打开文档切到前台并回读核对；可给完整路径或唯一的文件名（不分大小写），可选 `open_if_needed` 先打开（须给完整路径） | 是 |
 | `solidworks_add_component` | 向活动装配体添加零件/子装配体，可选旋转（rot3x3，显式设变换并回读）和固定 | 是 |
 | `solidworks_set_component_fixed` | 按组件名关键字固定或浮动装配体组件，返回回读的改前改后 `fixed` | 是 |
@@ -342,6 +342,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_get_selection` | 读活动文档当前选择（只读）：类型、所属组件、选择点（mm）、面/边几何、所属特征；平面给 `outward_normal`（已按 FaceInSurfaceSense 校正），圆柱/圆锥给 `internal`；从特征树里选的项没有有效选择点，返回 null；某项读失败时该项带 `error` | 否 |
 | `solidworks_measure_clearance` | 量两组组件间最短距离（mm）和两端最近点（装配体坐标），说明落在哪两个组件/实体之间；可选 `poses`（≤500 个，4×4 或 rot3x3+平移）让 group_a 里的一个顶层组件逐个摆位姿批量测距，测完恢复原变换并回读（`restore`）；不保存，文档可能被标成已修改；底层先试 `ClosestDistance` 再试 `IMeasure`（真机待验证）；不给 poses 只读，给了按写操作审批 | 否 |
 | `solidworks_set_component_state` | 移动或旋转已有组件用这个工具：按精确名字改显隐、压缩或位置（绝对 `xyz_mm`，或在当前位置上平移的 `delta_mm`，二者不能同给）；固定组件按 `keep_fixed`（默认 true）自动 Unfix → 设变换并强制重建 → 回读核对 → 恢复 Fixed；位置没变（受配合约束）时报错并列出该组件的配合名；返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
+| `solidworks_rebuild_check` | EditRebuild3 重建活动文档并检查几何与未保存状态，默认不写盘。总装同时比较组件位姿和待保存零件的体积与包围盒。保护仅覆盖本次重建，拦截后请人工核对，勿盲目重试。save_dirty=true 会备份并自底向上保存整个会话中符合 only_paths 的脏文档（含原有修改），省略白名单则不限路径。saved_paths 列出已保存的路径。服务端审批模式暂不支持多文档身份校验 | 是 |
 | `solidworks_save_document` | 保存或另存为活动文档 | 是 |
 | `solidworks_close_documents` | 按 `paths`（路径或文件名）只关指定文档并切回原活动文档；`pathless_titles` 按标题只关没有路径的文档（导入后未保存的），同名的有路径文档保留；不给目标时只关活动文档，`close_all` 关全部；`save_changes` 先保存再关 | 是，可能丢弃未保存修改 |
 | `solidworks_add_coincident_mate` | 在两个组件的指定基准面/特征之间添加重合 Mate | 是 |

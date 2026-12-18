@@ -57,7 +57,7 @@ def test_list_fields_and_active_flag():
     assert result["active_path"] == r"C:\Work\sub\B.SLDASM"
     first, second = result["documents"]
     assert first == {"title": "a.SLDPRT", "path": r"C:\Work\A.SLDPRT", "type": 1,
-                     "dirty": True, "read_only": False, "top_level": True, "active": False}
+                     "needs_rebuild": None, "dirty": True, "read_only": False, "top_level": True, "active": False}
     assert second["type"] == 2 and second["read_only"] is True and second["active"] is True
 
 

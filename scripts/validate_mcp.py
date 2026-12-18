@@ -75,6 +75,7 @@ REQUIRED_TOOLS = {
     "design_spec_build",
     "solidworks_add_component",
     "solidworks_set_component_fixed",
+    "solidworks_rebuild_check",
     "solidworks_save_document",
     "solidworks_close_documents",
     "solidworks_add_coincident_mate",

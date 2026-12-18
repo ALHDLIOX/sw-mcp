@@ -64,7 +64,7 @@ def test_direct_constructor_also_validates(tmp_path):
 def test_global_document_or_subprocess_operations_remain_blocked():
     import policy
 
-    for name in ("solidworks_close_documents", "solidworks_document_units",
+    for name in ("solidworks_rebuild_check", "solidworks_close_documents", "solidworks_document_units",
                  "solidworks_add_component", "solidworks_review_active", "solidworks_pack_and_go",
                  "solidworks_build_round_sweeps", "solidworks_import_step_part",
                  "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies"):

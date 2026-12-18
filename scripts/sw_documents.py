@@ -95,6 +95,15 @@ def read_active_document(sw) -> Optional[Any]:
     return get_com_member(sw, "ActiveDoc", default=None)
 
 
+def read_needs_rebuild(model) -> Optional[bool]:
+    """NeedsRebuild2 不可用时保留未知状态。"""
+    try:
+        value = get_com_member(get_com_member(model, "Extension"), "NeedsRebuild2")
+        return bool(value) if isinstance(value, int) else None
+    except Exception:
+        return None
+
+
 def read_save_flag(model) -> bool:
     """文档是否有未保存修改。真机待验证：``GetSaveFlag`` 的返回值与属性/方法形态。"""
     return bool(get_com_member(model, "GetSaveFlag"))
@@ -110,7 +119,8 @@ def read_visible(model) -> bool:
 
 def read_read_only(model) -> bool:
     """文档是否只读。真机待验证：``IsOpenedReadOnly`` 的属性/方法形态。"""
-    return bool(get_com_member(model, "IsOpenedReadOnly", False))
+    return bool(get_com_member(model, "IsOpenedReadOnly", False) or
+                get_com_member(model, "GetReadOnlyState", False))
 
 
 def read_component_paths(model) -> Optional[set]:
@@ -163,6 +173,7 @@ def _describe(model) -> Dict[str, Any]:
         "path": path,
         "type": get_com_member(model, "GetType"),
         "dirty": read_save_flag(model),
+        "needs_rebuild": read_needs_rebuild(model),
         "read_only": read_read_only(model),
     }
 
@@ -195,7 +206,8 @@ def list_documents(sw, *, documents: Callable = read_open_documents,
         else:
             info["active"] = False
         items.append(info)
-    return {"documents": items, "active_path": active_path if active_model is not None else None}
+    return {"documents": items, "needs_rebuild_count": sum(d["needs_rebuild"] is True for d in items),
+            "active_path": active_path if active_model is not None else None}
 
 
 def activate_document(sw, path: str, *, open_if_needed: bool = False,

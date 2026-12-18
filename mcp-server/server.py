@@ -1211,6 +1211,17 @@ class SolidWorksActivateDocumentInput(BaseInput):
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
+class SolidWorksRebuildCheckInput(BaseInput):
+    """Rebuild in memory and optionally save dirty documents."""
+
+    save_dirty: bool = Field(False, description="Back up and save matching dirty session documents including prior edits.")
+    backup_dir: Optional[str] = Field(None, description="Defaults to _rebuild_backup_<timestamp> beside the active file.")
+    check_geometry: bool = Field(True, description="Compare active part volume and bounds or assembly transforms and candidate part shapes. Protection covers this rebuild only.")
+    allow_save_on_geometry_change: bool = False
+    only_paths: Optional[list[str]] = Field(None, description="Exact paths allowed to save. Empty list saves nothing.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+
 class SolidWorksSaveDocumentInput(BaseInput):
     """Input for saving the active document."""
 
@@ -4251,7 +4262,7 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
     },
 )
 def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
-    """Open a SolidWorks document by absolute path and make it the active document. reused=true means it was already open; fails if it cannot be activated."""
+    """Open a SolidWorks document by absolute path and make it the active document. Returns load_warnings and needs_rebuild, plus session pending documents for assemblies. reused=true means it was already open; fails if it cannot be activated."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
@@ -4264,7 +4275,12 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
             raise_on_error=True,
             state=state,
         )
-        return {"status": "ok", "document": _model_summary(model), **state}
+        document = _model_summary(model)
+        if document["type"] == 2:
+            pending = [_model_summary(doc) for doc in sw_documents.read_open_documents(sw)
+                       if sw_documents.read_needs_rebuild(doc)]
+            state.update(needs_rebuild_count=len(pending), needs_rebuild_documents=pending)
+        return {"status": "ok", "document": document, **state}
 
     return _run_locked(op, params.response_format)
 
@@ -4275,7 +4291,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_list_documents(params: SolidWorksListDocumentsInput = SolidWorksListDocumentsInput()) -> str:
-    """List open documents (title, path, unsaved flag, visible). With more than a few documents the default is a compact paged list (limit/offset/name_filter); detail=true adds type, read-only, active and top_level. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
+    """List open documents (title, path, unsaved flag, needs_rebuild, visible). With more than a few documents the default is a compact paged list (limit/offset/name_filter); detail=true adds type, read-only, active and top_level. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
@@ -4512,6 +4528,23 @@ def solidworks_import_step_into_active(params: SolidWorksImportStepIntoActiveInp
             output_dir=params.output_dir, part_name=params.part_name,
             insert=lambda path: _insert_imported_part(sw, model, path, params))
         return {**result, "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_rebuild_check",
+    title="Rebuild and Check SolidWorks Documents",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_rebuild_check(params: SolidWorksRebuildCheckInput = SolidWorksRebuildCheckInput()) -> str:
+    """Run EditRebuild3 and compare dirty flags, NeedsRebuild2 and geometry after NeedsRegen. Only save_dirty=true backs up and saves matching dirty documents bottom-up across the session."""
+
+    def op():
+        from scripts.sw_rebuild import rebuild_check
+
+        sw, model = _active_model_required()
+        return rebuild_check(sw, model, **params.model_dump(exclude={"response_format"}))
 
     return _run_locked(op, params.response_format)
 
