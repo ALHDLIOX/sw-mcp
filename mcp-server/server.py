@@ -1463,6 +1463,8 @@ class SolidWorksDeleteFeatureInput(BaseInput):
         description="Optional component name or path inside the active assembly.",
     )
     allow_sketch: bool = Field(default=True, description="Allow deleting a sketch feature (default true).")
+    delete_absorbed: bool = Field(default=True, description="Delete absorbed sketches. Set false to reuse them.")
+    delete_children: bool = Field(default=False, description="Also delete dependent child features.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -4874,17 +4876,21 @@ def solidworks_list_dimensions(params: SolidWorksDimensionListInput) -> str:
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_delete_feature(params: SolidWorksDeleteFeatureInput) -> str:
-    """Delete a single feature and rebuild; use this to repair a wrong feature instead of rebuilding the model."""
+    """Delete a feature and its absorbed sketches by default. Set delete_absorbed=false to retain sketches."""
 
     def op():
         _sw, model, scope = _active_edit_model(params.component)
-        result = delete_feature(model, params.feature_name, allow_sketch=params.allow_sketch)
+        result = delete_feature(
+            model, params.feature_name, allow_sketch=params.allow_sketch,
+            delete_absorbed=params.delete_absorbed, delete_children=params.delete_children,
+        )
         result["scope"] = scope
         result["component"] = params.component or None
         result["document"] = _model_summary(model)
         result["next_step"] = (
-            "Recreate the feature from the retained sketch with solidworks_extrude_sketch, "
-            "or draw a corrected sketch; other features and mates are preserved."
+            result.get("error") or
+            ("Reuse the retained sketch or draw a corrected sketch." if result["sketch_kept"]
+             else "Review deleted_features and deleted_sketches before recreating the feature.")
         )
         return result
 

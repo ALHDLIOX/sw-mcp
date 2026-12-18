@@ -27,8 +27,22 @@ _FOLDER_TYPES = {
     "Tables",
 }
 
+# swDeleteSelectionOptions_e
+SW_DELETE_CHILDREN = 1
+SW_DELETE_ABSORBED = 2
+
+_SKETCH_TYPES = {"ProfileFeature", "3DProfileFeature"}
+
 _DELETABLE_TYPES = {
-    "ProfileFeature",
+    *_SKETCH_TYPES,
+    "RevCut",
+    "Sweep",
+    "SweepCut",
+    "Blend",
+    "BlendCut",
+    "Loft",
+    "LoftCut",
+    "Rib",
     "Extrusion",
     "ICE",
     "Cut",
@@ -147,24 +161,22 @@ def find_feature(model, name):
     return None
 
 
-def delete_feature(model, name, *, allow_sketch=True):
-    """@brief 只删除指定特征，保留其他特征与尺寸；用于局部返修。"""
-    name = str(name or "").strip()
-    if not name:
-        raise ValueError("feature_name 不能为空")
-    feature = find_feature(model, name)
-    if feature is None:
-        raise LookupError(f"找不到特征: {name}")
-    feature_type = _feature_type(feature)
-    if feature_type in _FOLDER_TYPES:
-        raise ValueError(f"拒绝删除系统文件夹或基准: {name} ({feature_type})")
-    if feature_type == "ProfileFeature" and not allow_sketch:
-        raise ValueError(f"拒绝删除草图特征: {name}；如需删除请显式允许草图")
-    if feature_type not in _DELETABLE_TYPES and feature_type != "ProfileFeature":
-        raise ValueError(f"不支持自动删除该特征类型: {name} ({feature_type})")
+def _snapshot(model):
+    types, owners = {}, {}
+    for feature in iter_features(model):
+        name = str(get_com_member(feature, "Name"))
+        types[name] = _feature_type(feature)
+        child = get_com_member(feature, "GetFirstSubFeature", default=None)
+        while child is not None:
+            key = str(get_com_member(child, "Name"))
+            types[key] = _feature_type(child)
+            if types[key] in _SKETCH_TYPES:
+                owners.setdefault(key, set()).add(name)
+            child = get_com_member(child, "GetNextSubFeature", default=None)
+    return types, owners
 
-    bodies_before = _body_count(model)
-    features_before = _feature_count(model)
+
+def _delete_selected(model, feature, name, feature_type, flags=0):
     model.ClearSelection2(True)
     selected = False
     try:
@@ -172,7 +184,7 @@ def delete_feature(model, name, *, allow_sketch=True):
     except Exception:
         selected = False
     if not selected:
-        entity_type = "SKETCH" if feature_type == "ProfileFeature" else "BODYFEATURE"
+        entity_type = "SKETCH" if feature_type in _SKETCH_TYPES else "BODYFEATURE"
         selected = bool(
             get_com_member(model, "Extension").SelectByID2(
                 name,
@@ -189,17 +201,90 @@ def delete_feature(model, name, *, allow_sketch=True):
     if not selected:
         raise RuntimeError(f"无法选中特征: {name}")
 
-    deleted = bool(model.EditDelete())
-    model.ClearSelection2(True)
-    rebuild = bool(get_com_member(model, "EditRebuild3"))
+    try:
+        if flags:
+            extension = get_com_member(model, "Extension", default=None)
+            delete = getattr(extension, "DeleteSelection2", None)
+            if not callable(delete):
+                raise RuntimeError("模型不支持 Extension.DeleteSelection2")
+            delete(flags)
+        else:
+            model.EditDelete()
+    finally:
+        model.ClearSelection2(True)
+    return bool(get_com_member(model, "EditRebuild3"))
+
+
+def delete_feature(model, name, *, allow_sketch=True, delete_absorbed=False, delete_children=False):
+    """默认仅删除指定特征，供凸台回滚保留草图。"""
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("feature_name 不能为空")
+    feature = find_feature(model, name)
+    if feature is None:
+        raise LookupError(f"找不到特征: {name}")
+    feature_type = _feature_type(feature)
+    if feature_type in _FOLDER_TYPES:
+        raise ValueError(f"拒绝删除系统文件夹或基准: {name} ({feature_type})")
+    if feature_type in _SKETCH_TYPES and not allow_sketch:
+        raise ValueError(f"拒绝删除草图特征: {name}；如需删除请显式允许草图")
+    if feature_type not in _DELETABLE_TYPES:
+        raise ValueError(f"不支持自动删除该特征类型: {name} ({feature_type})")
+
+    bodies_before = _body_count(model)
+    features_before = _feature_count(model)
+    before, owners = _snapshot(model)
+    sketches = [key for key, parents in owners.items() if name in parents]
+    flags = (SW_DELETE_ABSORBED if delete_absorbed else 0) | (SW_DELETE_CHILDREN if delete_children else 0)
+    rebuild = _delete_selected(model, feature, name, feature_type, flags)
+    after, remaining_owners = _snapshot(model)
+    shared = set()
+    if delete_absorbed and name not in after:
+        for sketch in sketches:
+            # 不强制删除共享草图或仍被其他特征吸收的草图。
+            if sketch not in after:
+                continue
+            if owners[sketch] != {name} or sketch in remaining_owners:
+                shared.add(sketch)
+                continue
+            residual = find_feature(model, sketch)
+            if residual is not None and _feature_type(residual) == before[sketch]:
+                try:
+                    children = get_com_member(residual, "GetChildren")
+                except Exception:
+                    # 无法确认引用关系时，保留草图并报告清理失败。
+                    continue
+                if children:
+                    shared.add(sketch)
+                    continue
+                rebuild = _delete_selected(model, residual, sketch, before[sketch])
+                after, remaining_owners = _snapshot(model)
+
     features_after = _feature_count(model)
-    gone = find_feature(model, name) is None
-    success = gone and (features_after is None or features_before is None or features_after < features_before)
+    gone = name not in after
+    kept = [key for key in sketches if key in after]
+    failed = [key for key in kept if delete_absorbed and gone and key not in shared]
+    removed = [key for key in dict.fromkeys([name, *before]) if key not in after]
+    error = None
+    if not gone:
+        error = f"删除失败，特征仍存在: {name}"
+    elif failed:
+        error = f"特征已删除，但吸收草图仍存在: {failed}"
     return {
-        "success": bool(success),
+        "success": error is None,
+        **({"error": error} if error else {}),
+        "feature": name,
+        "type": feature_type,
+        "delete_absorbed": delete_absorbed,
+        "delete_children": delete_children,
+        "sketch_kept": bool(kept),
+        "retained_shared_sketches": [key for key in kept if key in shared],
+        "failed_sketches": failed,
+        "deleted_features": removed,
+        "deleted_sketches": [key for key in removed if before.get(key) in _SKETCH_TYPES],
         "feature_name": name,
         "feature_type": feature_type,
-        "deleted": bool(gone or deleted),
+        "deleted": gone,
         "rebuild": rebuild,
         "features_before": features_before,
         "features_after": features_after,
