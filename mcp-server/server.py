@@ -163,6 +163,7 @@ def _load_automation_modules_locked() -> None:
         "extrude_cut_midplane": part.extrude_cut_midplane,
         "extrude_midplane": part.extrude_midplane,
         "revolve_boss": part.revolve_boss,
+        "revolve_cut": part.revolve_cut,
         "fillet": part.fillet,
         "chamfer": part.chamfer,
         "shell": part.shell,
@@ -955,7 +956,13 @@ class SolidWorksExtrudeSketchInput(BaseInput):
 
 
 class SolidWorksRevolveInput(BaseInput):
-    """Input for a revolve boss from a sketch profile."""
+    """Revolve a profile. Ineffective cuts fail by default, bosses only warn."""
+
+    cut: bool = Field(False, description="Remove material instead of creating a boss.")
+    reverse_direction: bool = Field(False, description="Reverse the direction of revolution.")
+    fail_on_no_volume_change: Optional[bool] = Field(
+        None, description="Roll back ineffective features. Defaults to true for cuts and false for bosses."
+    )
 
     sketch_name: str = Field(..., min_length=1, description="Profile sketch name.")
     angle_deg: float = Field(default=360.0, gt=0.0, le=360.0, description="Revolve angle, degrees.")
@@ -1996,6 +2003,10 @@ def _safe_volume_mm3(model):
         return None
 
 
+def _volume_threshold_mm3(before):
+    return max(1e-3, 1e-9 * before)
+
+
 def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_change):
     """凸台建好后核对体积是否增加（issue #52）。
 
@@ -2007,7 +2018,7 @@ def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_cha
     if volume_before is None or after is None:
         return {"volume_check": "unavailable"}, None
     delta = after - volume_before
-    threshold = 0.01 * theory_mm3 if theory_mm3 else max(1e-3, 1e-9 * volume_before)
+    threshold = 0.01 * theory_mm3 if theory_mm3 else _volume_threshold_mm3(volume_before)
     fields = {"volume_check": "ok", "volume_delta_mm3": round(delta, 6)}
     if theory_mm3:
         fields["expected_volume_mm3"] = round(theory_mm3, 6)
@@ -3762,28 +3773,51 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
-    """Revolve a sketch profile about an axis to create a solid of revolution."""
+    """Revolve a profile to add or remove material and check the signed volume change."""
 
     def op():
-        sw, model = _active_part_required()
-        feature = revolve_boss(model, params.sketch_name, math.radians(params.angle_deg),
-                               params.axis_sketch_name)
-        if feature is None:
-            return {
-                "status": "error",
-                "feature_created": False,
-                "suggestion": (
-                    "Revolve failed. The profile must be closed and must not cross the revolve axis; "
-                    "provide axis_sketch_name or pre-select a centerline/edge."
-                ),
-            }
-        return {
+        _, model = _active_part_required()
+        before = _safe_volume_mm3(model)
+        create = revolve_cut if params.cut else revolve_boss
+        feature = create(model, params.sketch_name, math.radians(params.angle_deg),
+                         params.axis_sketch_name, reverse=params.reverse_direction)
+        after = _safe_volume_mm3(model)
+        delta = None if before is None or after is None else after - before
+        result = {
             "status": "ok",
+            "operation": "cut" if params.cut else "boss",
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
             "angle_deg": params.angle_deg,
+            "volume_before_mm3": before,
+            "volume_after_mm3": after,
+            "volume_delta_mm3": delta,
+            "volume_check": "unavailable" if delta is None else "ok",
             "document": _model_summary(model),
         }
+        if delta is None or (-delta if params.cut else delta) >= _volume_threshold_mm3(before):
+            return result
+
+        hint = ("旋转切除未有效减少体积，检查草图绕轴旋转后是否与实体相交，或旋转方向是否反了。"
+                if params.cut else "旋转凸台未有效增加体积，检查轮廓是否完全落在已有材料中。")
+        message = f"{hint} volume_before_mm3={before}, volume_after_mm3={after}, volume_delta_mm3={delta}"
+        strict = params.fail_on_no_volume_change
+        if strict is None:
+            strict = params.cut
+        if not strict:
+            return {**result, "status": "warning", "volume_check": "no_change", "warning": message}
+
+        # Select only the returned feature. Zero excludes absorbed sketches and children.
+        try:
+            model.ClearSelection2(True)
+            try:
+                deleted = feature.Select2(False, 0) and model.Extension.DeleteSelection2(0)
+            finally:
+                model.ClearSelection2(True)
+        except Exception as exc:
+            raise RuntimeError(f"{message} 回滚失败，{result['feature_name']}: {exc}") from exc
+        rollback = "已回滚，保留草图" if deleted else "回滚失败，请检查特征树"
+        raise RuntimeError(f"{message} {result['feature_name']} {rollback}")
 
     return _run_locked(op, params.response_format)
 
