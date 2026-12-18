@@ -117,3 +117,18 @@ def test_already_open_path_unchanged(monkeypatch, part_file):
     monkeypatch.setattr(sw_assembly, "open_document", lambda *a, **k: opened.append(1))
     assert sw_assembly.add_component(asm, str(part_file), sw=sw) is not None
     assert asm.add_calls == 1 and not opened and not sw.activate_calls
+
+
+def test_retry_add_component4_after_open(monkeypatch, part_file):
+    sw, asm, _ = _setup(monkeypatch, part_file, "Assem2", "")
+    result = object()
+    calls = []
+
+    def add4(*args):
+        calls.append((sw.part_open, sw.ActiveDoc is asm))
+        return result if sw.part_open else None
+
+    monkeypatch.setattr(asm, "AddComponent5", lambda *args: None)
+    monkeypatch.setattr(asm, "AddComponent4", add4)
+    assert sw_assembly.add_component(asm, str(part_file), sw=sw) is result
+    assert calls == [(False, True), (True, True)]

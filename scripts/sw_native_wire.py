@@ -247,7 +247,7 @@ def register_tools(mcp, connect, run_locked, response_enum):
 
     @mcp.tool(name='solidworks_replace_component_preserving_transform',annotations={'readOnlyHint':False,'destructiveHint':False})
     def replace(params:ReplaceInput)->str:
-        """按精确实例名替换固定组件，保留变换并校验其余组件；all_instances=true 时替换源零件的全部实例，返回新旧实例名对照；不保存。"""
+        """默认按精确实例名仅替换一个固定组件，允许替换件已存在，保留变换并校验其余组件；all_instances=true 时替换源零件的全部实例，返回新旧实例名对照；不保存。"""
         path=Path(params.replacement_path)
         if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in {'.sldprt','.sldasm'}: raise ValueError('Existing absolute native component required')
         return run(params,'replace',component_name=params.component_name,replacement_path=str(path),configuration=params.configuration,all_instances=params.all_instances)

@@ -139,21 +139,16 @@ def _replace(sw, asm, component_name, replacement_path, configuration, all_insta
     old = before[names.index(component_name)]
     source_path = _member(old, "GetPathName")
     instances = [c for c in before if _same_path(_member(c, "GetPathName"), source_path)]
-    if len(instances) > 1 and not all_instances:
-        raise ReplaceError(
-            "MULTIPLE_INSTANCES",
-            f"源零件在装配体里有 {len(instances)} 个实例；要全部替换请设 all_instances=true",
-            instance_count=len(instances))
+    if _same_path(source_path, replacement_path):
+        raise ReplaceError("SAME_COMPONENT_PATH", "替换件与源零件路径相同")
     targets = instances if all_instances else [old]
-    if any(_same_path(_member(c, "GetPathName"), replacement_path) for c in before):
-        raise ReplaceError("REPLACEMENT_ALREADY_PRESENT", "替换件已在装配体里")
     if not all(ops.is_fixed(c) for c in targets):
         raise ReplaceError("NOT_FIXED", "仅支持固定组件")
 
-    # 替换前快照：被替换实例记变换；其余组件记路径和变换（之后按内容对应，不按名字）
+    # 替换前快照：被替换实例记变换；其余组件记路径和变换和实例标识
     old_snap = [{"name": str(_member(c, "Name2")), "transform": _array(c)} for c in targets]
     target_ids = {id(c) for c in targets}
-    others = [(_member(c, "GetPathName"), _array(c), str(_member(c, "Name2")))
+    others = [(_member(c, "GetPathName"), _array(c), str(_member(c, "Name2")), c)
               for c in before if id(c) not in target_ids]
 
     rops.select_components(asm, targets)
@@ -161,14 +156,39 @@ def _replace(sw, asm, component_name, replacement_path, configuration, all_insta
     ok = rops.replace(asm, replacement_path, configuration, bool(all_instances))
     asm.ClearSelection2(True)
     if not ok:
-        raise ReplaceError("REPLACE_REJECTED", "ReplaceComponents2 返回失败")
+        message = "ReplaceComponents2 返回失败"
+        if "/" in component_name:
+            message += ("。SolidWorks ReplaceComponents2 仅支持顶层组件，请先打开所属子装配体处理嵌套组件。"
+                        "修改共享子装配体可能影响其他实例。")
+        raise ReplaceError("REPLACE_REJECTED", message)
 
     after = _all_components(asm, True)
     if len(after) != len(before):
         raise ReplaceError("COMPONENT_COUNT_CHANGED", f"组件数变化：{len(before)} → {len(after)}")
     new = [c for c in after if _same_path(_member(c, "GetPathName"), replacement_path)]
+    # 排除已有替换件。COM 可能返回新的包装对象，重名或重合时优先认原对象。
+    for path, transform, name, original in others:
+        if not _same_path(path, replacement_path):
+            continue
+        match = next((i for i, c in enumerate(new) if c is original), None)
+        if match is None:
+            match = next((i for i, c in enumerate(new) if _member(c, "Name2") == name), None)
+        if match is None:
+            matches = [i for i, c in enumerate(new) if _close(_array(c), transform)]
+            if len(matches) > 1:
+                raise ReplaceError(
+                    "AMBIGUOUS_REPLACEMENT_MATCH",
+                    f"多个实例与既有替换件 {name} 的变换重合，无法唯一识别，请人工核对装配体",
+                    component=name)
+            match = matches[0] if matches else None
+        if match is None or not _close(_array(new[match]), transform):
+            raise ReplaceError("UNRELATED_COMPONENT_CHANGED", f"既有替换件发生变化：{name}", component=name)
+        new.pop(match)
     if len(new) != len(targets):
-        raise ReplaceError("REPLACEMENT_COUNT_MISMATCH", f"期望 {len(targets)} 个新实例，实际 {len(new)} 个")
+        message = f"期望 {len(targets)} 个新实例，实际 {len(new)} 个"
+        if "/" in component_name and len(new) > len(targets):
+            message += "；所属子装配体可能有多个实例，导致其他实例中的组件被连带替换"
+        raise ReplaceError("REPLACEMENT_COUNT_MISMATCH", message)
 
     # 新旧一一对应：按变换最近距离配对，不依赖 GetComponents 的顺序
     order = pair_by_transform([s["transform"] for s in old_snap], [_array(c) for c in new])
@@ -192,9 +212,10 @@ def _replace(sw, asm, component_name, replacement_path, configuration, all_insta
         raise ReplaceError("NOT_FIXED_AFTER", "替换后组件未能保持固定")
 
     # 其余组件：路径和变换都应还在（按内容消耗匹配，不依赖名字或顺序）
+    new_ids = {id(c) for c in new}
     remaining = [(_member(c, "GetPathName"), _array(c)) for c in after
-                 if not _same_path(_member(c, "GetPathName"), replacement_path)]
-    for path, transform, name in others:
+                 if id(c) not in new_ids]
+    for path, transform, name, _ in others:
         match = next((i for i, (p, t) in enumerate(remaining) if _same_path(p, path) and _close(t, transform)), None)
         if match is None:
             raise ReplaceError("UNRELATED_COMPONENT_CHANGED", f"无关组件发生变化：{name}", component=name)
