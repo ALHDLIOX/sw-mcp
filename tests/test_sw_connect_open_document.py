@@ -26,6 +26,7 @@ class ActivatingSolidWorks:
 
     def OpenDoc6(self, *_args):
         assert not self.opened, "不应重复打开已加载文档"
+        _args[-1].value = 32
         self.ActiveDoc = self.target
         return self.target
 
@@ -57,7 +58,8 @@ def test_open_document_leaves_target_active(source, monkeypatch, opened, already
     assert sw_connect.open_document(sw, source, state=state) is target
     assert sw.ActiveDoc is target
     assert sw.activated == activated
-    assert state == {"reused": opened, "active": True}
+    warnings = {"code": 0, "names": []} if opened else {"code": 32, "names": ["swFileLoadWarning_NeedsRegen"]}
+    assert state == {"reused": opened, "active": True, "load_warnings": warnings, "needs_rebuild": None}
 
 
 def test_open_document_raises_when_activation_fails(source):

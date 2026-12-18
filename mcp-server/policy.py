@@ -79,6 +79,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_open_document",
     "solidworks_add_component",
     "solidworks_set_component_fixed",
+    "solidworks_rebuild_check",
     "solidworks_save_document",
     "solidworks_add_coincident_mate",
     "solidworks_add_distance_mate",
@@ -118,6 +119,7 @@ _DESTRUCTIVE: frozenset[str] = frozenset({
 })
 
 _NOTES: dict[str, str] = {
+    "solidworks_rebuild_check": "默认仅在内存重建诊断，save_dirty=True 才备份并保存会话中的脏文档。",
     "solidworks_health_check": "start_solidworks=true 时会启动或连接 SolidWorks（进程确认卡死时会自动重启），需审批。",
     "solidworks_lookup_api": "默认查询官方文档并按需配置依赖；直读失败且无缓存时使用匿名 Parallel，仅发送公开 API 标识及版本；offline=true 或 auto_install=false 可禁止安装。",
     "cadstudio_check_dfm": "会将检查报告写入输出路径。",
@@ -153,6 +155,7 @@ _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_sketch_and_extrude", "solidworks_revolve", "solidworks_fillet",
     "solidworks_chamfer", "solidworks_shell", "solidworks_pattern", "solidworks_mirror_feature",
     "solidworks_document_units", "solidworks_add_component", "solidworks_set_component_fixed",
+    "solidworks_rebuild_check",
     "solidworks_save_document", "solidworks_close_documents", "solidworks_add_coincident_mate",
     "solidworks_add_distance_mate", "solidworks_add_concentric_mate", "solidworks_set_appearance",
     "solidworks_export_active", "solidworks_create_configuration", "solidworks_activate_configuration",
@@ -172,6 +175,7 @@ def needs_active_document_identity(tool_name: str) -> bool:
 
 
 _UNSUPPORTED_DOCUMENT_WRITES: frozenset[str] = frozenset({
+    "solidworks_rebuild_check",  # 保存范围可跨多个文档
     # 关闭全部文档需要绑定完整文档集合。原生子进程还需独立绑定 PID 与输入文件状态。
     "solidworks_close_documents", "solidworks_build_round_sweeps", "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",

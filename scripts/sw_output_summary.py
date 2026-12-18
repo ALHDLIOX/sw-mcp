@@ -90,7 +90,8 @@ def shape_documents(result: Dict[str, Any], *, summary_only: Optional[bool] = No
     if default_call and len(docs) <= DOCUMENTS_THRESHOLD:
         legacy = [{k: v for k, v in d.items() if k != "visible"} for d in docs]
         return {**result, "documents": legacy}
-    keep = ("title", "path", "dirty", "visible")
+    count = sum(d.get("needs_rebuild") is True for d in docs)
+    keep = ("title", "path", "dirty", "visible", "needs_rebuild")
     if summary_only is True:
         compact = [{k: d.get(k) for k in keep} for d in docs]
         return {
@@ -98,6 +99,7 @@ def shape_documents(result: Dict[str, Any], *, summary_only: Optional[bool] = No
             "summary": True,
             "total": len(docs),
             "dirty_count": sum(1 for d in docs if d.get("dirty")),
+            "needs_rebuild_count": count,
             "hidden_count": sum(1 for d in docs if d.get("visible") is False),
             "titles": [d["title"] for d in compact[:BY_FILE_LIMIT]],
             "next_offset": None,
@@ -106,7 +108,7 @@ def shape_documents(result: Dict[str, Any], *, summary_only: Optional[bool] = No
         }
     rows = docs if detail else [{k: d.get(k) for k in keep} for d in docs]
     page, meta = paginate(rows, limit, offset, DOCUMENTS_PAGE)
-    out = {"active_path": result.get("active_path"), "documents": page, **meta}
+    out = {"active_path": result.get("active_path"), "documents": page, "needs_rebuild_count": count, **meta}
     if meta["next_offset"] is not None:
         out["hint"] = f"还有 {meta['total'] - meta['next_offset']} 项，用 offset={meta['next_offset']} 取下一页。"
     return out

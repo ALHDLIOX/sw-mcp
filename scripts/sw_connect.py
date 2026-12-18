@@ -837,7 +837,7 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         configure_import: 可选回调，仅外来 CAD 文件用：LoadFile4 前拿到导入数据对象，可改其属性
         allow_title_conflict: 仅外来 CAD 文件用。默认导入前检查标题重名并抛 DocumentTitleConflictError；
             只有读完立刻改名关掉临时文档的内部流程传 True
-        state: 可选字典，成功时写入 reused（复用了已打开文档）和 active（回读确认是活动文档）
+        state: 可选字典，成功时写入 reused（复用了已打开文档）和 active（回读确认是活动文档）、load_warnings 和 needs_rebuild
 
     返回:
         IModelDoc2 对象；返回的文档一定是活动文档，切不过去时抛 ActivationMismatchError（不受 raise_on_error 影响）
@@ -859,7 +859,8 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
     if existing_model is not None:
         sw_documents.ensure_active(sw, existing_model)
         if state is not None:
-            state.update(reused=True, active=True)
+            state.update(reused=True, active=True, load_warnings={"code": 0, "names": []},
+                         needs_rebuild=sw_documents.read_needs_rebuild(existing_model))
         print(f"已复用打开文档: {file_path}")
         return existing_model
 
@@ -940,7 +941,10 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
     if model:
         sw_documents.ensure_active(sw, model)
         if state is not None:
-            state.update(reused=False, active=True)
+            code = int(warnings.value or 0)
+            names = classify_sw_file_load_warnings(code).split(" | ") if code else []
+            state.update(reused=False, active=True, load_warnings={"code": code, "names": names},
+                         needs_rebuild=sw_documents.read_needs_rebuild(model))
         print(f"已打开: {file_path}")
     else:
         message = f"打开失败, 错误码: {errors.value} ({classify_sw_file_load_errors(errors.value)}), 警告码: {warnings.value} ({classify_sw_file_load_warnings(warnings.value)})"

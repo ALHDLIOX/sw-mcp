@@ -36,6 +36,7 @@ _CONCEPTS: tuple[tuple[str, ...], ...] = (
     ("新建文档", "新建零件", "新建装配", "新建工程图", "新建", "new document", "new part", "new assembly", "new drawing"),
     ("基础零件", "圆柱", "立方体", "方块", "basic part", "cylinder"),
     ("打开文件", "打开文档", "打开", "open document", "open file"),
+    ("rebuild", "needsregen", "needsrebuild2", "重建", "未保存"),
     ("保存文件", "保存文档", "保存", "另存为", "save document", "save as", "save"),
     ("关闭文档", "关闭", "close document", "close"),
     ("打包", "pack and go", "pack"),
