@@ -216,3 +216,36 @@ def test_nested_component_name_supported():
     ops, rops, _ = make_ops()
     r = rep.replace_components(None, asm, "SUB-1/K-1", NEW, ops=ops, rops=rops)
     assert r["status"] == "ok" and r["replaced"][0]["old_name"] == "SUB-1/K-1"
+
+
+def test_rewrapped_renamed_coincident_replacements_stop_before_writes():
+    asm = Asm([Comp("P-1", SRC, 5), Comp("Q-1", NEW, 5)])
+    ops, rops, state = make_ops()
+
+    def replace(asm, path, cfg, all_instances):
+        asm.comps = [Comp("Q-2", path, 5, fixed=False), Comp("Q-3", path, 5, fixed=False)]
+        return True
+
+    rops.replace = replace
+    ops.set_fixed = lambda *args: pytest.fail("配对不明确时不应修改固定状态")
+    r = rep.replace_components(None, asm, "P-1", NEW, ops=ops, rops=rops)
+    assert r["error_code"] == "AMBIGUOUS_REPLACEMENT_MATCH"
+    assert r["component"] == "Q-1"
+    assert r["modified"] and r["manual_review_required"]
+    assert not state["applied"]
+
+
+@pytest.mark.parametrize("name", ["SUB-1/K-1", "K-1"])
+def test_replace_rejected_guidance_only_for_nested_components(name):
+    asm = Asm([Comp(name, SRC, 5)])
+    ops, rops, _ = make_ops()
+    rops.replace = lambda *args: False
+    r = rep.replace_components(None, asm, name, NEW, ops=ops, rops=rops)
+    assert r["error_code"] == "REPLACE_REJECTED"
+    assert r["modified"] and r["manual_review_required"]
+    if "/" in name:
+        assert "仅支持顶层组件" in r["message"]
+        assert "先打开所属子装配体" in r["message"]
+        assert "修改共享子装配体可能影响其他实例" in r["message"]
+    else:
+        assert r["message"] == "ReplaceComponents2 返回失败"

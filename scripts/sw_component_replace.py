@@ -156,7 +156,11 @@ def _replace(sw, asm, component_name, replacement_path, configuration, all_insta
     ok = rops.replace(asm, replacement_path, configuration, bool(all_instances))
     asm.ClearSelection2(True)
     if not ok:
-        raise ReplaceError("REPLACE_REJECTED", "ReplaceComponents2 返回失败")
+        message = "ReplaceComponents2 返回失败"
+        if "/" in component_name:
+            message += ("。SolidWorks ReplaceComponents2 仅支持顶层组件，请先打开所属子装配体处理嵌套组件。"
+                        "修改共享子装配体可能影响其他实例。")
+        raise ReplaceError("REPLACE_REJECTED", message)
 
     after = _all_components(asm, True)
     if len(after) != len(before):
@@ -170,7 +174,13 @@ def _replace(sw, asm, component_name, replacement_path, configuration, all_insta
         if match is None:
             match = next((i for i, c in enumerate(new) if _member(c, "Name2") == name), None)
         if match is None:
-            match = next((i for i, c in enumerate(new) if _close(_array(c), transform)), None)
+            matches = [i for i, c in enumerate(new) if _close(_array(c), transform)]
+            if len(matches) > 1:
+                raise ReplaceError(
+                    "AMBIGUOUS_REPLACEMENT_MATCH",
+                    f"多个实例与既有替换件 {name} 的变换重合，无法唯一识别，请人工核对装配体",
+                    component=name)
+            match = matches[0] if matches else None
         if match is None or not _close(_array(new[match]), transform):
             raise ReplaceError("UNRELATED_COMPONENT_CHANGED", f"既有替换件发生变化：{name}", component=name)
         new.pop(match)
