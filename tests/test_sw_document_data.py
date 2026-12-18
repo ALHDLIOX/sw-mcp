@@ -1,12 +1,10 @@
 """SolidWorks 参数与属性封装的无 COM 回归测试。"""
 from __future__ import annotations
 
-from scripts import sw_document_data as document_data
+from offline_com import offline_com
 
-
-class FakeVariant:
-    def __init__(self, _variant_type, value):
-        self.value = value
+with offline_com():
+    from scripts import sw_document_data as document_data
 
 
 class FakeDimension:
@@ -108,14 +106,6 @@ class FakeConfigurationModel(FakeModel):
         self.ConfigurationManager.ActiveConfiguration = self.active
         self.dimension.current = name if name in self.dimension.values else "默认"
         return True
-
-
-def setup_module():
-    document_data.VARIANT = FakeVariant
-    document_data.pythoncom.VT_ARRAY = 0x2000
-    document_data.pythoncom.VT_BSTR = 8
-    document_data.pythoncom.VT_BYREF = 0x4000
-    document_data.pythoncom.VT_BOOL = 11
 
 
 def test_updates_specific_configuration_with_mm_conversion():

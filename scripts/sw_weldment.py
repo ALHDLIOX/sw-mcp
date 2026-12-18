@@ -6,12 +6,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 try:
-    from .sw_connect import get_com_member, save_document
+    from .sw_connect import get_com_member, read_property_outputs, save_document
     from .sw_document_data import set_custom_properties
     from .sw_part import _ensure_sketch_selected
     from .sw_preflight import import_com_dependencies
 except ImportError:
-    from sw_connect import get_com_member, save_document
+    from sw_connect import get_com_member, read_property_outputs, save_document
     from sw_document_data import set_custom_properties
     from sw_part import _ensure_sketch_selected
     from sw_preflight import import_com_dependencies
@@ -258,18 +258,15 @@ def iter_features_recursive(model):
 
 def _read_property(manager, name: str) -> dict[str, Any]:
     """@brief 使用 Get6 读取切割清单属性并保留原始/解析值。"""
-    raw = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BSTR, "")
-    resolved = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BSTR, "")
-    was_resolved = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False)
-    linked = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False)
-    status = int(manager.Get6(name, False, raw, resolved, was_resolved, linked))
+    status, raw, resolved, was_resolved, linked = read_property_outputs(manager, name, VARIANT)
+    status = int(status)
     return {
         "name": str(name),
         "status": status,
-        "raw": str(raw.value or ""),
-        "resolved": str(resolved.value or ""),
-        "was_resolved": bool(was_resolved.value),
-        "linked": bool(linked.value),
+        "raw": str(raw or ""),
+        "resolved": str(resolved or ""),
+        "was_resolved": bool(was_resolved),
+        "linked": bool(linked),
     }
 
 

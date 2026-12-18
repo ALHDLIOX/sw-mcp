@@ -15,11 +15,13 @@ from pathlib import Path
 
 try:
     from .sw_com_errors import ReadGuard, SwGoneError
+    from .sw_material import read_material
     from .sw_connect import connect_solidworks, get_com_member, open_document
     from .sw_preflight import import_com_dependencies
     from .sw_review_budget import ReviewBudget, plan_degradation, DEFAULT_PREVIEW_SIZE
 except ImportError:
     from sw_com_errors import ReadGuard, SwGoneError
+    from sw_material import read_material
     from sw_connect import connect_solidworks, get_com_member, open_document
     from sw_preflight import import_com_dependencies
     from sw_review_budget import ReviewBudget, plan_degradation, DEFAULT_PREVIEW_SIZE
@@ -763,6 +765,9 @@ def collect_model_summary(model):
         "warning_features": [item for item in features if item["health_status"] == "warning"],
         "unknown_feature_health": [item for item in features if item["health_status"] == "unknown"],
     }
+    if summary["type"] == 1:
+        summary["material"], summary["material_database"] = read_material(model)
+        summary["material_name"] = summary["material"]
     if feature_error:
         summary["feature_error"] = feature_error
     return summary

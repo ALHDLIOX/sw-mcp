@@ -138,6 +138,7 @@ def _load_automation_modules_locked() -> None:
     drawing_review = importlib.import_module("scripts.sw_drawing_review")
     drawing_spec = importlib.import_module("scripts.drawing_spec")
     edge_select = importlib.import_module("scripts.sw_edge_select")
+    material = importlib.import_module("scripts.sw_material")
     measure = importlib.import_module("scripts.sw_measure")
     design_spec = importlib.import_module("scripts.design_spec")
     build_spec = importlib.import_module("scripts.build_from_spec")
@@ -186,6 +187,7 @@ def _load_automation_modules_locked() -> None:
         "select_edges": edge_select.select_edges,
         "describe_convexity": edge_select.describe_convexity,
         "list_model_edges": edge_select.list_model_edges,
+        "set_material": material.set_material,
         "collect_mass_properties": measure.collect_mass_properties,
         "collect_bounding_box": measure.collect_bounding_box,
         "read_volume_mm3": measure.read_volume_mm3,
@@ -1500,6 +1502,15 @@ class SolidWorksConfigurationActivateInput(BaseInput):
     rebuild: bool = Field(default=True)
     save: bool = Field(default=False)
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SolidWorksMaterialInput(BaseInput):
+    """Input for assigning a part material."""
+
+    material: str = Field(..., min_length=1)
+    database: str = Field(default="SOLIDWORKS Materials", min_length=1)
+    configuration: str = ""
+    response_format: ResponseFormat = ResponseFormat.JSON
 
 
 class SolidWorksCustomPropertiesInput(BaseInput):
@@ -4885,6 +4896,23 @@ def solidworks_delete_feature(params: SolidWorksDeleteFeatureInput) -> str:
             "Recreate the feature from the retained sketch with solidworks_extrude_sketch, "
             "or draw a corrected sketch; other features and mates are preserved."
         )
+        return result
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_set_material",
+    title="Set SolidWorks Part Material",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_set_material(params: SolidWorksMaterialInput) -> str:
+    """Assign and verify a part material from a database name or .sldmat path. Return density and mass."""
+
+    def op():
+        sw, model = _active_model_required()
+        result = set_material(sw, model, params.material, params.database, params.configuration)
+        result["document"] = _model_summary(model)
         return result
 
     return _run_locked(op, params.response_format)

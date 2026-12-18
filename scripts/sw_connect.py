@@ -173,6 +173,41 @@ def get_com_member(obj, attr_name, *args, default=_MEMBER_UNSET):
         raise
 
 
+def read_com_outputs(obj, method, inputs, *outputs):
+    """读取只读 COM 方法的 BYREF 输出，兼容 makepy 的返回元组。"""
+    proxy = obj
+    try:
+        if getattr(obj, "_oleobj_", None) is not None:
+            proxy = win32com_client.dynamic.DumbDispatch(obj._oleobj_)
+    except Exception:
+        proxy = obj
+    try:
+        result = getattr(proxy, method)(*inputs, *outputs)
+    except Exception as original:
+        try:
+            result = getattr(obj, method)(*inputs)
+        except Exception:
+            raise original
+        if not isinstance(result, tuple):
+            raise original
+    if isinstance(result, tuple):
+        if len(result) != len(outputs) + 1:
+            raise ValueError(f"{method} 返回值数量异常")
+        return result
+    return (result, *(output.value for output in outputs))
+
+
+def read_property_outputs(manager, name, variant=VARIANT):
+    """读取 Get6 的状态、原值、解析值及两个标志。"""
+    return read_com_outputs(
+        manager, "Get6", (name, False),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BSTR, ""),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BSTR, ""),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False),
+    )
+
+
 def safe_get_com_member(obj, attr_name, *args):
     """
     读取 COM 成员，兼容 pywin32 中伪可调用属性。

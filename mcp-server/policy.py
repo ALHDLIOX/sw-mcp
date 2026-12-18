@@ -89,6 +89,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_activate_configuration",
     "solidworks_update_dimension",
     "solidworks_extrude_sketch",
+    "solidworks_set_material",
     "solidworks_set_custom_properties",
     "solidworks_export_assembly_bom",
     "solidworks_review_active",
@@ -118,6 +119,7 @@ _DESTRUCTIVE: frozenset[str] = frozenset({
 })
 
 _NOTES: dict[str, str] = {
+    "solidworks_set_material": "修改零件配置材料并重建，不自动保存。",
     "solidworks_health_check": "start_solidworks=true 时会启动或连接 SolidWorks（进程确认卡死时会自动重启），需审批。",
     "solidworks_lookup_api": "默认查询官方文档并按需配置依赖；直读失败且无缓存时使用匿名 Parallel，仅发送公开 API 标识及版本；offline=true 或 auto_install=false 可禁止安装。",
     "cadstudio_check_dfm": "会将检查报告写入输出路径。",
@@ -157,6 +159,7 @@ _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_add_distance_mate", "solidworks_add_concentric_mate", "solidworks_set_appearance",
     "solidworks_export_active", "solidworks_create_configuration", "solidworks_activate_configuration",
     "solidworks_update_dimension", "solidworks_extrude_sketch", "solidworks_delete_feature",
+    "solidworks_set_material",
     "solidworks_set_custom_properties", "solidworks_export_assembly_bom",
     "solidworks_pack_and_go", "solidworks_review_active", "solidworks_create_hole_feature",
     "solidworks_add_rotary_motor", "solidworks_build_round_sweeps", "solidworks_import_step_part",
