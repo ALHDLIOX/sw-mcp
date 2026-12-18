@@ -85,3 +85,71 @@ def test_3d(model):
     result = edit_sketch_points(model, "草图1", [{"from": [0, 0, 3], "to": [1, 2, -3]}])
     assert result["points"][0]["actual_mm"] == [1, 2, -3]
     assert model.SketchManager.AddToDB is True
+
+
+def move_one(model):
+    return edit_sketch_points(model, "草图1", [{"from": [0, 0], "to": [0.04, 0]}])
+
+
+def test_enter_raises_after_activation(model):
+    enter = model.EditSketch
+
+    def failing_enter():
+        enter()
+        raise RuntimeError("COM error")
+
+    model.EditSketch = failing_enter
+    with pytest.raises(RuntimeError, match="COM error"):
+        move_one(model)
+    model.points[0].SetCoords.assert_not_called()
+    check_exit(model)
+
+
+def test_inactive_after_entry(model):
+    model.EditSketch = lambda: None
+    with pytest.raises(RuntimeError, match="Failed to enter"):
+        move_one(model)
+    model.points[0].SetCoords.assert_not_called()
+    model.SketchManager.InsertSketch.assert_not_called()
+
+
+def test_existing_sketch_untouched(model):
+    model.EditSketch()
+    with pytest.raises(RuntimeError, match="current sketch"):
+        move_one(model)
+    model.SketchManager.InsertSketch.assert_not_called()
+
+
+def test_exit_ineffective(model):
+    mgr = model.SketchManager
+    mgr.InsertSketch.side_effect = None
+    with pytest.raises(RuntimeError, match="Failed to exit"):
+        move_one(model)
+    assert mgr.InsertSketch.call_count == 2
+    assert mgr.AddToDB is False
+    model.EditRebuild3.assert_not_called()
+
+
+def test_dynamic_edit_property(model):
+    class DynamicModel:
+        EditSketch = property(lambda self: model.EditSketch())
+
+    dynamic = DynamicModel()
+    vars(dynamic).update({k: v for k, v in vars(model).items() if k != "EditSketch"})
+    assert move_one(dynamic)["exited_sketch"]
+    check_exit(model)
+
+
+def test_small_move_snaps_back(model):
+    model.EditRebuild3.side_effect = lambda: setattr(model.points[0], "X", 0) or True
+    with pytest.raises(RuntimeError, match=r"requested .*0\.04.*actual .*0\.0"):
+        move_one(model)
+    check_exit(model)
+
+
+def test_2d_rejects_late_nonzero_z_before_writes(model):
+    with pytest.raises(ValueError, match="Z = 0"):
+        edit_sketch_points(model, "草图1", [{"from": [0, 0], "to": [1, 0]},
+                                         {"from": [10, 0], "to": [10, 0, 1]}])
+    for point in model.points:
+        point.SetCoords.assert_not_called()

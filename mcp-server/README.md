@@ -352,7 +352,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_inspect_configurations` | 读取配置清单和当前活动配置 | 否 |
 | `solidworks_create_configuration` | 用 AddConfiguration3 创建/复用配置，可激活、重建、保存并回读 | 是 |
 | `solidworks_activate_configuration` | 切换配置并用活动配置名和重建结果回读验证 | 是 |
-| `solidworks_edit_sketch_points` | 按草图名 feature 批量移动已有点。moves 示例 `[{"from":[1,2],"to":[3,4]}]`，草图坐标单位 mm，可带 Z（默认 0）。tolerance_mm 默认 0.05，匹配不唯一或重复命中时整批拒绝。重建后回读，约束或写入失败可能已部分修改，请核对后再试。 | 是 |
+| `solidworks_edit_sketch_points` | 按草图名 feature 批量移动已有点。moves 示例 `[{"from":[1,2],"to":[3,4]}]`，草图坐标单位 mm，可带 Z（默认 0）。二维草图目标 Z 必须为 0。tolerance_mm 仅用于起点匹配，默认 0.05 mm，重建后目标误差上限为 0.001 mm，匹配不唯一或重复命中时整批拒绝。重建后回读，约束或写入失败可能已部分修改，请核对后再试。 | 是 |
 | `solidworks_update_dimension` | 按准确尺寸名修改参数，返回修改前后、重建和保存证据；传 `component` 时在活动装配体内就地修改该组件并保存零件文件 | 是 |
 | `solidworks_list_dimensions` | 按特征树列出本地化尺寸名与当前值，可按 `component` 在装配上下文读取 | 否 |
 | `solidworks_delete_feature` | 只删除一个出错特征并重建，保留其他特征和配合，用于局部返修 | 是，删除特征 |

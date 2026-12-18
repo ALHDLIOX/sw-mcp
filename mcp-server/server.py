@@ -1426,7 +1426,7 @@ class SolidWorksExportInput(BaseInput):
 
 
 class SketchPointMove(BaseInput):
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
     source: list[float] = Field(alias="from", min_length=2, max_length=3)
     to: list[float] = Field(min_length=2, max_length=3)
 
@@ -1434,7 +1434,8 @@ class SketchPointMove(BaseInput):
 class SolidWorksEditSketchPointsInput(BaseInput):
     feature: str = Field(min_length=1, description="Existing 2D or 3D sketch feature name.")
     moves: list[SketchPointMove] = Field(min_length=1, description="Sketch coordinates in mm, omitted Z defaults to zero.")
-    tolerance_mm: float = Field(default=0.05, gt=0, allow_inf_nan=False)
+    tolerance_mm: float = Field(default=0.05, gt=0, strict=True, allow_inf_nan=False,
+                                description="Start point matching only. Rebuild verification uses 0.001 mm.")
     response_format: ResponseFormat = ResponseFormat.JSON
 
 

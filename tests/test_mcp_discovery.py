@@ -650,3 +650,20 @@ def test_flat_arguments_get_params_wrapper_hint():
         asyncio.run(server._gate.call_tool("solidworks_lookup_api", {"query": "x", "version": "2024"}))
     text = str(exc.value)
     assert "params" in text and "interface" in text and "task" in text and "query" in text
+
+
+@pytest.mark.parametrize("field", ["from", "to", "tolerance_mm"])
+@pytest.mark.parametrize("invalid", [True, False, "1"])
+def test_edit_sketch_points_strict_numbers(field, invalid):
+    import server
+    from pydantic import ValidationError
+
+    move = {"from": [0, 0], "to": [1, 2]}
+    params = {"feature": "Sketch1", "moves": [move], "tolerance_mm": 1}
+    server.SolidWorksEditSketchPointsInput.model_validate(params)
+    if field == "tolerance_mm":
+        params[field] = invalid
+    else:
+        move[field][0] = invalid
+    with pytest.raises(ValidationError):
+        server.SolidWorksEditSketchPointsInput.model_validate(params)

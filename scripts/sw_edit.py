@@ -221,11 +221,22 @@ def _point_mm(point):
     return _xyz_mm([float(get_com_member(point, axis)) * 1000 for axis in "XYZ"])
 
 
+_READBACK_TOLERANCE_MM = 1e-3
+
+
+def _exit_active_sketch(mgr):
+    # InsertSketch toggles edit mode, so never call it on an inactive sketch.
+    if mgr.ActiveSketch is not None:
+        mgr.InsertSketch(True)
+        if mgr.ActiveSketch is not None:
+            raise RuntimeError("Failed to exit sketch edit mode")
+
+
 def edit_sketch_points(model, feature_name, moves, *, tolerance_mm=0.05):
     """Move existing points in sketch space and verify their positions after rebuild."""
     if not isinstance(moves, list) or not moves:
         raise ValueError("moves must be a non-empty list")
-    if not math.isfinite(tolerance_mm) or tolerance_mm <= 0:
+    if type(tolerance_mm) not in (int, float) or not math.isfinite(tolerance_mm) or tolerance_mm <= 0:
         raise ValueError("tolerance_mm must be finite and positive")
     requests = []
     for move in moves:
@@ -234,23 +245,25 @@ def edit_sketch_points(model, feature_name, moves, *, tolerance_mm=0.05):
         requests.append((_xyz_mm(move["from"]), _xyz_mm(move["to"])))
 
     feature = find_feature(model, feature_name)
-    if feature is None or _feature_type(feature) not in {"ProfileFeature", "3DProfileFeature"}:
+    feature_type = _feature_type(feature) if feature is not None else None
+    if feature_type not in {"ProfileFeature", "3DProfileFeature"}:
         raise ValueError(f"Missing or invalid sketch feature: {feature_name}")
+    if feature_type == "ProfileFeature" and any(target[2] != 0 for _, target in requests):
+        raise ValueError("2D sketch targets require Z = 0")
     mgr = model.SketchManager
-    if getattr(mgr, "ActiveSketch", None) is not None:
+    if mgr.ActiveSketch is not None:
         raise RuntimeError("Exit the current sketch before editing points")
     model.ClearSelection2(True)
     if not feature.Select2(False, 0):
         raise RuntimeError(f"Cannot select sketch: {feature_name}")
-    model.EditSketch()
-    in_sketch = True
     try:
+        get_com_member(model, "EditSketch")
+        sketch = mgr.ActiveSketch
+        if sketch is None:
+            raise RuntimeError(f"Failed to enter sketch: {feature_name}")
         previous = mgr.AddToDB
         try:
             mgr.AddToDB = True
-            sketch = getattr(mgr, "ActiveSketch", None)
-            if sketch is None:
-                sketch = get_com_member(feature, "GetSpecificFeature2")
             points = list(get_com_member(sketch, "GetSketchPoints2") or ())
             original = [_point_mm(pt) for pt in points]
             matched = {}
@@ -266,14 +279,13 @@ def edit_sketch_points(model, feature_name, moves, *, tolerance_mm=0.05):
             for i, target in matched.items():
                 if not points[i].SetCoords(*(v / 1000 for v in target)):
                     raise RuntimeError(f"SetCoords failed for {original[i]} -> {target} mm")
-            mgr.InsertSketch(True)
-            in_sketch = False
+            _exit_active_sketch(mgr)
             rebuild_ok = bool(get_com_member(model, "EditRebuild3"))
             results = []
             # Keep point identity even if the solver reorders or swaps positions.
             for i, target in matched.items():
                 actual = _point_mm(points[i])
-                if math.dist(actual, target) > tolerance_mm:
+                if math.dist(actual, target) > _READBACK_TOLERANCE_MM:
                     raise RuntimeError(f"Sketch point {original[i]} requested {target}, actual {actual} mm "
                                        "after rebuild. Check fixed points and constraints.")
                 results.append(dict(from_mm=original[i], requested_to_mm=target, actual_mm=actual,
@@ -283,5 +295,4 @@ def edit_sketch_points(model, feature_name, moves, *, tolerance_mm=0.05):
         finally:
             mgr.AddToDB = previous
     finally:
-        if in_sketch:
-            mgr.InsertSketch(True)
+        _exit_active_sketch(mgr)
