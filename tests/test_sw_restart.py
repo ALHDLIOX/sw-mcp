@@ -669,3 +669,12 @@ def test_restart_keeps_slow_probe_across_heartbeats(monkeypatch):
                                 on_progress=lambda done, total, msg: beats.append(msg))
     assert result["status"] == "ok" and calls == [200]
     assert sum("ROT" in msg for msg in beats) >= 2
+
+
+def test_restart_keeps_confirmed_pid_when_session_lookup_fails():
+    world = FakeWorld(pids=(), register_after=4)
+    plat = world.platform()
+    plat.same_session = lambda pid: True if world.now == 0 else None
+    result = restart_solidworks(confirm=True, platform=plat)
+    assert result["status"] == "ok" and result["new_pid"] == 200
+    assert world.now == 4

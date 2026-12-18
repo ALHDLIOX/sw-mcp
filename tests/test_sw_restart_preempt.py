@@ -197,8 +197,9 @@ def test_preempt_allowed_for_read_only_holders(world, tool):
         server._lock_state.update({"acquired_at": None, "thread": None, "operation": None, "tool": None})
 
 
-def test_holder_swapped_during_probe_aborts_before_kill(holder, world):
-    """探活读文档期间原持锁者结束、排队的保存接手：杀进程前复核发现换人，放弃，什么都不杀。"""
+@pytest.mark.parametrize("swap_at", ["probe", "stop_progress"])
+def test_holder_swapped_before_kill_aborts(holder, world, monkeypatch, swap_at):
+    """探活或发送停止通知期间原持锁者结束、排队的保存接手：杀进程前复核发现换人，放弃，什么都不杀。"""
     saving, release = threading.Event(), threading.Event()
 
     def saver():
@@ -211,16 +212,25 @@ def test_holder_swapped_during_probe_aborts_before_kill(holder, world):
 
     saver_thread = threading.Thread(target=saver)
 
-    def get_active_object(prog_id):   # 在探活线程里被调用：此刻持锁者换人
+    def switch_to_saver():
         if not saver_thread.is_alive() and not saving.is_set():
             saver_thread.start()
             holder.rpc_dead.set()
             assert saving.wait(5)
+
+    def get_active_object(prog_id):
+        if swap_at == "probe":
+            switch_to_saver()
         raise OSError("MK_E_UNAVAILABLE")
+
+    def progress(done, total, message):
+        if swap_at == "stop_progress" and "正在停止" in message:
+            switch_to_saver()
 
     plat = world.platform()
     plat.get_active_object = get_active_object
-    server._restart_platform = lambda: plat
+    monkeypatch.setattr(server, "_restart_platform", lambda: plat)
+    monkeypatch.setattr(server, "_report_progress", progress)
     holder.start()
     try:
         payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
