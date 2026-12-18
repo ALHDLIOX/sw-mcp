@@ -401,7 +401,7 @@ def test_full_mode_hides_discovery_entries_and_search_mode_hides_tools(tmp_path)
                          ledger=ApprovalLedger(tmp_path / "b"))
     names = {tool.name for tool in full_gate.list_tools()}
     assert names.isdisjoint(DISCOVERY_TOOLS)
-    assert len(names) == 84
+    assert len(names) == 86
 
 
 def test_describe_preserves_original_input_and_output_schema(tmp_path):
@@ -609,7 +609,7 @@ def test_stdio_full_mode_keeps_legacy_surface(tmp_path):
     async def handler(session):
         listed = await session.list_tools()
         names = {tool.name for tool in listed.tools}
-        assert len(names) == 84
+        assert len(names) == 86
         assert names.isdisjoint(DISCOVERY_TOOLS)
         assert "solidworks_save_document" in names
 
@@ -650,3 +650,14 @@ def test_flat_arguments_get_params_wrapper_hint():
         asyncio.run(server._gate.call_tool("solidworks_lookup_api", {"query": "x", "version": "2024"}))
     text = str(exc.value)
     assert "params" in text and "interface" in text and "task" in text and "query" in text
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("外露草图", "solidworks_list_visible_sketches_and_ref_geom"),
+    ("隐藏草图", "solidworks_set_sketch_ref_visibility"),
+    ("显示参考几何", "solidworks_set_sketch_ref_visibility"),
+])
+def test_sketch_visibility_search(query, expected):
+    import server
+
+    assert server._gate.search(query, limit=1)[0]["name"] == expected

@@ -74,6 +74,17 @@ def read_dependencies_raw(sw: Any, model: Any, path: str, traverse: bool) -> tup
 class FeatureTreeOps:
     """真机待验证的 COM 调用；默认实现可在测试里整体替换。"""
 
+    @staticmethod
+    def visibility(feature: Any, kind: str) -> str:
+        """318 实测：IFeature 与 IComponent2 的 Visible 枚举不同。"""
+        try:
+            if kind == _COMPONENT_FEATURE_TYPE:
+                component = _member(feature, "GetSpecificFeature2")
+                return {0: "hidden", 1: "shown"}.get(_member(component, "Visible"), "unknown")
+            return {1: "hidden", 2: "shown"}.get(_member(feature, "Visible"), "unknown")
+        except Exception:
+            return "unknown"
+
     # 压缩状态。真机待验证：IFeature.IsSuppressed（有的版本是 IsSuppressed2）；读不到返回 None
     is_suppressed: Callable[[Any], Optional[bool]] = None  # type: ignore[assignment]
     # 组件特征（类型 Reference）的压缩状态：IFeature.GetSpecificFeature2 → IComponent2.IsSuppressed（318 已验证）
@@ -304,6 +315,7 @@ def read_features_and_sketches(model: Any, include: List[str], max_features: int
                 "name": name,
                 "type": feature_type,
                 "suppressed": suppressed,
+                "visible": ops.visibility(feature, feature_type),
                 "parents": None if parents is None else _names(parents),
                 "children": None if children is None else _names(children),
             }

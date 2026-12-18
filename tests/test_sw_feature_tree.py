@@ -447,3 +447,58 @@ def test_server_target_bound_only_allows_the_active_document(monkeypatch):
         server._inspect_features_target(server.SolidWorksInspectFeaturesInput(document_path="C:/proj/b.SLDASM"))
     with pytest.raises(RuntimeError, match="已绑定文档"):
         server._inspect_features_target(server.SolidWorksInspectFeaturesInput(document_path="b.SLDASM"))
+
+
+def test_feature_visibility_enums():
+    features = [FakeFeature(str(i), "RefPlane") for i in range(4)]
+    for i, feature in enumerate(features):
+        feature.Visible = i
+    for i in (0, 1):
+        component = FakeComponent(False)
+        component.Visible = i
+        features.append(FakeFeature("part", "Reference", sketch=component))
+    rows = ft.inspect_features(FakeSw(), FakeModel(chain(features)), ["features"], 50)["features"]
+    assert [row["visible"] for row in rows] == ["unknown", "hidden", "shown", "unknown", "hidden", "shown"]
+
+
+def test_visibility_assembly_and_readback():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from scripts import sw_visibility as vis
+
+    features = chain([FakeFeature(kind, kind) for kind in vis.TYPES])
+    part = FakeModel(features)
+    part.GetTitle = "part"
+    part.Save3 = Mock()
+    root = FakeModel([], 2, "C:/root.SLDASM")
+    root.Save3 = Mock()
+    root.GetComponents = Mock(return_value=[
+        SimpleNamespace(Name2=name, IsSuppressed=name == "off", GetModelDoc2=None if name == "missing" else part)
+        for name in ("a", "sub/b", "off", "missing")])
+    for feature in features:
+        feature.Visible = 2
+        feature.Select2 = lambda append, mark, f=feature: setattr(part, "selected", f) or True
+    part.BlankSketch = Mock(side_effect=lambda: setattr(part.selected, "Visible", 1))
+    part.BlankRefGeom = Mock(side_effect=lambda: setattr(part.selected, "Visible", 1))
+    part.UnblankSketch = part.UnblankRefGeom = lambda: setattr(part.selected, "Visible", 2)
+    result = vis.list_visible(root)
+    root.GetComponents.assert_called_once_with(False)
+    assert len(result["features"]) == 6
+    assert result["features"][0]["component_names"] == ["a", "sub/b"]
+    assert [s["reason"] for s in result["skipped_components"]] == ["suppressed", "unloaded"]
+    assert not vis.list_visible(root, recursive=False)["features"]
+    result = vis.set_visibility(root, hide_all=True)
+    assert part.BlankSketch.call_count == 2 and part.BlankRefGeom.call_count == 4
+    assert len(result["changed"]) == 6 and not result["failed"]
+    assert result["modified_documents"] == [part.GetPathName]
+    assert "未保存" in result["reminder"]
+    assert not vis.list_visible(root)["features"]
+    vis.set_visibility(root, targets=[dict(document_path=part.GetPathName, feature_name="ProfileFeature")], visible=True)
+    vis.set_visibility(part, targets=[dict(feature_name="RefAxis")], visible=True)
+    assert len(vis.list_visible(root)["features"]) == 2
+    part.BlankSketch = lambda: None
+    result = vis.set_visibility(root, hide_all=True, types=["ProfileFeature"])
+    assert result["failed"][0]["visible"] == "shown"
+    assert not result["modified_documents"]
+    root.Save3.assert_not_called()
+    part.Save3.assert_not_called()
