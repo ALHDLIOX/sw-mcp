@@ -11,6 +11,8 @@ from typing import Any
 _CONCEPTS: tuple[tuple[str, ...], ...] = (
     # 建模特征
     ("干涉检查", "检查干涉", "干涉检测", "干涉", "interference"),
+    ("外露草图", "外露参考几何", "参考平面", "参考点", "visible sketches", "ref geom", "reference geometry"),
+    ("隐藏草图", "显示草图", "隐藏参考几何", "显示参考几何", "hide sketch", "show sketch", "set sketch ref visibility"),
     ("拉伸凸台", "凸台拉伸", "草图拉伸", "草图", "拉伸", "extrude", "extrusion", "sketch"),
     ("切除", "挖孔", "cut"),
     ("圆角", "倒圆", "fillet"),
@@ -108,10 +110,12 @@ _WORDS = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+", re.IGNORECASE)
 # 用户说"查看/检查"时要的是读工具，"创建/导出"时要的是写工具；这条只做小幅加减，
 # 让意图与概念证据冲突时偏向用户真正想做的动作。
 _READ_INTENT = (
+    "外露", "visible sketches",
     "查看", "检查", "读取", "审视", "审查", "列出", "获取", "查询", "哪些", "有没有",
     "是否", "多少", "list", "inspect", "check", "read", "review", "show", "query", "get",
 )
 _WRITE_INTENT = (
+    "隐藏草图", "显示草图", "隐藏参考几何", "显示参考几何",
     "创建", "新建", "添加", "生成", "导出", "保存", "修改", "更新", "设置", "删除", "关闭",
     "替换", "导入", "画", "写入", "运行", "打包", "切换", "加上", "加重", "改成", "建模",
     "write", "create", "add", "generate", "export", "save", "update", "set", "delete",

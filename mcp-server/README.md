@@ -36,7 +36,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，85 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，87 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -49,7 +49,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 85 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 87 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -158,7 +158,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-85 个工具全部可见。
+87 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -210,7 +210,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 85 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 87 个**（含本 Fork 的配方出图工具 `solidworks_generate_drawing_from_recipe`）。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -370,7 +370,9 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_import_step_into_active` | 把 STEP 导入当前文档，不要求已保存。零件：STEP 实体建成导入特征加进当前零件（`merge_bodies` 可先合并，不相连的保持独立），不保存；装配体：先存成 `output_dir` 下的新零件（不覆盖）再插入为组件（位置、`rot3x3`、`fix_component` 同 add_component，默认零件原点放在 x/y/z_mm）。读 STEP 时关掉导入询问选项并在结束时恢复（原值先写进状态文件，进程被杀时下次调用据此恢复）；临时文档没有路径，先改成一次性的唯一标题再按它关（改不了时才退回：标题唯一且与目标不同名才按标题关，否则如实报没关掉），绝不关到目标；与 `solidworks_replace_imported_body` 共用读 STEP 的选项设置和指标比较；合并反复尝试直到不能再并，结果过包围盒和体积核对，不过就退回不合并；插入前后核对活动文档；返回实体数、体积、包围盒（mm）及与 STEP 本身的对比，不符时撤掉新建的特征 | 是 |
 | `solidworks_replace_imported_body` | 原地替换零件里唯一的导入实体（STEP → `CreateFeatureFromBody3`），保留的是零件文件和内部 ID（装配体里组件不丢、不会变成 ID 不匹配）；**引用旧导入实体面/边的配合和尺寸会断（错误码 51），替换后需要重新配合**。先备份（默认零件旁带时间戳子目录），特征树里还有别的建模特征就拒绝且不改动；回读体积、面数、包围盒与 STEP 对比。给 `parent_assembly_path` 时替换前后各读一遍父装配体（含子装配体）所有配合的错误码，返回新断掉的配合清单（名字、类型、错误码），重建并干涉检查（不保存父装配体）；配合断了不算失败、照常保存（顶层 `mates_newly_broken` 给计数；不给父装配体时固定在 `warnings` 里提示配合未检查），`revert_if_mates_break=true` 才恢复零件、不保存（有新断、配合消失或读不到的变多都算）。失败时报停在哪一步、备份在哪、零件是否被改，并用 `ReloadOrReplace` 从磁盘重载恢复、回读特征树和实体数核对后如实报 `reverted`；临时 STEP 文档有路径按路径关，没有路径时先改成一次性的唯一标题再按它关（与零件同名也能关掉）；改不了才退回“标题唯一且与零件不同名才按标题关”，关不掉如实提示 | 是，覆盖保存零件 |
 | `solidworks_inspect_hole_features` | 读取 B-Rep 孔段、复合孔、槽端圆弧并验证孔位 | 否 |
-| `solidworks_inspect_features` | 只读：特征树（名字、类型、压缩状态、父子，按树的顺序，顶层不进组件）、草图（基准面名或面所属特征 + 法向、线段数、是否完全定义）、文件依赖（名字、路径、缺失标记）；`include` 选读哪些，`document_path` 可指已打开文档（不打开、不激活），`max_features` 超了截断并标明 | 否 |
+| `solidworks_inspect_features` | 只读：特征树（名字、类型、压缩状态、visible（shown/hidden/unknown）、父子，按树的顺序，顶层不进组件）、草图（基准面名或面所属特征 + 法向、线段数、是否完全定义）、文件依赖（名字、路径、缺失标记）；`include` 选读哪些，`document_path` 可指已打开文档（不打开、不激活），`max_features` 超了截断并标明 | 否 |
+| `solidworks_list_visible_sketches_and_ref_geom` | 列出活动文档外露草图与参考几何，默认递归已加载组件，按路径合并实例，报告压缩和未加载项。types 可选 ProfileFeature、3DProfileFeature、RefPlane、RefAxis、RefPoint、CoordSys | 否 |
+| `solidworks_set_sketch_ref_visibility` | targets 按 feature_name 和可选 document_path 指定目标，visible 默认隐藏，true 显示。hide_all=true 批量隐藏，可用 types 限定，recursive=false 仅活动文档。逐项回读，检查 failed 和 modified_documents，不自动保存。多文档写入暂不支持服务端文档身份审批 | 是 |
 | `solidworks_add_rotary_motor` | 在活动装配体中新建 Motion Study 并添加匀速旋转马达 | 是 |
 | `solidworks_inspect_motion_studies` | 读取算例、马达/外力数量和结果新鲜度 | 否 |
 | `solidworks_validate_motion_study` | 对时长、类型、马达数量、结果存在性和过期状态执行交付门禁 | 否 |

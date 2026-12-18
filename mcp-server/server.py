@@ -61,6 +61,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
+from scripts import sw_visibility  # noqa: E402
 from scripts import sw_selection  # noqa: E402
 from scripts import sw_clearance  # noqa: E402
 from scripts import sw_import_step  # noqa: E402
@@ -5585,7 +5586,7 @@ class SolidWorksInspectFeaturesInput(BaseInput):
         description="Full path (or unique file name) of an already-open part or assembly; omitted = active document (never opens or activates).")
     include: list[Literal["features", "sketches", "dependencies"]] = Field(
         default_factory=lambda: ["features"], min_length=1, max_length=3,
-        description="What to read: features (tree order, type, suppressed, parents/children), sketches (plane or face, segment count, fully defined), dependencies (referenced files, missing ones flagged).")
+        description="What to read: features (tree order, type, suppressed, visible, parents/children), sketches (plane or face, segment count, fully defined), dependencies (referenced files, missing ones flagged).")
     max_features: int = Field(
         default=500, ge=1, le=5000,
         description="Max top-level features scanned (also bounds sketches); beyond it truncated=true. Assembly components are not expanded.")
@@ -5611,13 +5612,63 @@ def _inspect_features_target(params):
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_inspect_features(params: SolidWorksInspectFeaturesInput = SolidWorksInspectFeaturesInput()) -> str:
-    """Read-only: feature tree (name/type/suppressed/parents/children), sketches (plane or face with source, segments, fully defined) and file dependencies (missing flagged) of a part or assembly; top-level features only (no sub-features such as mates under a mate group); never opens, activates, edits or saves."""
+    """Read-only: feature tree (name/type/suppressed/visible/parents/children), sketches (plane or face with source, segments, fully defined) and file dependencies (missing flagged) of a part or assembly; top-level features only (no sub-features such as mates under a mate group); never opens, activates, edits or saves."""
 
     def op():
         sw, model = _inspect_features_target(params)
         result = sw_feature_tree.inspect_features(
             sw, model, list(dict.fromkeys(params.include)), params.max_features, params.traverse_dependencies)
         return {"status": "ok", **result, "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+class VisibilityScope(BaseInput):
+    types: Optional[list[str]] = Field(None, description="Allowed feature types: " + ", ".join(sw_visibility.TYPES))
+    recursive: bool = Field(True, description="Include loaded nested components in listing or hide_all.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+
+class VisibilityTarget(BaseInput):
+    feature_name: str = Field(min_length=1)
+    document_path: Optional[str] = Field(None, min_length=1, description="Full component path. Omit for active document.")
+
+
+class SetVisibilityInput(VisibilityScope):
+    hide_all: bool = Field(False, description="Hide all shown features matching types. Incompatible with targets and visible=true.")
+    targets: Optional[list[VisibilityTarget]] = Field(None, min_length=1)
+    visible: bool = Field(False, description="Show named targets when true, hide when false.")
+
+
+@mcp.tool(
+    name="solidworks_list_visible_sketches_and_ref_geom",
+    title="List Visible Sketches and Reference Geometry",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_list_visible_sketches_and_ref_geom(params: VisibilityScope = VisibilityScope()) -> str:
+    """List visible sketches and reference geometry in the active part or assembly, grouping instances by document path."""
+
+    def op():
+        sw, active = _active_model_required()
+        model = sw_feature_tree.resolve_target(sw, active, None)
+        return {"status": "ok", **sw_visibility.list_visible(model, params.types, params.recursive)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_set_sketch_ref_visibility",
+    title="Set Sketch and Reference Geometry Visibility",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_set_sketch_ref_visibility(params: SetVisibilityInput) -> str:
+    """Hide or show sketches and reference geometry by targets, or hide_all (optional types). Verify changes without saving."""
+
+    def op():
+        sw, active = _active_model_required()
+        model = sw_feature_tree.resolve_target(sw, active, None)
+        result = sw_visibility.set_visibility(model, **params.model_dump(exclude={"response_format"}))
+        return {"status": "partial" if result["failed"] else "ok", **result}
 
     return _run_locked(op, params.response_format)
 
