@@ -12,3 +12,14 @@ def test_filtered_interference_preserves_bounds_and_warning():
         assert shaped["total"] == 1
         assert shaped["marked_dirty"] is True
         assert shaped["dirty_warning"] == "dirty"
+
+
+def test_unknown_save_state_survives_summary_and_pagination():
+    result = {"items": [], "interference_count": 0, "dirty_before": None,
+              "dirty_after": True, "marked_dirty": None, "dirty_warning": "请人工核实"}
+    for summary in (True, False):
+        shaped = shape_interference(result, summary_only=summary, limit=1)
+        assert shaped["dirty_before"] is None
+        assert shaped["dirty_after"] is True
+        assert shaped["marked_dirty"] is None
+        assert shaped["dirty_warning"] == "请人工核实"

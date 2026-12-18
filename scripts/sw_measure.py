@@ -310,9 +310,23 @@ def collect_exact_part_bounding_box(model):
 
 def _save_flag(model):
     try:
-        return bool(get_com_member(model, "GetSaveFlag"))
+        flag = get_com_member(model, "GetSaveFlag")
+        return None if flag is None else bool(flag)
     except Exception:
-        return False
+        return None
+
+
+def _record_save_state(result, dirty_before, dirty_after):
+    result.update(dirty_before=dirty_before, dirty_after=dirty_after)
+    if dirty_before is None or dirty_after is None:
+        result["marked_dirty"] = None
+        result["dirty_warning"] = "无法读取装配体保存状态，关闭前请人工核实是否有未保存修改。"
+        return
+    result["marked_dirty"] = dirty_before is False and dirty_after is True
+    if result["marked_dirty"]:
+        result["dirty_warning"] = (
+            "干涉检查已将装配体标为未保存（dirty），如未修改模型，关闭时请传 save_changes=false。"
+        )
 
 
 def _read_box(obj, method, *args):
@@ -393,16 +407,17 @@ def inspect_interference(asm_model, treat_subassemblies_as_components=False,
     }
 
     dirty_before = _save_flag(asm_model)
-    result.update(dirty_before=dirty_before, dirty_after=dirty_before, marked_dirty=False)
     try:
         asm_model.ClearSelection2(True)
         interference = get_com_member(asm_model, "InterferenceDetectionManager")
     except Exception as exc:
         result["errors"].append(f"无法获取干涉检查对象: {exc}")
+        _record_save_state(result, dirty_before, _save_flag(asm_model))
         return result
 
     if interference is None:
         result["errors"].append("InterferenceDetectionManager 返回空对象；请确认活动文档是装配体。")
+        _record_save_state(result, dirty_before, _save_flag(asm_model))
         return result
 
     try:
@@ -451,12 +466,7 @@ def inspect_interference(asm_model, treat_subassemblies_as_components=False,
             interference.Done()
         except Exception as exc:
             result["errors"].append(f"结束干涉检查失败: {exc}")
-        dirty_after = _save_flag(asm_model)
-        result.update(dirty_after=dirty_after, marked_dirty=not dirty_before and dirty_after)
-        if result["marked_dirty"]:
-            result["dirty_warning"] = (
-                "干涉检查已将装配体标为未保存（dirty），如未修改模型，关闭时请传 save_changes=false。"
-            )
+        _record_save_state(result, dirty_before, _save_flag(asm_model))
 
     if result["errors"]:
         return result

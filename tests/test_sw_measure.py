@@ -479,3 +479,33 @@ def test_interference_component_bounds_fallback():
     }
     assert missing["bounds_source"] == "unavailable"
     assert missing["bounds_mm"] is None
+
+
+@pytest.mark.parametrize("unknown_before", [True, False])
+@pytest.mark.parametrize("raises", [True, False])
+def test_interference_unknown_save_flag(unknown_before, raises):
+    assembly = FakeAssembly()
+    manager = assembly.InterferenceDetectionManager
+
+    def save_flag():
+        reading_before = not manager.done_called
+        if reading_before != unknown_before:
+            return manager.done_called
+        if raises:
+            raise RuntimeError("save flag unavailable")
+        return None
+
+    assembly.GetSaveFlag = save_flag
+    result = sw_measure.inspect_interference(assembly)
+    assert result["dirty_before"] is (None if unknown_before else False)
+    assert result["dirty_after"] is (True if unknown_before else None)
+    assert result["marked_dirty"] is None
+    assert "人工核实" in result["dirty_warning"]
+    assert "save_changes=false" not in result["dirty_warning"]
+
+
+def test_interference_missing_save_flag():
+    result = sw_measure.inspect_interference(FakeAssembly())
+    assert result["dirty_before"] is result["dirty_after"] is result["marked_dirty"] is None
+    assert "人工核实" in result["dirty_warning"]
+    assert "save_changes=false" not in result["dirty_warning"]
