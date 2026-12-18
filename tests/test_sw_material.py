@@ -228,3 +228,32 @@ def test_same_filename_different_paths(library):
     part.GetMaterialPropertyName2 = lambda config: (EXACT, str(other))
     with pytest.raises(RuntimeError, match="回读"):
         sw_material.set_material(sw, part, EXACT, str(library))
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_boolean_rebuild_property(library, monkeypatch, success):
+    events = []
+
+    class PropertyPart(Part):
+        def GetMaterialPropertyName2(self, config, database):
+            events.append("read")
+            database.value = DB
+            return EXACT
+
+        @property
+        def EditRebuild3(self):
+            events.append("rebuild")
+            return success
+
+    def measure(model, **kwargs):
+        events.append("measure")
+        return {}
+
+    monkeypatch.setattr(sw_measure, "collect_mass_properties", measure)
+    if success:
+        sw_material.set_material(None, PropertyPart(), EXACT, str(library))
+        assert events == ["read", "rebuild", "read", "measure"]
+    else:
+        with pytest.raises(RuntimeError, match="重建失败"):
+            sw_material.set_material(None, PropertyPart(), EXACT, str(library))
+        assert events == ["read", "rebuild"]

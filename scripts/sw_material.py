@@ -154,7 +154,7 @@ def set_material(sw, model, material, database="SOLIDWORKS Materials", configura
     try:
         model.SetMaterialPropertyName2(configuration, str(path), exact)
         _verify_material(model, configuration, exact, path)
-        if not model.EditRebuild3():
+        if not com.get_com_member(model, "EditRebuild3"):
             raise RuntimeError("材料设置后重建失败")
         verified = _verify_material(model, configuration, exact, path)
         result = collect_mass_properties(model, verified_material=verified)
