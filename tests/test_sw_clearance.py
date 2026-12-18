@@ -498,3 +498,20 @@ def test_empty_subassembly_detected_by_document_type():
     with pytest.raises(RuntimeError, match="SUB.*没有可测的实体"):
         cl.measure_clearance(None, FakeAsm([sub, FakeComp("B")]), comp_ops()[0],
                              ["SUB"], ["B"], ops=measure_ops(None))
+
+
+def test_mixed_group_body_filter_can_exclude_entire_subassembly():
+    asm = FakeAsm([FakeComp("A", bodies=("shaft",)), FakeComp("SUB"), FakeComp("SUB/P"), FakeComp("B")])
+    args = (None, asm, comp_ops()[0], ["A", "SUB"], ["B"])
+    out = cl.measure_clearance(*args, bodies_a=["shaft"], ops=measure_ops(None))
+    assert out["pair"]["component_a"] == "A"
+    with pytest.raises(RuntimeError, match="A 组没有可测的实体"):
+        cl.measure_clearance(*args, bodies_a=["missing"], ops=measure_ops(None))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_equal_distance_prefers_root_order_then_full_leaf_name(reverse):
+    comps = [FakeComp(name) for name in ("SUB", "SUB/N", "SUB/N/P", "SUB/N-1", "A", "B")]
+    asm = FakeAsm(comps[::-1] if reverse else comps)
+    out = cl.measure_clearance(None, asm, comp_ops()[0], ["SUB", "A"], ["B"], ops=measure_ops(None))
+    assert out["pair"]["component_a"] == "SUB/N-1"

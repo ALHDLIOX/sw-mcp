@@ -195,16 +195,17 @@ def _entities(group: _Group, body_filter: Optional[Sequence[str]],
     """取一组组件的实体：[(组件名, 实体名, 实体)]；body_filter 给了就只留名字在里面的实体。"""
     wanted = {str(n) for n in body_filter} if body_filter else None
     found: List[Tuple[str, str, Any]] = []
+    with_bodies = set()
     for comp_name, comp in group.leaves.items():
         for body in ops.get_bodies(comp):
+            with_bodies.add(comp_name)
             body_name = _name_of(body)
             if wanted is not None and body_name not in wanted:
                 continue
             found.append((comp_name, body_name, body))
-    measured = {name for name, _, _ in found}
     for root, names in group.expanded.items():
-        if measured.isdisjoint(names):
-            raise RuntimeError(f"子装配体 {root} 展开后没有可测的实体，请检查压缩状态、实体和 bodies 过滤条件。")
+        if with_bodies.isdisjoint(names):
+            raise RuntimeError(f"子装配体 {root} 展开后没有可测的实体，请检查压缩状态和实体。")
     return found
 
 
@@ -274,22 +275,24 @@ def _expand_group(roots: Sequence[Any], components: Sequence[Any]) -> _Group:
 
     group = _Group({}, {}, {})
 
-    def visit(comp: Any, names: set) -> None:
+    def visit(comp: Any, leaves: Dict[str, Any]) -> None:
         name = str(cs._member(comp, "Name2"))
         descendants = children.get(name) or _opt(comp, "GetChildren")
         if descendants:
             for child in descendants:
                 if not cs._member(child, "IsSuppressed"):
-                    visit(child, names)
+                    visit(child, leaves)
         elif _opt(_opt(comp, "GetModelDoc2"), "GetType") != 2:
-            group.leaves.setdefault(name, comp)
-            names.add(name)
+            leaves.setdefault(name, comp)
 
     for root in roots:
         name = str(cs._member(root, "Name2"))
         group.roots[name] = root
-        names = set()
-        visit(root, names)
+        leaves = {}
+        visit(root, leaves)
+        for leaf in sorted(leaves):
+            group.leaves.setdefault(leaf, leaves[leaf])
+        names = set(leaves)
         if name not in names:
             if not names:
                 raise RuntimeError(f"子装配体 {name} 展开后没有未压缩的叶子零件，没有可测的实体。")
