@@ -674,3 +674,66 @@ def close_pathless_documents(sw, titles: List[str], *, documents: Callable = rea
     if failed:
         result["failed"] = failed
     return result
+
+
+def close_all_documents(sw, *, save_changes=False, save_doc=None):
+    """先处理保存，再按回读结果补关，避免把 COM 调用成功当成全部关闭。"""
+    models = read_open_documents(sw)
+    failed = {}
+    errors = {}
+    if save_changes:
+        for model in sorted(models, key=lambda m: get_com_member(m, "GetType")):
+            info = _describe(model)
+            if not info["dirty"]:
+                continue
+            reason = "无路径，无法原位保存"
+            if info["path"]:
+                try:
+                    if save_doc and save_doc(model):
+                        continue
+                    reason = "保存失败"
+                except Exception as exc:
+                    reason = f"保存失败: {exc}"
+            failed[_doc_key(model)] = {**info, "reason": reason}
+    elif models:
+        # IncludeUnsaved=True 表示连同未保存修改一起丢弃。
+        try:
+            sw.CloseAllDocuments(True)
+        except Exception as exc:
+            errors["bulk"] = str(exc)
+        models = read_open_documents(sw)
+
+    for _ in range(3):
+        targets = []
+        for model in models:
+            key = _doc_key(model)
+            info = _describe(model)
+            name = info["path"] or info["title"]
+            if key in failed or not name:
+                continue
+            # 关闭装配体可能连带卸载保存失败的组件。
+            if failed and info["type"] == 2:
+                components = read_component_paths(model)
+                if components is None or any(not f["path"] or k in components for k, f in failed.items()):
+                    errors[key] = "可能卸载未保存的组件"
+                    continue
+            targets.append((info["type"] != 2, not read_visible(model), key, name))
+        if not targets:
+            break
+        for _, _, key, name in sorted(targets):
+            try:
+                close_by_name(sw, name)
+            except Exception as exc:
+                errors[key] = str(exc)
+        models = read_open_documents(sw)
+
+    still_open = []
+    for model in read_open_documents(sw):
+        info = _describe(model)
+        still_open.append(info)
+        key = _doc_key(model)
+        failed.setdefault(key, {**info, "reason": errors.get(key) or errors.get("bulk") or "关闭后仍打开"})
+    if failed:
+        return {"status": "partial", "save_changes": save_changes,
+                "still_open": still_open, "failed": list(failed.values())}
+    return {"status": "ok", "closed": "all", "save_changes": save_changes}

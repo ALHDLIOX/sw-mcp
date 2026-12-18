@@ -4534,13 +4534,14 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
                 return {"status": "error", "error_type": "CloseTargetError", "message": str(exc)}
             result["save_changes"] = params.save_changes
             return result
-        sw, model = _active_model_required()
         if params.close_all:
-            sw.CloseAllDocuments(bool(params.save_changes))
-            # 文档已关闭，其 ISketch 引用必须立即释放；否则常驻进程会一直持有
-            # 已关闭文档的 COM 对象，导致 SolidWorks 侧无法释放文档。
-            clear_sketch_selection_cache()
-            return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
+            sw, _ = connect_solidworks(wait_seconds=1)
+            try:
+                return sw_documents.close_all_documents(
+                    sw, save_changes=params.save_changes, save_doc=_save_before_close)
+            finally:
+                clear_sketch_selection_cache()
+        sw, model = _active_model_required()
         title = get_com_member(model, "GetTitle")
         saved = False
         # 和按路径关闭同一套判定：装配体没改、只有它的组件改了也要先存，否则 CloseDoc 会丢掉组件修改

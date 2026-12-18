@@ -42,6 +42,7 @@ def _call(monkeypatch, sw, params, save=lambda m: True, top_level=lambda _sw: se
         "read_top_level_paths": top_level,
         "save_document": lambda m, file_path=None, save_referenced=False: save(m),
         "close_open_documents": docs.close_documents,
+        "sw_documents": docs,
         "CloseTargetError": docs.CloseTargetError,
         "clear_sketch_selection_cache": lambda model=None: cleared.append(model),
     }.items():
@@ -170,3 +171,71 @@ def test_pathless_titles_option(monkeypatch):
     monkeypatch.setattr(server, "sw_documents", docs, raising=False)
     result, _ = _call(monkeypatch, sw, server.SolidWorksCloseDocumentsInput(pathless_titles=["a.SLDPRT"]))
     assert result["status"] == "error" and sw.closed == []
+
+
+def _close_all(monkeypatch, sw, save=None):
+    params = server.SolidWorksCloseDocumentsInput(close_all=True, save_changes=save is not None)
+    return _call(monkeypatch, sw, params, save=save)[0]
+
+
+def test_close_all_discards_dirty_without_active(monkeypatch):
+    sw = CloseSW([FakeDoc("New", "", dirty=True)])
+    calls = []
+
+    def bulk(include_unsaved):
+        calls.append(include_unsaved)
+        sw.documents.clear()
+
+    sw.CloseAllDocuments = bulk
+    result = _close_all(monkeypatch, sw)
+    assert calls == [True] and not sw.close_names
+    assert result["status"] == "ok" and result["closed"] == "all"
+
+
+def test_close_all_retries_assembly_first(monkeypatch):
+    sw = CloseSW([FakeDoc("New", ""), FakeDoc("A", "/A.SLDASM", 2)])
+    sw.CloseAllDocuments = lambda include: False
+    assert _close_all(monkeypatch, sw)["closed"] == "all"
+    assert sw.close_names == ["/A.SLDASM", "New"]
+
+
+def test_close_all_reports_remaining(monkeypatch):
+    sw = CloseSW([FakeDoc("New", "", dirty=True)], keep_open=["New"])
+    sw.CloseAllDocuments = lambda include: True
+    result = _close_all(monkeypatch, sw)
+    assert sw.close_names == ["New"] * 3
+    assert result["status"] == "partial" and result.get("closed") != "all"
+    assert result["still_open"][0]["title"] == "New"
+    assert result["still_open"][0]["dirty"] and result["failed"][0]["reason"]
+
+
+def test_close_all_preserves_unsaved(monkeypatch):
+    good = FakeDoc("Good", "/good", dirty=True)
+    bad = FakeDoc("Bad", "/bad", dirty=True)
+    new = FakeDoc("New", "", dirty=True)
+    sw = CloseSW([good, bad, new])
+    saved = []
+
+    def save(model):
+        saved.append((model, list(sw.close_names)))
+        return model is good
+
+    result = _close_all(monkeypatch, sw, save=save)
+    assert saved == [(good, []), (bad, [])]
+    assert sw.close_names == ["/good"]
+    assert result["status"] == "partial" and result.get("closed") != "all"
+    for field in ("failed", "still_open"):
+        assert {d["title"] for d in result[field]} == {"Bad", "New"}
+
+
+def test_close_all_empty(monkeypatch):
+    assert _close_all(monkeypatch, CloseSW([]))["status"] == "ok"
+
+
+def test_close_all_keeps_assembly_when_component_save_fails(monkeypatch):
+    part = FakeDoc("Part", "/part", dirty=True)
+    assembly = FakeDoc("A", "/assembly", 2)
+    sw = CloseSW([assembly, part], unload_with={"A": [part]})
+    result = _close_all(monkeypatch, sw, save=lambda model: False)
+    assert result["status"] == "partial" and not sw.close_names
+    assert len(result["still_open"]) == 2
