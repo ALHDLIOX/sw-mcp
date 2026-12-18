@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -610,7 +611,7 @@ def test_restart_detects_exit_after_delayed_process_appearance():
     plat.list_pids = lambda: [200] if world.now == 2 else []
     result = restart_solidworks(confirm=True, platform=plat)
     assert result["error_code"] == "SW_RESTART_PROCESS_EXITED"
-    assert world.now == 4
+    assert 4 < world.now < 5
 
 
 def test_restart_retries_busy_rot_instance(monkeypatch):
@@ -626,3 +627,45 @@ def test_restart_retries_busy_rot_instance(monkeypatch):
     monkeypatch.setattr(FakeSW, "RevisionNumber", revision)
     result = restart_solidworks(confirm=True, platform=world.platform())
     assert result["status"] == "ok" and calls == [0, 2]
+
+
+@pytest.mark.parametrize("foreign", [True, False])
+def test_restart_tolerates_foreign_pid_or_single_empty_snapshot(foreign):
+    world = FakeWorld(pids=(), register_after=4)
+    world.sessions[999] = False
+    plat = world.platform()
+
+    def snapshot():
+        if world.launched_at is None:
+            return []
+        if world.now == 0:
+            return [999] if foreign else [200]
+        if world.now == 2 or (foreign and world.now < 4):
+            return []
+        return [200]
+
+    plat.list_pids = snapshot
+    result = restart_solidworks(confirm=True, platform=plat)
+    assert result["status"] == "ok" and result["new_pid"] == 200
+
+
+def test_restart_reserves_final_retry_before_deadline():
+    world = FakeWorld(pids=(), register_after=9)
+    result = restart_solidworks(confirm=True, timeout_seconds=10, platform=world.platform())
+    assert result["status"] == "ok" and 9 <= world.now < 10
+
+
+def test_restart_keeps_slow_probe_across_heartbeats(monkeypatch):
+    world = FakeWorld(pids=(), register_after=0)
+    calls, beats = [], []
+
+    def revision(self):
+        calls.append(self.pid)
+        time.sleep(2.2)
+        return "34.0"
+
+    monkeypatch.setattr(FakeSW, "RevisionNumber", revision)
+    result = restart_solidworks(confirm=True, platform=world.platform(), timeout_seconds=7,
+                                on_progress=lambda done, total, msg: beats.append(msg))
+    assert result["status"] == "ok" and calls == [200]
+    assert sum("ROT" in msg for msg in beats) >= 2

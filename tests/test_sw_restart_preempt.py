@@ -255,9 +255,13 @@ def test_document_from_other_instance_is_not_reported_as_readable(holder, world,
     assert "无法确认未存盘文档" in payload["message"]
 
 
-def test_queued_request_takes_lock_then_second_restart_does_not_kill_new_instance(holder, world):
+@pytest.mark.parametrize("cancel_on_kill", [False, True])
+def test_queued_request_takes_lock_then_second_restart_does_not_kill_new_instance(
+        holder, world, monkeypatch, cancel_on_kill):
     """排队请求在抢占后先拿到锁并冷启动：抢占方说明“被接手”，窗口内再次 restart 不杀新实例。"""
     got_lock, hold = threading.Event(), threading.Event()
+    cancelled = threading.Event()
+    monkeypatch.setattr(server._tool_context, "cancelled", cancelled, raising=False)
 
     def queued():
         holder.thread.join(5)            # 等原持锁线程退出再拿锁，模拟排队请求抢先
@@ -273,6 +277,8 @@ def test_queued_request_takes_lock_then_second_restart_does_not_kill_new_instanc
 
     def kill(pid):
         real_kill(pid)
+        if cancel_on_kill:
+            cancelled.set()
         queued_thread.start()
         assert got_lock.wait(5)
 
@@ -281,7 +287,12 @@ def test_queued_request_takes_lock_then_second_restart_does_not_kill_new_instanc
     holder.start()
     try:
         payload = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
-        assert payload["error_code"] == "SW_RESTART_HOLDER_CHANGED" and "接手" in payload["message"]
+        if cancel_on_kill:
+            assert payload["error_code"] == "SW_RESTART_CANCELLED"
+            assert world.killed == [100] and not world.launched
+            cancelled.clear()
+        else:
+            assert payload["error_code"] == "SW_RESTART_HOLDER_CHANGED" and "接手" in payload["message"]
         killed_before = list(world.killed)
         again = call(confirm=True, force=True, lock_timeout_seconds=0.05, release_wait_seconds=1)
         assert again["error_code"] == "SW_RESTART_PREEMPT_IN_PROGRESS"
