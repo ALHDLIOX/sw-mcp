@@ -218,6 +218,8 @@ def test_close_all_preserves_unsaved(monkeypatch):
 
     def save(model):
         saved.append((model, list(sw.close_names)))
+        if model is good:
+            model.GetSaveFlag = lambda: False
         return model is good
 
     result = _close_all(monkeypatch, sw, save=save)
@@ -239,3 +241,66 @@ def test_close_all_keeps_assembly_when_component_save_fails(monkeypatch):
     result = _close_all(monkeypatch, sw, save=lambda model: False)
     assert result["status"] == "partial" and not sw.close_names
     assert len(result["still_open"]) == 2
+
+
+def test_save_subassembly_dirties_previously_checked_top(monkeypatch):
+    top = FakeDoc("Top", "/top", 2)
+    sub = FakeDoc("Sub", "/sub", 2, dirty=True)
+    sw = CloseSW([top, sub])
+    saved = []
+
+    def save(model):
+        saved.append(model)
+        model.GetSaveFlag = lambda: False
+        if model is sub:
+            top.GetSaveFlag = lambda: True
+        return True
+
+    result = _close_all(monkeypatch, sw, save=save)
+    assert saved == [sub, top]
+    assert result["closed"] == "all"
+
+
+def test_save_never_clears_dirty_flag(monkeypatch):
+    sw = CloseSW([FakeDoc("Part", "/part", dirty=True)])
+    calls = []
+    result = _close_all(monkeypatch, sw, save=lambda m: calls.append(m) or True)
+    assert len(calls) == 5 and not sw.close_names
+    assert result["status"] == "partial" and result["failed"][0]["dirty"]
+
+
+def test_drawing_kept_when_hidden_part_save_fails(monkeypatch):
+    part = FakeDoc("Part", "/part", dirty=True)
+    part.Visible = False
+    sw = CloseSW([FakeDoc("Drawing", "/drawing", 3), part], unload_with={"Drawing": [part]})
+    result = _close_all(monkeypatch, sw, save=lambda m: False)
+    assert not sw.close_names and result["status"] == "partial"
+    for field in ("still_open", "failed"):
+        assert {d["title"] for d in result[field]} == {"Part", "Drawing"}
+
+
+def test_close_all_requires_enumeration():
+    with pytest.raises(AttributeError):
+        docs.close_all_documents(object())
+    sw = CloseSW([])
+    sw.GetDocuments = lambda: None
+    assert docs.close_all_documents(sw)["closed"] == "all"
+
+
+def test_close_all_readback_failure():
+    sw = CloseSW([FakeDoc("A", "/a")])
+
+    def broken():
+        raise RuntimeError("enumeration failed")
+
+    sw.CloseAllDocuments = lambda include: setattr(sw, "GetDocuments", broken)
+    with pytest.raises(RuntimeError, match="enumeration failed"):
+        docs.close_all_documents(sw)
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_duplicate_pathless_titles_are_independent(monkeypatch, dirty):
+    sw = CloseSW([FakeDoc("New", "", dirty=dirty) for _ in range(2)])
+    result = _close_all(monkeypatch, sw, save=lambda m: True)
+    assert not sw.close_names and result["status"] == "partial"
+    assert len(result["failed"]) == len(result["still_open"]) == 2
