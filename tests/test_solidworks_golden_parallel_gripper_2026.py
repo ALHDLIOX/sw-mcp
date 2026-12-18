@@ -245,7 +245,22 @@ def test_native_transform_requires_double_array_and_exact_readback():
     values=[1,0,0,0,1,0,0,0,1,0,0,-.07,1,0,0,0]
     assert list(create_math_transform(sw,values).ArrayData)==values
     sw.GetMathUtility=lambda:type('BadMath',(),{'CreateTransform':lambda _,arg:type('T',(),{'ArrayData':[0]*16})()})()
-    with pytest.raises(RuntimeError): create_math_transform(sw,values)
+    with pytest.raises(RuntimeError, match=r'index=0.*max_diff=1\.000e\+00'):
+        create_math_transform(sw,values)
+
+
+def test_native_transform_readback_tolerance_and_diagnostics():
+    """@brief #112 回读容差放宽至 1e-6，超差报错包含下标与最大偏差值。"""
+    from scripts.sw_assembly import create_math_transform
+    values=[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,-0.07,1.0,0.0,0.0,0.0]
+    def make_sw(readback):
+        math_util=type('Math',(),{'CreateTransform':lambda _,arg:type('T',(),{'ArrayData':readback})()})()
+        return type('SW',(),{'GetMathUtility':lambda _:math_util})()
+    within=list(values); within[2]+=5e-7
+    assert list(create_math_transform(make_sw(within),values).ArrayData)==within
+    exceeded=list(values); exceeded[5]+=1e-4
+    with pytest.raises(RuntimeError, match=r'index=5.*max_diff=1\.000e-04'):
+        create_math_transform(make_sw(exceeded),values)
 
 
 def test_cached_success_cannot_replace_actual_six_axis_request(tmp_path):

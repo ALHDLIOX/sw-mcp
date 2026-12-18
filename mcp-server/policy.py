@@ -48,9 +48,11 @@ _READ: frozenset[str] = frozenset({
     "solidworks_get_selection",
     "solidworks_measure_clearance",
     "solidworks_inspect_features",
+    "solidworks_list_visible_sketches_and_ref_geom",
 })
 
 _WRITE: frozenset[str] = frozenset({
+    "solidworks_set_sketch_ref_visibility",
     "solidworks_connect",
     "cadstudio_check_dfm",
     "cadstudio_check_drc",
@@ -79,6 +81,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_open_document",
     "solidworks_add_component",
     "solidworks_set_component_fixed",
+    "solidworks_rebuild_check",
     "solidworks_save_document",
     "solidworks_add_coincident_mate",
     "solidworks_add_distance_mate",
@@ -87,8 +90,10 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_export_active",
     "solidworks_create_configuration",
     "solidworks_activate_configuration",
+    "solidworks_edit_sketch_points",
     "solidworks_update_dimension",
     "solidworks_extrude_sketch",
+    "solidworks_set_material",
     "solidworks_set_custom_properties",
     "solidworks_export_assembly_bom",
     "solidworks_review_active",
@@ -118,6 +123,9 @@ _DESTRUCTIVE: frozenset[str] = frozenset({
 })
 
 _NOTES: dict[str, str] = {
+    "solidworks_rebuild_check": "默认仅在内存重建诊断，save_dirty=True 才备份并保存会话中的脏文档。",
+    "solidworks_set_sketch_ref_visibility": "修改活动文档或已加载子文档的草图和参考几何显隐，不自动保存。",
+    "solidworks_set_material": "修改零件配置材料并重建，不自动保存。",
     "solidworks_health_check": "start_solidworks=true 时会启动或连接 SolidWorks（进程确认卡死时会自动重启），需审批。",
     "solidworks_lookup_api": "默认查询官方文档并按需配置依赖；直读失败且无缓存时使用匿名 Parallel，仅发送公开 API 标识及版本；offline=true 或 auto_install=false 可禁止安装。",
     "cadstudio_check_dfm": "会将检查报告写入输出路径。",
@@ -136,6 +144,7 @@ _NOTES: dict[str, str] = {
     "solidworks_batch_export_files": "批量落盘，可能覆盖已有输出。",
     "solidworks_run_fea": "会启动本地求解器进程并写结果文件。",
     "solidworks_run_fea_convergence": "会连续启动多次求解器。",
+    "solidworks_edit_sketch_points": "移动已有草图点并重建活动文档。",
     "solidworks_delete_feature": "会删除特征树中的一个特征并重建文档。",
     "solidworks_import_step_into_active": "会改活动文档（零件加导入特征，不保存；装配体先把 STEP 存成 output_dir 下的新零件再插入），导入期间临时改系统导入选项并恢复。",
     "solidworks_replace_imported_body": "先备份零件，再原地替换其中唯一的导入实体并覆盖保存零件文件；引用旧实体面/边的配合会断，需重新配合；可选重建父装配体并对比配合（不保存）。",
@@ -150,13 +159,17 @@ _EFFECTS: dict[str, Effect] = {
 # 这些工具在执行时读取活动文档，现有审批记录无法绑定该文档身份。
 # 服务端审批模式下在可靠的文档身份快照和持锁复核实现前必须拒绝执行。
 _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
+    "solidworks_set_sketch_ref_visibility",
     "solidworks_sketch_and_extrude", "solidworks_revolve", "solidworks_fillet",
     "solidworks_chamfer", "solidworks_shell", "solidworks_pattern", "solidworks_mirror_feature",
     "solidworks_document_units", "solidworks_add_component", "solidworks_set_component_fixed",
+    "solidworks_rebuild_check",
     "solidworks_save_document", "solidworks_close_documents", "solidworks_add_coincident_mate",
     "solidworks_add_distance_mate", "solidworks_add_concentric_mate", "solidworks_set_appearance",
     "solidworks_export_active", "solidworks_create_configuration", "solidworks_activate_configuration",
+    "solidworks_edit_sketch_points",
     "solidworks_update_dimension", "solidworks_extrude_sketch", "solidworks_delete_feature",
+    "solidworks_set_material",
     "solidworks_set_custom_properties", "solidworks_export_assembly_bom",
     "solidworks_pack_and_go", "solidworks_review_active", "solidworks_create_hole_feature",
     "solidworks_add_rotary_motor", "solidworks_build_round_sweeps", "solidworks_import_step_part",
@@ -172,6 +185,8 @@ def needs_active_document_identity(tool_name: str) -> bool:
 
 
 _UNSUPPORTED_DOCUMENT_WRITES: frozenset[str] = frozenset({
+    "solidworks_rebuild_check",  # 保存范围可跨多个文档
+    "solidworks_set_sketch_ref_visibility",  # 活动文档身份无法覆盖所有子文档
     # 关闭全部文档需要绑定完整文档集合。原生子进程还需独立绑定 PID 与输入文件状态。
     "solidworks_close_documents", "solidworks_build_round_sweeps", "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",

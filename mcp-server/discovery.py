@@ -10,7 +10,10 @@ from typing import Any
 # 每组代表一个概念；同组中多个词命中只加一次分，避免格式/同义词堆叠。
 _CONCEPTS: tuple[tuple[str, ...], ...] = (
     # 建模特征
+    ("sketch points", "sketch_points", "草图点", "移动点", "轮廓坐标"),
     ("干涉检查", "检查干涉", "干涉检测", "干涉", "interference"),
+    ("外露草图", "外露参考几何", "参考平面", "参考点", "visible sketches", "ref geom", "reference geometry"),
+    ("隐藏草图", "显示草图", "隐藏参考几何", "显示参考几何", "hide sketch", "show sketch", "set sketch ref visibility"),
     ("拉伸凸台", "凸台拉伸", "草图拉伸", "草图", "拉伸", "extrude", "extrusion", "sketch"),
     ("切除", "挖孔", "cut"),
     ("圆角", "倒圆", "fillet"),
@@ -23,6 +26,7 @@ _CONCEPTS: tuple[tuple[str, ...], ...] = (
     ("孔检查", "检查孔", "孔位", "hole inspection", "inspect hole"),
     ("审视模型", "审视当前模型", "模型审视", "review active", "review the active"),
     # 查询与测量
+    ("material", "材料", "材质", "316l", "密度", "sldmat", "density"),
     ("质量属性", "质量特性", "质心", "质量", "mass properties", "centre of mass", "center of mass"),
     ("包围盒", "边界框", "外廓尺寸", "bounding box"),
     ("边线", "边缘", "edges", "list edges"),
@@ -36,6 +40,7 @@ _CONCEPTS: tuple[tuple[str, ...], ...] = (
     ("新建文档", "新建零件", "新建装配", "新建工程图", "新建", "new document", "new part", "new assembly", "new drawing"),
     ("基础零件", "圆柱", "立方体", "方块", "basic part", "cylinder"),
     ("打开文件", "打开文档", "打开", "open document", "open file"),
+    ("rebuild", "needsregen", "needsrebuild2", "重建", "未保存"),
     ("保存文件", "保存文档", "保存", "另存为", "save document", "save as", "save"),
     ("关闭文档", "关闭", "close document", "close"),
     ("打包", "pack and go", "pack"),
@@ -107,10 +112,12 @@ _WORDS = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+", re.IGNORECASE)
 # 用户说"查看/检查"时要的是读工具，"创建/导出"时要的是写工具；这条只做小幅加减，
 # 让意图与概念证据冲突时偏向用户真正想做的动作。
 _READ_INTENT = (
+    "外露", "visible sketches",
     "查看", "检查", "读取", "审视", "审查", "列出", "获取", "查询", "哪些", "有没有",
     "是否", "多少", "list", "inspect", "check", "read", "review", "show", "query", "get",
 )
 _WRITE_INTENT = (
+    "隐藏草图", "显示草图", "隐藏参考几何", "显示参考几何",
     "创建", "新建", "添加", "生成", "导出", "保存", "修改", "更新", "设置", "删除", "关闭",
     "替换", "导入", "画", "写入", "运行", "打包", "切换", "加上", "加重", "改成", "建模",
     "write", "create", "add", "generate", "export", "save", "update", "set", "delete",

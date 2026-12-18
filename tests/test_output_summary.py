@@ -53,7 +53,7 @@ def test_documents_large_default_is_compact_and_pages_cover_all():
     result = doc_result(400)
     shaped = osum.shape_documents(result)
     assert size(shaped) < LIMIT_BYTES
-    assert set(shaped["documents"][0]) == {"title", "path", "dirty", "visible"}
+    assert set(shaped["documents"][0]) == {"title", "path", "dirty", "visible", "needs_rebuild"}
     assert shaped["total"] == 400 and shaped["next_offset"] == 30
     rows = walk(lambda offset: {**(p := osum.shape_documents(result, limit=50, offset=offset)),
                                 "_rows": p["documents"]})

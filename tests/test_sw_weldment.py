@@ -5,13 +5,16 @@ import csv
 import json
 from pathlib import Path
 
-from scripts.sw_weldment import (
-    SW_END_CONDITION_MITER,
-    _body_cut_list_key,
-    _body_length_key,
-    export_cut_list_csv,
-    read_property_manager,
-)
+from offline_com import offline_com
+
+with offline_com():
+    from scripts.sw_weldment import (
+        SW_END_CONDITION_MITER,
+        _body_cut_list_key,
+        _body_length_key,
+        export_cut_list_csv,
+        read_property_manager,
+    )
 
 
 class FakePropertyManager:

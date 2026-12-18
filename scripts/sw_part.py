@@ -1107,25 +1107,32 @@ def extrude_midplane(model, sketch_name, total_depth):
     )
 
 
-def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None):
-    """
-    旋转凸台
+def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None, *, reverse=False):
+    """旋转凸台，角度以弧度计。"""
+    return _revolve_feature(model, sketch_name, angle_rad, is_cut=False, reverse=reverse)
 
-    参数:
-        sketch_name: 轮廓草图名称
-        angle_rad: 旋转角度（弧度），2*pi 表示 360 度
-        axis_sketch_name: 旋转轴草图名称（None 则需预先选择轴线）
-    """
+
+def revolve_cut(model, sketch_name, angle_rad, axis_sketch_name=None, *, reverse=False):
+    """旋转切除，角度以弧度计。"""
+    return _revolve_feature(model, sketch_name, angle_rad, is_cut=True, reverse=reverse)
+
+
+def _revolve_feature(model, sketch_name, angle_rad, *, is_cut, reverse):
     _ensure_sketch_selected(model, sketch_name)
-    return model.FeatureManager.FeatureRevolve2(
+    feature = model.FeatureManager.FeatureRevolve2(
         True, True, False,
-        False, False, False,
+        bool(is_cut), bool(reverse), False,
         0, 0,
         angle_rad, 0,
         False, False,
         0.0, 0.0,
         0, 0, 0, True, True, True
     )
+    if feature is None:
+        operation = "cut" if is_cut else "boss"
+        raise RuntimeError(f"Revolve {operation} failed. Check the closed profile and revolve axis.")
+    preview_checkpoint(model)
+    return feature
 
 
 def fillet(model, radius, edges=None):

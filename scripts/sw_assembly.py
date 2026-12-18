@@ -195,7 +195,13 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None, 
                         z,
                     )
                     if component is None:
-                        errors.append("AddComponent 重试: 返回 None")
+                        errors.append("AddComponent5 重试: 返回 None")
+                        try:
+                            component = _add_component4(asm_model, component_path, config_name, x, y, z)
+                            if component is None:
+                                errors.append("AddComponent4 重试: 返回 None")
+                        except Exception as exc:
+                            errors.append(f"AddComponent4 重试: {exc}")
                 else:
                     errors.append("切回装配体: 回读活动文档不是原装配体")
             except Exception as exc:
@@ -657,6 +663,10 @@ def inspect_component_dofs(component):
     return result
 
 
+# 回读容差与 sw_component_state.py 的 ROTATION_TOL(1e-6) / TRANSLATION_TOL_MM(1e-3, 即 1e-6 m) 对齐
+MATH_TRANSFORM_READBACK_TOL = 1e-6
+
+
 def create_math_transform(sw, values):
     """@brief 用原厂 MathUtility 与 SAFEARRAY(double) 创建变换，并回读所有 16 项。
 
@@ -675,8 +685,16 @@ def create_math_transform(sw, values):
     if transform is None:
         raise RuntimeError("MathUtility.CreateTransform 返回空")
     actual = list(get_com_member(transform, "ArrayData"))
-    if len(actual) != 16 or any(abs(a-b) > 1e-10 for a,b in zip(actual,values)):
-        raise RuntimeError("MathTransform 回读与请求不一致")
+    if len(actual) != 16:
+        raise RuntimeError(f"MathTransform 回读与请求不一致: len={len(actual)}")
+    max_index, max_diff = max(
+        ((i, abs(float(a) - b)) for i, (a, b) in enumerate(zip(actual, values))),
+        key=lambda item: float("inf") if math.isnan(item[1]) else item[1],
+    )
+    if not math.isfinite(max_diff) or max_diff > MATH_TRANSFORM_READBACK_TOL:
+        raise RuntimeError(
+            f"MathTransform 回读与请求不一致: index={max_index}, max_diff={max_diff:.3e}"
+        )
     return transform
 
 

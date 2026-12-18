@@ -61,6 +61,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from scripts import sw_component_state  # noqa: E402
+from scripts import sw_visibility  # noqa: E402
 from scripts import sw_selection  # noqa: E402
 from scripts import sw_clearance  # noqa: E402
 from scripts import sw_import_step  # noqa: E402
@@ -138,6 +139,7 @@ def _load_automation_modules_locked() -> None:
     drawing_review = importlib.import_module("scripts.sw_drawing_review")
     drawing_spec = importlib.import_module("scripts.drawing_spec")
     edge_select = importlib.import_module("scripts.sw_edge_select")
+    material = importlib.import_module("scripts.sw_material")
     measure = importlib.import_module("scripts.sw_measure")
     design_spec = importlib.import_module("scripts.design_spec")
     build_spec = importlib.import_module("scripts.build_from_spec")
@@ -163,6 +165,7 @@ def _load_automation_modules_locked() -> None:
         "extrude_cut_midplane": part.extrude_cut_midplane,
         "extrude_midplane": part.extrude_midplane,
         "revolve_boss": part.revolve_boss,
+        "revolve_cut": part.revolve_cut,
         "fillet": part.fillet,
         "chamfer": part.chamfer,
         "shell": part.shell,
@@ -186,6 +189,7 @@ def _load_automation_modules_locked() -> None:
         "select_edges": edge_select.select_edges,
         "describe_convexity": edge_select.describe_convexity,
         "list_model_edges": edge_select.list_model_edges,
+        "set_material": material.set_material,
         "collect_mass_properties": measure.collect_mass_properties,
         "collect_bounding_box": measure.collect_bounding_box,
         "read_volume_mm3": measure.read_volume_mm3,
@@ -209,6 +213,7 @@ def _load_automation_modules_locked() -> None:
         "update_dimension_mm": document_data.update_dimension_mm,
         "list_dimensions": edit.list_dimensions,
         "list_feature_dimensions": edit.list_feature_dimensions,
+        "edit_sketch_points": edit.edit_sketch_points,
         "delete_feature": edit.delete_feature,
         "count_top_level_documents": connect.count_top_level_documents,
         "top_level_documents": connect.top_level_documents,
@@ -955,7 +960,13 @@ class SolidWorksExtrudeSketchInput(BaseInput):
 
 
 class SolidWorksRevolveInput(BaseInput):
-    """Input for a revolve boss from a sketch profile."""
+    """Revolve a profile. Ineffective cuts fail by default, bosses only warn."""
+
+    cut: bool = Field(False, description="Remove material instead of creating a boss.")
+    reverse_direction: bool = Field(False, description="Reverse the direction of revolution.")
+    fail_on_no_volume_change: Optional[bool] = Field(
+        None, description="Roll back ineffective features. Defaults to true for cuts and false for bosses."
+    )
 
     sketch_name: str = Field(..., min_length=1, description="Profile sketch name.")
     angle_deg: float = Field(default=360.0, gt=0.0, le=360.0, description="Revolve angle, degrees.")
@@ -1204,6 +1215,17 @@ class SolidWorksActivateDocumentInput(BaseInput):
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
+class SolidWorksRebuildCheckInput(BaseInput):
+    """Rebuild in memory and optionally save dirty documents."""
+
+    save_dirty: bool = Field(False, description="Back up and save matching dirty session documents including prior edits.")
+    backup_dir: Optional[str] = Field(None, description="Defaults to _rebuild_backup_<timestamp> beside the active file.")
+    check_geometry: bool = Field(True, description="Compare active part volume and bounds or assembly transforms and candidate part shapes. Protection covers this rebuild only.")
+    allow_save_on_geometry_change: bool = False
+    only_paths: Optional[list[str]] = Field(None, description="Exact paths allowed to save. Empty list saves nothing.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+
 class SolidWorksSaveDocumentInput(BaseInput):
     """Input for saving the active document."""
 
@@ -1355,11 +1377,11 @@ class SolidWorksClearancePose(BaseModel):
 class SolidWorksMeasureClearanceInput(BaseInput):
     """Input for the shortest distance between two groups of assembly components."""
 
-    group_a: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names (as in list_components), group A.")
-    group_b: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names, group B. Must not share components with group A.")
+    group_a: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names (as in list_components), group A; subassemblies expand to unsuppressed parts.")
+    group_b: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names, group B. Must not share components with group A; subassemblies expand to unsuppressed parts.")
     bodies_a: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: only measure group A bodies with these names (default all solid bodies).")
     bodies_b: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: same for group B.")
-    pose_component: Optional[str] = Field(default=None, max_length=512, description="With poses: the TOP-LEVEL component (one of group_a) to move. Nested sub-assembly components are rejected.")
+    pose_component: Optional[str] = Field(default=None, max_length=512, description="With poses: the TOP-LEVEL component (a group_a component or a group_b subassembly) to move. Nested sub-assembly components are rejected.")
     poses: Optional[list[SolidWorksClearancePose]] = Field(
         default=None, min_length=1, max_length=500,
         description="Optional batch: set pose_component to each pose in turn and measure. The original transform is restored afterwards (read back). The document is never saved but may be marked modified.")
@@ -1424,6 +1446,20 @@ class SolidWorksExportInput(BaseInput):
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
+class SketchPointMove(BaseInput):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+    source: list[float] = Field(alias="from", min_length=2, max_length=3)
+    to: list[float] = Field(min_length=2, max_length=3)
+
+
+class SolidWorksEditSketchPointsInput(BaseInput):
+    feature: str = Field(min_length=1, description="Existing 2D or 3D sketch feature name.")
+    moves: list[SketchPointMove] = Field(min_length=1, description="Sketch coordinates in mm, omitted Z defaults to zero.")
+    tolerance_mm: float = Field(default=0.05, gt=0, strict=True, allow_inf_nan=False,
+                                description="Start point matching only. Rebuild verification uses 0.001 mm.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+
 class SolidWorksDimensionUpdateInput(BaseInput):
     """Input for updating a named model dimension in millimeters."""
 
@@ -1463,6 +1499,8 @@ class SolidWorksDeleteFeatureInput(BaseInput):
         description="Optional component name or path inside the active assembly.",
     )
     allow_sketch: bool = Field(default=True, description="Allow deleting a sketch feature (default true).")
+    delete_absorbed: bool = Field(default=True, description="Delete absorbed sketches. Set false to reuse them.")
+    delete_children: bool = Field(default=False, description="Also delete dependent child features.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -1500,6 +1538,15 @@ class SolidWorksConfigurationActivateInput(BaseInput):
     rebuild: bool = Field(default=True)
     save: bool = Field(default=False)
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SolidWorksMaterialInput(BaseInput):
+    """Input for assigning a part material."""
+
+    material: str = Field(..., min_length=1)
+    database: str = Field(default="SOLIDWORKS Materials", min_length=1)
+    configuration: str = ""
+    response_format: ResponseFormat = ResponseFormat.JSON
 
 
 class SolidWorksCustomPropertiesInput(BaseInput):
@@ -1996,6 +2043,10 @@ def _safe_volume_mm3(model):
         return None
 
 
+def _volume_threshold_mm3(before):
+    return max(1e-3, 1e-9 * before)
+
+
 def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_change):
     """凸台建好后核对体积是否增加（issue #52）。
 
@@ -2007,7 +2058,7 @@ def _boss_volume_check(model, volume_before, theory_mm3, feature, fail_on_no_cha
     if volume_before is None or after is None:
         return {"volume_check": "unavailable"}, None
     delta = after - volume_before
-    threshold = 0.01 * theory_mm3 if theory_mm3 else max(1e-3, 1e-9 * volume_before)
+    threshold = 0.01 * theory_mm3 if theory_mm3 else _volume_threshold_mm3(volume_before)
     fields = {"volume_check": "ok", "volume_delta_mm3": round(delta, 6)}
     if theory_mm3:
         fields["expected_volume_mm3"] = round(theory_mm3, 6)
@@ -2840,8 +2891,10 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
         from scripts.sw_restart import restart_solidworks
 
         _lock_state["operation"] = f"solidworks_restart（重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+        cancelled = getattr(_tool_context, "cancelled", None)
         result = restart_solidworks(confirm=params.confirm, force=params.force, reason="solidworks_restart 调用",
-                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform())
+                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+                                    on_progress=_report_progress, is_cancelled=cancelled.is_set if cancelled else None)
         if result.get("restarted"):
             _forget_restarted_instance()
         return result
@@ -2949,13 +3002,21 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
         return None
     window = float((params.start_timeout_seconds or 120) + 30 + params.release_wait_seconds)
 
+    def protect_new_instance(pid):
+        _preempt_state.update({"until": time.monotonic() + window, "pids": [pid]})
+
     def after_kill(killed):
-        if killed:
-            _preempt_state.update({"until": time.monotonic() + window, "pids": list(killed)})
-        if _acquire_sw_lock(params.release_wait_seconds):
-            held["value"] = True
-            _lock_state["operation"] = f"solidworks_restart（抢占后重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
-            return None
+        deadline = time.monotonic() + params.release_wait_seconds
+        while True:
+            if cancelled and cancelled.is_set():
+                return {"error_code": "SW_RESTART_CANCELLED", "message": "抢占已取消，未启动新实例。"}
+            remaining = max(0.0, deadline - time.monotonic())
+            if _acquire_sw_lock(min(0.25, remaining)):
+                held["value"] = True
+                _lock_state["operation"] = f"solidworks_restart（抢占后重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+                return None
+            if time.monotonic() >= deadline:
+                break
         now_holder = dict(_lock_state)
         if now_holder.get("acquired_at") != holder.get("acquired_at"):
             return {"error_code": "SW_RESTART_HOLDER_CHANGED",
@@ -2973,11 +3034,13 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
     pid = getattr(connect_module, "last_connected_pid", None)
     rebuild_dirty = holder.get("review_clean_paths") if holder.get("tool") == "solidworks_review_active" else None
     try:
+        cancelled = getattr(_tool_context, "cancelled", None)
         result = restart_solidworks(
             confirm=params.confirm, force=True, reason="solidworks_restart 抢占（锁被占用）",
             timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+            on_progress=_report_progress, is_cancelled=cancelled.is_set if cancelled else None,
             only_pids=[pid] if pid else None, preempt=True, rebuild_dirty_paths=rebuild_dirty, before_kill=before_kill,
-            after_kill=after_kill)
+            on_kill_requested=protect_new_instance, after_kill=after_kill)
         result.setdefault("holder", holder)
         if result.get("restarted"):
             _forget_restarted_instance()
@@ -3762,28 +3825,51 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
-    """Revolve a sketch profile about an axis to create a solid of revolution."""
+    """Revolve a profile to add or remove material and check the signed volume change."""
 
     def op():
-        sw, model = _active_part_required()
-        feature = revolve_boss(model, params.sketch_name, math.radians(params.angle_deg),
-                               params.axis_sketch_name)
-        if feature is None:
-            return {
-                "status": "error",
-                "feature_created": False,
-                "suggestion": (
-                    "Revolve failed. The profile must be closed and must not cross the revolve axis; "
-                    "provide axis_sketch_name or pre-select a centerline/edge."
-                ),
-            }
-        return {
+        _, model = _active_part_required()
+        before = _safe_volume_mm3(model)
+        create = revolve_cut if params.cut else revolve_boss
+        feature = create(model, params.sketch_name, math.radians(params.angle_deg),
+                         params.axis_sketch_name, reverse=params.reverse_direction)
+        after = _safe_volume_mm3(model)
+        delta = None if before is None or after is None else after - before
+        result = {
             "status": "ok",
+            "operation": "cut" if params.cut else "boss",
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
             "angle_deg": params.angle_deg,
+            "volume_before_mm3": before,
+            "volume_after_mm3": after,
+            "volume_delta_mm3": delta,
+            "volume_check": "unavailable" if delta is None else "ok",
             "document": _model_summary(model),
         }
+        if delta is None or (-delta if params.cut else delta) >= _volume_threshold_mm3(before):
+            return result
+
+        hint = ("旋转切除未有效减少体积，检查草图绕轴旋转后是否与实体相交，或旋转方向是否反了。"
+                if params.cut else "旋转凸台未有效增加体积，检查轮廓是否完全落在已有材料中。")
+        message = f"{hint} volume_before_mm3={before}, volume_after_mm3={after}, volume_delta_mm3={delta}"
+        strict = params.fail_on_no_volume_change
+        if strict is None:
+            strict = params.cut
+        if not strict:
+            return {**result, "status": "warning", "volume_check": "no_change", "warning": message}
+
+        # Select only the returned feature. Zero excludes absorbed sketches and children.
+        try:
+            model.ClearSelection2(True)
+            try:
+                deleted = feature.Select2(False, 0) and model.Extension.DeleteSelection2(0)
+            finally:
+                model.ClearSelection2(True)
+        except Exception as exc:
+            raise RuntimeError(f"{message} 回滚失败，{result['feature_name']}: {exc}") from exc
+        rollback = "已回滚，保留草图" if deleted else "回滚失败，请检查特征树"
+        raise RuntimeError(f"{message} {result['feature_name']} {rollback}")
 
     return _run_locked(op, params.response_format)
 
@@ -4019,7 +4105,11 @@ def solidworks_bounding_box(params: SolidWorksBoundingBoxInput = SolidWorksBound
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_interference_check(params: SolidWorksInterferenceInput = SolidWorksInterferenceInput()) -> str:
-    """Run interference detection on the active assembly and report each interference volume.
+    """Run interference detection on the active assembly and report volumes and assembly-space bounds.
+
+    Each item includes bounds_mm (min, max, size, center) or null. bounds_source identifies
+    the interference body, an approximate component box intersection, or unavailable data.
+    Check marked_dirty and dirty_warning before closing. This tool never saves the assembly.
 
     Always requires human review: zero interferences does not prove the assembly is correct
     (suppressed components are skipped), and non-zero interferences are not always defects
@@ -4199,7 +4289,7 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
     },
 )
 def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
-    """Open a SolidWorks document by absolute path and make it the active document. reused=true means it was already open; fails if it cannot be activated."""
+    """Open a SolidWorks document by absolute path and make it the active document. Returns load_warnings and needs_rebuild, plus session pending documents for assemblies. reused=true means it was already open; fails if it cannot be activated."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
@@ -4212,7 +4302,12 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
             raise_on_error=True,
             state=state,
         )
-        return {"status": "ok", "document": _model_summary(model), **state}
+        document = _model_summary(model)
+        if document["type"] == 2:
+            pending = [_model_summary(doc) for doc in sw_documents.read_open_documents(sw)
+                       if sw_documents.read_needs_rebuild(doc)]
+            state.update(needs_rebuild_count=len(pending), needs_rebuild_documents=pending)
+        return {"status": "ok", "document": document, **state}
 
     return _run_locked(op, params.response_format)
 
@@ -4223,7 +4318,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_list_documents(params: SolidWorksListDocumentsInput = SolidWorksListDocumentsInput()) -> str:
-    """List open documents (title, path, unsaved flag, visible). With more than a few documents the default is a compact paged list (limit/offset/name_filter); detail=true adds type, read-only, active and top_level. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
+    """List open documents (title, path, unsaved flag, needs_rebuild, visible). With more than a few documents the default is a compact paged list (limit/offset/name_filter); detail=true adds type, read-only, active and top_level. top_level=false means the document is a component of some open assembly (it may still have its own window)."""
 
     def op():
         sw, _ = connect_solidworks(wait_seconds=1)
@@ -4387,7 +4482,7 @@ def solidworks_get_selection(params: SolidWorksGetSelectionInput = SolidWorksGet
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_measure_clearance(params: SolidWorksMeasureClearanceInput) -> str:
-    """Shortest distance (mm) and closest points (assembly coords, mm) between two groups of components, plus which pair it falls between. Optional poses temporarily move one top-level group_a component through a batch of transforms, then restore it (read back); nothing is saved."""
+    """Shortest distance (mm) and closest points (assembly coords, mm) between two groups of components, plus which pair it falls between. Optional poses temporarily move a top-level group_a component or group_b subassembly through a batch of transforms, then restore it (read back); nothing is saved."""
 
     def op():
         sw, asm = _component_state_target(params)
@@ -4465,6 +4560,23 @@ def solidworks_import_step_into_active(params: SolidWorksImportStepIntoActiveInp
 
 
 @mcp.tool(
+    name="solidworks_rebuild_check",
+    title="Rebuild and Check SolidWorks Documents",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_rebuild_check(params: SolidWorksRebuildCheckInput = SolidWorksRebuildCheckInput()) -> str:
+    """Run EditRebuild3 and compare dirty flags, NeedsRebuild2 and geometry after NeedsRegen. Only save_dirty=true backs up and saves matching dirty documents bottom-up across the session."""
+
+    def op():
+        from scripts.sw_rebuild import rebuild_check
+
+        sw, model = _active_model_required()
+        return rebuild_check(sw, model, **params.model_dump(exclude={"response_format"}))
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
     name="solidworks_save_document",
     title="Save Active SolidWorks Document",
     annotations={
@@ -4534,13 +4646,14 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
                 return {"status": "error", "error_type": "CloseTargetError", "message": str(exc)}
             result["save_changes"] = params.save_changes
             return result
-        sw, model = _active_model_required()
         if params.close_all:
-            sw.CloseAllDocuments(bool(params.save_changes))
-            # 文档已关闭，其 ISketch 引用必须立即释放；否则常驻进程会一直持有
-            # 已关闭文档的 COM 对象，导致 SolidWorks 侧无法释放文档。
-            clear_sketch_selection_cache()
-            return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
+            sw, _ = connect_solidworks(wait_seconds=1)
+            try:
+                return sw_documents.close_all_documents(
+                    sw, save_changes=params.save_changes, save_doc=_save_before_close)
+            finally:
+                clear_sketch_selection_cache()
+        sw, model = _active_model_required()
         title = get_com_member(model, "GetTitle")
         saved = False
         # 和按路径关闭同一套判定：装配体没改、只有它的组件改了也要先存，否则 CloseDoc 会丢掉组件修改
@@ -4822,6 +4935,25 @@ def solidworks_activate_configuration(params: SolidWorksConfigurationActivateInp
 
 
 @mcp.tool(
+    name="solidworks_edit_sketch_points",
+    title="Move Existing SolidWorks Sketch Points",
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_edit_sketch_points(params: SolidWorksEditSketchPointsInput) -> str:
+    """Move existing sketch points in mm, rebuild and verify. Check for partial edits before retrying."""
+
+    def op():
+        _sw, model, scope = _active_edit_model(None)
+        result = edit_sketch_points(model, params.feature, [m.model_dump(by_alias=True) for m in params.moves],
+                                    tolerance_mm=params.tolerance_mm)
+        result["scope"] = scope
+        result["document"] = _model_summary(model)
+        return result
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
     name="solidworks_update_dimension",
     title="Update Named SolidWorks Dimension",
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -4873,18 +5005,40 @@ def solidworks_list_dimensions(params: SolidWorksDimensionListInput) -> str:
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_delete_feature(params: SolidWorksDeleteFeatureInput) -> str:
-    """Delete a single feature and rebuild; use this to repair a wrong feature instead of rebuilding the model."""
+    """Delete a feature and its absorbed sketches by default. Set delete_absorbed=false to retain sketches."""
 
     def op():
         _sw, model, scope = _active_edit_model(params.component)
-        result = delete_feature(model, params.feature_name, allow_sketch=params.allow_sketch)
+        result = delete_feature(
+            model, params.feature_name, allow_sketch=params.allow_sketch,
+            delete_absorbed=params.delete_absorbed, delete_children=params.delete_children,
+        )
         result["scope"] = scope
         result["component"] = params.component or None
         result["document"] = _model_summary(model)
         result["next_step"] = (
-            "Recreate the feature from the retained sketch with solidworks_extrude_sketch, "
-            "or draw a corrected sketch; other features and mates are preserved."
+            result.get("error") or
+            ("Reuse the retained sketch or draw a corrected sketch." if result["sketch_kept"]
+             else "Review deleted_features and deleted_sketches before recreating the feature.")
         )
+        return result
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_set_material",
+    title="Set SolidWorks Part Material",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_set_material(params: SolidWorksMaterialInput) -> str:
+    """Assign and verify a part material from a database name or .sldmat path. Return density and mass."""
+
+    def op():
+        sw, model = _active_model_required()
+        result = set_material(sw, model, params.material, params.database, params.configuration)
+        result["status"] = "warn" if result.get("errors") else "ok"
+        result["document"] = _model_summary(model)
         return result
 
     return _run_locked(op, params.response_format)
@@ -5495,7 +5649,7 @@ class SolidWorksInspectFeaturesInput(BaseInput):
         description="Full path (or unique file name) of an already-open part or assembly; omitted = active document (never opens or activates).")
     include: list[Literal["features", "sketches", "dependencies"]] = Field(
         default_factory=lambda: ["features"], min_length=1, max_length=3,
-        description="What to read: features (tree order, type, suppressed, parents/children), sketches (plane or face, segment count, fully defined), dependencies (referenced files, missing ones flagged).")
+        description="What to read: features (tree order, type, suppressed, visible, parents/children), sketches (plane or face, segment count, fully defined), dependencies (referenced files, missing ones flagged).")
     max_features: int = Field(
         default=500, ge=1, le=5000,
         description="Max top-level features scanned (also bounds sketches); beyond it truncated=true. Assembly components are not expanded.")
@@ -5521,13 +5675,63 @@ def _inspect_features_target(params):
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_inspect_features(params: SolidWorksInspectFeaturesInput = SolidWorksInspectFeaturesInput()) -> str:
-    """Read-only: feature tree (name/type/suppressed/parents/children), sketches (plane or face with source, segments, fully defined) and file dependencies (missing flagged) of a part or assembly; top-level features only (no sub-features such as mates under a mate group); never opens, activates, edits or saves."""
+    """Read-only: feature tree (name/type/suppressed/visible/parents/children), sketches (plane or face with source, segments, fully defined) and file dependencies (missing flagged) of a part or assembly; top-level features only (no sub-features such as mates under a mate group); never opens, activates, edits or saves."""
 
     def op():
         sw, model = _inspect_features_target(params)
         result = sw_feature_tree.inspect_features(
             sw, model, list(dict.fromkeys(params.include)), params.max_features, params.traverse_dependencies)
         return {"status": "ok", **result, "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+class VisibilityScope(BaseInput):
+    types: Optional[list[str]] = Field(None, description="Allowed feature types: " + ", ".join(sw_visibility.TYPES))
+    recursive: bool = Field(True, description="Include loaded nested components in listing or hide_all.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+
+class VisibilityTarget(BaseInput):
+    feature_name: str = Field(min_length=1)
+    document_path: Optional[str] = Field(None, min_length=1, description="Full component path. Omit for active document.")
+
+
+class SetVisibilityInput(VisibilityScope):
+    hide_all: bool = Field(False, description="Hide all shown features matching types. Incompatible with targets and visible=true.")
+    targets: Optional[list[VisibilityTarget]] = Field(None, min_length=1)
+    visible: bool = Field(False, description="Show named targets when true, hide when false.")
+
+
+@mcp.tool(
+    name="solidworks_list_visible_sketches_and_ref_geom",
+    title="List Visible Sketches and Reference Geometry",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_list_visible_sketches_and_ref_geom(params: VisibilityScope = VisibilityScope()) -> str:
+    """List visible sketches and reference geometry in the active part or assembly, grouping instances by document path."""
+
+    def op():
+        sw, active = _active_model_required()
+        model = sw_feature_tree.resolve_target(sw, active, None)
+        return {"status": "ok", **sw_visibility.list_visible(model, params.types, params.recursive)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_set_sketch_ref_visibility",
+    title="Set Sketch and Reference Geometry Visibility",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def solidworks_set_sketch_ref_visibility(params: SetVisibilityInput) -> str:
+    """Hide or show sketches and reference geometry by targets, or hide_all (optional types). Verify changes without saving."""
+
+    def op():
+        sw, active = _active_model_required()
+        model = sw_feature_tree.resolve_target(sw, active, None)
+        result = sw_visibility.set_visibility(model, **params.model_dump(exclude={"response_format"}))
+        return {"status": "partial" if result["failed"] else "ok", **result}
 
     return _run_locked(op, params.response_format)
 

@@ -9,10 +9,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 try:
-    from .sw_connect import get_com_member, save_document
+    from .sw_connect import get_com_member, read_property_outputs, save_document
     from .sw_preflight import import_com_dependencies
 except ImportError:
-    from sw_connect import get_com_member, save_document
+    from sw_connect import get_com_member, read_property_outputs, save_document
     from sw_preflight import import_com_dependencies
 
 
@@ -306,20 +306,17 @@ def _property_manager(model, configuration_name: str = ""):
 def read_custom_property(model, name: str, *, configuration_name: str = "") -> dict[str, Any]:
     """读取一个文件级或配置级自定义属性。"""
     manager = _property_manager(model, configuration_name)
-    raw_value = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BSTR, "")
-    resolved_value = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BSTR, "")
-    was_resolved = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False)
-    is_linked = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False)
-    status = int(manager.Get6(name, False, raw_value, resolved_value, was_resolved, is_linked))
+    status, raw_value, resolved_value, was_resolved, is_linked = read_property_outputs(manager, name, VARIANT)
+    status = int(status)
     return {
         "name": name,
         "configuration": configuration_name,
         "status": status,
         "exists": status != 1,
-        "raw": str(raw_value.value or ""),
-        "resolved": str(resolved_value.value or ""),
-        "was_resolved": bool(was_resolved.value),
-        "is_linked": bool(is_linked.value),
+        "raw": str(raw_value or ""),
+        "resolved": str(resolved_value or ""),
+        "was_resolved": bool(was_resolved),
+        "is_linked": bool(is_linked),
     }
 
 

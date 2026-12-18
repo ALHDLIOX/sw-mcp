@@ -158,7 +158,8 @@ class ComProbe:
     # ------------------------------------------------------------ 调用方
 
     def run(self, prog_id: str, fn: Callable[[Any], Any] | None, timeout: float,
-            get_active_object: Callable[[str], Any] | None = None) -> ProbeResult:
+            get_active_object: Callable[[str], Any] | None = None, *,
+            wait_for: Callable[[threading.Event, float], None] | None = None) -> ProbeResult:
         """@brief 在探活线程里取实例并执行 ``fn(sw)``（默认读 RevisionNumber），最多等 ``timeout`` 秒。
 
         上一次探活仍卡在 COM 调用里时：它已持续满 ``timeout`` 秒就只再等一小段宽限（``STUCK_GRACE_SECONDS``），
@@ -166,6 +167,8 @@ class ComProbe:
         """
         if timeout <= 0:
             return ProbeResult("disabled")
+        # 调用方可分段等待同一个事件，发送心跳或取消，不重复提交 COM 调用。
+        wait = wait_for or threading.Event.wait
         started = self._clock()
         deadline = started + timeout
         factory = get_active_object or _default_get_active_object
@@ -180,12 +183,12 @@ class ComProbe:
                     break
             stuck = self._clock() - current.started
             if stuck >= timeout:
-                current.done.wait(min(self._grace, timeout))
+                wait(current.done, min(self._grace, timeout))
             else:
-                current.done.wait(min(deadline - self._clock(), timeout - stuck))
+                wait(current.done, min(deadline - self._clock(), timeout - stuck))
             if not current.done.is_set():
                 return ProbeResult("timeout", stuck_seconds=self._clock() - current.started)
-        request.done.wait(max(0.0, deadline - self._clock()))
+        wait(request.done, max(0.0, deadline - self._clock()))
         if not request.done.is_set():
             return ProbeResult("timeout", stuck_seconds=self._clock() - request.started)
         return ProbeResult(request.status, value=request.value, error=request.error)

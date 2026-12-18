@@ -80,18 +80,28 @@ def normalize_path(path: Any) -> str:
 
 # ---- 可注入的 COM 小函数（真机待验证） -------------------------------------
 
-def read_open_documents(sw) -> List[Any]:
+def read_open_documents(sw, *, strict=False) -> List[Any]:
     """返回已打开文档对象列表。
 
     真机待验证：``GetDocuments`` 在 dynamic.Dispatch 下是属性还是方法
     （get_com_member 两种都兼容），无文档时可能返回 None。
     """
-    return list(get_com_member(sw, "GetDocuments", None) or ())
+    documents = get_com_member(sw, "GetDocuments", _UNSET if strict else None)
+    return [] if documents is None else list(documents)
 
 
 def read_active_document(sw) -> Optional[Any]:
     """返回当前活动文档，没有则 None。真机待验证：``ActiveDoc`` 属性/方法形态。"""
     return get_com_member(sw, "ActiveDoc", default=None)
+
+
+def read_needs_rebuild(model) -> Optional[bool]:
+    """NeedsRebuild2 不可用时保留未知状态。"""
+    try:
+        value = get_com_member(get_com_member(model, "Extension"), "NeedsRebuild2")
+        return bool(value) if isinstance(value, int) else None
+    except Exception:
+        return None
 
 
 def read_save_flag(model) -> bool:
@@ -109,7 +119,8 @@ def read_visible(model) -> bool:
 
 def read_read_only(model) -> bool:
     """文档是否只读。真机待验证：``IsOpenedReadOnly`` 的属性/方法形态。"""
-    return bool(get_com_member(model, "IsOpenedReadOnly", False))
+    return bool(get_com_member(model, "IsOpenedReadOnly", False) or
+                get_com_member(model, "GetReadOnlyState", False))
 
 
 def read_component_paths(model) -> Optional[set]:
@@ -162,6 +173,7 @@ def _describe(model) -> Dict[str, Any]:
         "path": path,
         "type": get_com_member(model, "GetType"),
         "dirty": read_save_flag(model),
+        "needs_rebuild": read_needs_rebuild(model),
         "read_only": read_read_only(model),
     }
 
@@ -194,7 +206,8 @@ def list_documents(sw, *, documents: Callable = read_open_documents,
         else:
             info["active"] = False
         items.append(info)
-    return {"documents": items, "active_path": active_path if active_model is not None else None}
+    return {"documents": items, "needs_rebuild_count": sum(d["needs_rebuild"] is True for d in items),
+            "active_path": active_path if active_model is not None else None}
 
 
 def activate_document(sw, path: str, *, open_if_needed: bool = False,
@@ -674,3 +687,124 @@ def close_pathless_documents(sw, titles: List[str], *, documents: Callable = rea
     if failed:
         result["failed"] = failed
     return result
+
+
+def _save_dirty_documents(sw, models, save_doc):
+    """保存子装配体可能再次弄脏先前检查过的总装，每轮重新枚举。"""
+    failures = {}
+    for _ in range(5):
+        pending = [m for m in models if read_save_flag(m) and get_com_member(m, "GetPathName")
+                   and _doc_key(m) not in failures]
+        if not pending:
+            break
+        for model in sorted(pending, key=lambda m: get_com_member(m, "GetType")):
+            if not read_save_flag(model):
+                continue
+            key = _doc_key(model)
+            info = _describe(model)
+            try:
+                if save_doc and save_doc(model):
+                    continue
+                reason = "保存失败"
+            except Exception as exc:
+                reason = f"保存失败: {exc}"
+            failures[key] = {**info, "reason": reason}
+        models = read_open_documents(sw, strict=True)
+    return models, failures
+
+
+def _indexed_documents(models):
+    """无路径同名文档按出现次数区分，保留意外卸载前记录的每项失败。"""
+    counts = {}
+    for model in models:
+        key = _doc_key(model)
+        if not get_com_member(model, "GetPathName"):
+            counts[key] = counts.get(key, 0) + 1
+            key = (key, counts[key])
+        yield key, model
+
+
+def _check_close_safety(models, failures):
+    """即使关闭普通零件也可能卸载隐藏文档。只有确认可见才允许继续。"""
+    safe = True
+    for key, model in _indexed_documents(models):
+        if key not in failures:
+            if not read_save_flag(model):
+                continue
+            info = _describe(model)
+            reason = "保存后仍有未保存修改" if info["path"] else "无路径，无法原位保存"
+            failures[key] = {**info, "reason": reason}
+        try:
+            if not get_com_member(model, "Visible", None):
+                safe = False
+        except Exception:
+            safe = False
+    return safe
+
+
+def close_all_documents(sw, *, save_changes=False, save_doc=None):
+    """严格回读，枚举失败时让异常传到工具层，不能推断文档已全部关闭。"""
+    from scripts.sw_step_bodies import title_close_is_safe  # 避免循环导入
+
+    models = read_open_documents(sw, strict=True)
+    failures = {}
+    errors = {}
+    if save_changes:
+        models, failures = _save_dirty_documents(sw, models, save_doc)
+    elif models:
+        # IncludeUnsaved=True 表示连同未保存修改一起丢弃。
+        try:
+            sw.CloseAllDocuments(True)
+        except Exception as exc:
+            errors["bulk"] = str(exc)
+        models = read_open_documents(sw, strict=True)
+
+    for _ in range(3):
+        targets = []
+        for key, model in _indexed_documents(models):
+            name = get_com_member(model, "GetPathName") or get_com_member(model, "GetTitle")
+            if name:
+                targets.append((get_com_member(model, "GetType") != 2, not read_visible(model), name, key))
+        attempted = False
+        for _, _, name, key in sorted(targets, key=lambda target: target[:3]):
+            if save_changes and not _check_close_safety(models, failures):
+                errors["bulk"] = "未保存文档隐藏或可见性未知，已停止关闭"
+                break
+            model = dict(_indexed_documents(models)).get(key)
+            if model is None or key in failures:
+                continue
+            if failures and get_com_member(model, "GetType") in (2, 3):
+                errors[key] = "可能卸载未保存的模型"
+                continue
+            if not get_com_member(model, "GetPathName") and not title_close_is_safe(sw, name, ""):
+                errors[key] = "标题不唯一，无法安全关闭"
+                continue
+            attempted = True
+            try:
+                close_by_name(sw, name)
+            except Exception as exc:
+                errors[key] = str(exc)
+            # 前一次关闭可能卸载或弄脏队列中其他文档。
+            models = read_open_documents(sw, strict=True)
+        if not attempted or (save_changes and "bulk" in errors):
+            break
+
+    still_open = []
+    failed = []
+    for key, model in _indexed_documents(read_open_documents(sw, strict=True)):
+        info = _describe(model)
+        still_open.append(info)
+        failure = failures.pop(key, None)
+        if failure:
+            reason = failure["reason"]
+        elif save_changes and info["dirty"]:
+            reason = "保存后仍有未保存修改" if info["path"] else "无路径，无法原位保存"
+        else:
+            reason = errors.get(key) or errors.get("bulk") or "关闭后仍打开"
+        # 无路径文档可能同名，按回读条目逐个报告。
+        failed.append({**info, "reason": reason})
+    failed.extend(failures.values())
+    if failed:
+        return {"status": "partial", "save_changes": save_changes,
+                "still_open": still_open, "failed": failed}
+    return {"status": "ok", "closed": "all", "save_changes": save_changes}

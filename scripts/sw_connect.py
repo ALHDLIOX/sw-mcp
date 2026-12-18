@@ -173,6 +173,53 @@ def get_com_member(obj, attr_name, *args, default=_MEMBER_UNSET):
         raise
 
 
+def _signature_mismatch(exc):
+    """只对参数类型、个数和必填参数错误尝试 makepy 签名。"""
+    if isinstance(exc, TypeError):
+        return True
+    code = getattr(exc, "hresult", None)
+    return isinstance(code, int) and (code & 0xFFFFFFFF) in {
+        0x80020005,  # DISP_E_TYPEMISMATCH
+        0x8002000E,  # DISP_E_BADPARAMCOUNT
+        0x8002000F,  # DISP_E_PARAMNOTOPTIONAL
+    }
+
+
+def read_com_outputs(obj, method, inputs, *outputs, default=_MEMBER_UNSET):
+    """读取只读 COM 方法的 BYREF 输出，兼容 makepy 的返回元组。"""
+    ole = getattr(obj, "_oleobj_", None)
+    try:
+        proxy = win32com_client.dynamic.DumbDispatch(ole) if ole is not None else obj
+        member = getattr(proxy, method, _MEMBER_UNSET)
+        if member is _MEMBER_UNSET:
+            if default is _MEMBER_UNSET:
+                raise AttributeError(method)
+            return default
+        result = member(*inputs, *outputs)
+    except Exception as exc:
+        if not _signature_mismatch(exc):
+            raise
+        result = getattr(obj, method)(*inputs)
+        if not isinstance(result, tuple):
+            raise
+    if isinstance(result, tuple):
+        if len(result) != len(outputs) + 1:
+            raise ValueError(f"{method} 返回值数量异常")
+        return result
+    return (result, *(output.value for output in outputs))
+
+
+def read_property_outputs(manager, name, variant=VARIANT):
+    """读取 Get6 的状态、原值、解析值及两个标志。"""
+    return read_com_outputs(
+        manager, "Get6", (name, False),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BSTR, ""),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BSTR, ""),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False),
+        variant(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False),
+    )
+
+
 def safe_get_com_member(obj, attr_name, *args):
     """
     读取 COM 成员，兼容 pywin32 中伪可调用属性。
@@ -837,7 +884,7 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         configure_import: 可选回调，仅外来 CAD 文件用：LoadFile4 前拿到导入数据对象，可改其属性
         allow_title_conflict: 仅外来 CAD 文件用。默认导入前检查标题重名并抛 DocumentTitleConflictError；
             只有读完立刻改名关掉临时文档的内部流程传 True
-        state: 可选字典，成功时写入 reused（复用了已打开文档）和 active（回读确认是活动文档）
+        state: 可选字典，成功时写入 reused（复用了已打开文档）和 active（回读确认是活动文档）、load_warnings 和 needs_rebuild
 
     返回:
         IModelDoc2 对象；返回的文档一定是活动文档，切不过去时抛 ActivationMismatchError（不受 raise_on_error 影响）
@@ -859,7 +906,8 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
     if existing_model is not None:
         sw_documents.ensure_active(sw, existing_model)
         if state is not None:
-            state.update(reused=True, active=True)
+            state.update(reused=True, active=True, load_warnings={"code": 0, "names": []},
+                         needs_rebuild=sw_documents.read_needs_rebuild(existing_model))
         print(f"已复用打开文档: {file_path}")
         return existing_model
 
@@ -940,7 +988,10 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
     if model:
         sw_documents.ensure_active(sw, model)
         if state is not None:
-            state.update(reused=False, active=True)
+            code = int(warnings.value or 0)
+            names = classify_sw_file_load_warnings(code).split(" | ") if code else []
+            state.update(reused=False, active=True, load_warnings={"code": code, "names": names},
+                         needs_rebuild=sw_documents.read_needs_rebuild(model))
         print(f"已打开: {file_path}")
     else:
         message = f"打开失败, 错误码: {errors.value} ({classify_sw_file_load_errors(errors.value)}), 警告码: {warnings.value} ({classify_sw_file_load_warnings(warnings.value)})"
