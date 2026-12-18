@@ -2840,8 +2840,10 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
         from scripts.sw_restart import restart_solidworks
 
         _lock_state["operation"] = f"solidworks_restart（重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+        cancelled = getattr(_tool_context, "cancelled", None)
         result = restart_solidworks(confirm=params.confirm, force=params.force, reason="solidworks_restart 调用",
-                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform())
+                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+                                    on_progress=_report_progress, is_cancelled=cancelled.is_set if cancelled else None)
         if result.get("restarted"):
             _forget_restarted_instance()
         return result
@@ -2973,9 +2975,11 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
     pid = getattr(connect_module, "last_connected_pid", None)
     rebuild_dirty = holder.get("review_clean_paths") if holder.get("tool") == "solidworks_review_active" else None
     try:
+        cancelled = getattr(_tool_context, "cancelled", None)
         result = restart_solidworks(
             confirm=params.confirm, force=True, reason="solidworks_restart 抢占（锁被占用）",
             timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+            on_progress=_report_progress, is_cancelled=cancelled.is_set if cancelled else None,
             only_pids=[pid] if pid else None, preempt=True, rebuild_dirty_paths=rebuild_dirty, before_kill=before_kill,
             after_kill=after_kill)
         result.setdefault("holder", holder)

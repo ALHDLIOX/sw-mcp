@@ -37,6 +37,8 @@ class FakeDoc:
 
 
 class FakeSW:
+    RevisionNumber = "34.0"
+
     def __init__(self, pid, docs=()):
         self.pid, self.docs = pid, list(docs)
 
@@ -179,6 +181,9 @@ def test_start_timeout_reports_error_without_killing_again():
     result = restart_solidworks(confirm=True, force=True, timeout_seconds=30, platform=world.platform())
     assert result["status"] == "error"
     assert result["error_code"] == "SW_RESTART_TIMEOUT"
+    assert result["still_starting"] is True
+    assert result["next_action"] == "solidworks_health_check"
+    assert "勿重复重启" in result["message"]
     assert result["timeout_seconds"] == 30
     assert result["new_pids"] == [200]
     assert world.killed == [100] and len(world.launched) == 1
@@ -570,3 +575,54 @@ def test_forget_restarted_instance_clears_thread_cache(monkeypatch):
     monkeypatch.setattr(server, "clear_sketch_selection_cache", lambda *a: None, raising=False)
     server._forget_restarted_instance()
     assert state.application is None
+
+
+def test_restart_heartbeats_during_cold_start():
+    world = FakeWorld(register_after=8)
+    events = []
+    result = restart_solidworks(confirm=True, force=True, platform=world.platform(),
+                                on_progress=lambda done, total, msg: events.append((world.now, msg)))
+    assert result["status"] == "ok"
+    assert [t for t, msg in events if "ROT" in msg] == [0, 2, 4, 6, 8]
+    for stage in ("探活", "停止", "正在启动"):
+        assert any(stage in msg for _, msg in events)
+
+
+def test_restart_cancel_during_rot_leaves_new_process_running():
+    world = FakeWorld(register_after=90)
+    result = restart_solidworks(confirm=True, force=True, platform=world.platform(),
+                                is_cancelled=lambda: world.now >= 4)
+    assert result["error_code"] == "SW_RESTART_CANCELLED"
+    assert world.now == 4 and world.killed == [100] and world.pids == [200]
+
+
+def test_restart_cancel_during_shutdown_skips_launch():
+    world = FakeWorld(kill_works=False)
+    result = restart_solidworks(confirm=True, force=True, platform=world.platform(),
+                                is_cancelled=lambda: world.now >= 1)
+    assert result["error_code"] == "SW_RESTART_CANCELLED"
+    assert world.now == 1 and not world.launched
+
+
+def test_restart_detects_exit_after_delayed_process_appearance():
+    world = FakeWorld(pids=(), register_after=90)
+    plat = world.platform()
+    plat.list_pids = lambda: [200] if world.now == 2 else []
+    result = restart_solidworks(confirm=True, platform=plat)
+    assert result["error_code"] == "SW_RESTART_PROCESS_EXITED"
+    assert world.now == 4
+
+
+def test_restart_retries_busy_rot_instance(monkeypatch):
+    world = FakeWorld(pids=(), register_after=0)
+    calls = []
+
+    def revision(self):
+        calls.append(world.now)
+        if len(calls) == 1:
+            raise OSError("RPC_E_CALL_REJECTED")
+        return "34.0"
+
+    monkeypatch.setattr(FakeSW, "RevisionNumber", revision)
+    result = restart_solidworks(confirm=True, platform=world.platform())
+    assert result["status"] == "ok" and calls == [0, 2]
