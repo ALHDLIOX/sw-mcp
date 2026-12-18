@@ -428,3 +428,90 @@ def test_measure_calculate_flagged_and_gets_dispatch_array(monkeypatch):
     dist, _, _ = cl._closest_via_measure(Model(), object(), object())
     assert dist == pytest.approx(0.03)
     assert seen == {"flag": "Calculate", "vt": pc.VT_ARRAY | pc.VT_DISPATCH}
+
+
+def test_nested_subassembly_skips_suppressed_branches_and_deduplicates():
+    sub = FakeComp("SUB", bodies=())
+    leaf = FakeComp("SUB/N/P", (80, 0, 0))
+    asm = FakeAsm([leaf, FakeComp("SUB/N"), sub, FakeComp("SUB/Q"),
+                   FakeComp("SUB/S", suppressed=True), FakeComp("SUB/S/P", (100, 0, 0)),
+                   FakeComp("SUB/R", (99, 0, 0), suppressed=True), FakeComp("B", (100, 0, 0))])
+    ops = measure_ops(None)
+    get = ops.get_bodies
+    seen = []
+
+    def record(comp):
+        seen.append(comp.Name2)
+        return get(comp)
+
+    ops.get_bodies = record
+    out = cl.measure_clearance(None, asm, comp_ops()[0], ["SUB", "SUB/N/P"], ["B"], ops=ops)
+    assert seen == ["SUB/N/P", "SUB/Q", "B"]
+    assert out["pair"]["component_a"] == "SUB/N/P"
+    assert out["distance_mm"] == pytest.approx(20)
+
+
+def test_suppressed_subassembly_and_leaf_overlap():
+    sub = FakeComp("SUB", suppressed=True)
+    asm = FakeAsm([sub, FakeComp("SUB/P")])
+    args = (None, asm, comp_ops()[0], ["SUB"], ["SUB/P"])
+    with pytest.raises(RuntimeError, match="SUB.*压缩"):
+        cl.measure_clearance(*args, ops=measure_ops(None))
+    sub.IsSuppressed = False
+    with pytest.raises(ValueError, match="重合.*SUB/P"):
+        cl.measure_clearance(*args, ops=measure_ops(None))
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_pose_moves_original_subassembly(side):
+    sub = FakeComp("SUB", fixed=True, bodies=())
+    leaf = FakeComp("SUB/P")
+    sub.GetChildren = lambda: [leaf]
+    asm = FakeAsm([sub, FakeComp("B", (100, 0, 0))])
+    cops, _ = comp_ops()
+    apply = cops.apply_transform
+
+    def move(comp, transform):
+        assert comp is sub
+        apply(comp, transform)
+        leaf.Transform2 = comp.Transform2
+
+    cops.apply_transform = move
+    groups = (["SUB"], ["B"]) if side == "a" else (["B"], ["SUB"])
+    out = cl.measure_clearance(None, asm, cops, *groups, pose_component="SUB",
+                               poses=[{"xyz_mm": [x, 0, 0]} for x in (10, 40)], ops=measure_ops(None))
+    assert [r["distance_mm"] for r in out["results"]] == pytest.approx([90, 60])
+    assert sub.fixed and sub.Transform2.ArrayData[9] == 0
+
+
+@pytest.mark.parametrize("suppressed", [True, False])
+def test_empty_subassembly_identified_even_in_mixed_group(suppressed):
+    a, b, asm = build()
+    asm.comps.extend([FakeComp("SUB"), FakeComp("SUB/P", suppressed=suppressed, bodies=())])
+    with pytest.raises(RuntimeError, match="SUB.*没有可测的实体"):
+        cl.measure_clearance(None, asm, comp_ops()[0], ["A-1", "SUB"], ["B-1"], ops=measure_ops(None))
+
+
+def test_empty_subassembly_detected_by_document_type():
+    sub = FakeComp("SUB")
+    sub.GetModelDoc2 = lambda: type("Doc", (), {"GetType": lambda self: 2})()
+    with pytest.raises(RuntimeError, match="SUB.*没有可测的实体"):
+        cl.measure_clearance(None, FakeAsm([sub, FakeComp("B")]), comp_ops()[0],
+                             ["SUB"], ["B"], ops=measure_ops(None))
+
+
+def test_mixed_group_body_filter_can_exclude_entire_subassembly():
+    asm = FakeAsm([FakeComp("A", bodies=("shaft",)), FakeComp("SUB"), FakeComp("SUB/P"), FakeComp("B")])
+    args = (None, asm, comp_ops()[0], ["A", "SUB"], ["B"])
+    out = cl.measure_clearance(*args, bodies_a=["shaft"], ops=measure_ops(None))
+    assert out["pair"]["component_a"] == "A"
+    with pytest.raises(RuntimeError, match="A 组没有可测的实体"):
+        cl.measure_clearance(*args, bodies_a=["missing"], ops=measure_ops(None))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_equal_distance_prefers_root_order_then_full_leaf_name(reverse):
+    comps = [FakeComp(name) for name in ("SUB", "SUB/N", "SUB/N/P", "SUB/N-1", "A", "B")]
+    asm = FakeAsm(comps[::-1] if reverse else comps)
+    out = cl.measure_clearance(None, asm, comp_ops()[0], ["SUB", "A"], ["B"], ops=measure_ops(None))
+    assert out["pair"]["component_a"] == "SUB/N-1"
