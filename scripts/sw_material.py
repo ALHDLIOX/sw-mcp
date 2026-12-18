@@ -20,18 +20,19 @@ def _optional(obj, member):
 
 
 def _split_id(raw):
-    db, _, name = str(raw or "").rpartition("|")
-    return name.strip() or None, db.strip() or None
+    parts = [part.strip() for part in str(raw or "").split("|")]
+    if len(parts) == 1:
+        return parts[0] or None, None
+    if len(parts) == 3 and parts[2].isdecimal():
+        parts.pop()
+    return "|".join(parts[1:]) or None, parts[0] or None
 
 
 def _configured_material(model, configuration):
-    try:
-        return com.read_com_outputs(
-            model, "GetMaterialPropertyName2", (configuration,),
-            com.VARIANT(com.pythoncom.VT_BYREF | com.pythoncom.VT_BSTR, ""),
-        )
-    except Exception:
-        return None
+    return com.read_com_outputs(
+        model, "GetMaterialPropertyName2", (configuration,),
+        com.VARIANT(com.pythoncom.VT_BYREF | com.pythoncom.VT_BSTR, ""), default=None,
+    )
 
 
 def read_material(model, configuration="", *, raw=None):
@@ -39,7 +40,11 @@ def read_material(model, configuration="", *, raw=None):
     if _optional(model, "GetType") in (2, 3):
         return None, None
     name, db = _split_id(raw if raw is not None else _optional(model, "MaterialIdName"))
-    current = _configured_material(model, configuration)
+    try:
+        current = _configured_material(model, configuration)
+    except Exception:
+        # 摘要查询允许降级，写入校验必须传播读取异常。
+        return name, db
     if current and current[0]:
         return current[0], current[1] or db
     return name, db
@@ -47,6 +52,13 @@ def read_material(model, configuration="", *, raw=None):
 
 def _database_key(value):
     return PureWindowsPath(value).name.casefold().removesuffix(".sldmat")
+
+
+def _same_database(actual, expected):
+    left, right = PureWindowsPath(actual), PureWindowsPath(expected)
+    if left.root and right.root:
+        return left == right
+    return _database_key(actual) == _database_key(expected)
 
 
 def find_database(sw, database):
@@ -58,6 +70,15 @@ def find_database(sw, database):
         raise ValueError(f"材料库路径无效: {database}")
     registered = _optional(sw, "GetMaterialDatabases") or ()
     paths = [Path(registered)] if isinstance(registered, str) else list(map(Path, registered))
+    registered_matches = {
+        path.resolve() for path in paths if path.is_file() and path.suffix.lower() == ".sldmat"
+        and _database_key(path) == _database_key(database)
+    }
+    if len(registered_matches) > 1:
+        raise ValueError(f"多个同名材料库，请指定完整路径: {sorted(map(str, registered_matches))}")
+    if registered_matches:
+        return registered_matches.pop()
+    paths = []
     executable = _optional(sw, "GetExecutablePath")
     if executable:
         root = Path(executable)
@@ -95,6 +116,24 @@ def resolve_material(path, material):
     raise ValueError(f"{reason} {material}，候选: {', '.join(list(dict.fromkeys(candidates))[:10]) or '无'}")
 
 
+def _verify_material(model, configuration, exact, path):
+    """校验目标配置的所有可用来源，保留实测库名和原始 ID。"""
+    raw_id = com.get_com_member(model, "MaterialIdName", default=None)
+    configured = _configured_material(model, configuration)
+    evidence = []
+    if raw_id is not None:
+        evidence.append(_split_id(raw_id))
+    if configured is not None:
+        evidence.append(configured)
+    if not evidence or any(
+        name != exact or (db and not _same_database(db, path))
+        for name, db in evidence
+    ):
+        raise RuntimeError(f"材料回读校验失败，期望 {path}|{exact}，实际 {evidence}")
+    database = next((db for _, db in reversed(evidence) if db), None)
+    return raw_id, exact, database
+
+
 def set_material(sw, model, material, database="SOLIDWORKS Materials", configuration=""):
     """在目标配置中写入并核验材料，测量后恢复原活动配置。"""
     if __package__:
@@ -114,21 +153,12 @@ def set_material(sw, model, material, database="SOLIDWORKS Materials", configura
             raise RuntimeError(f"无法激活配置 {configuration}")
     try:
         model.SetMaterialPropertyName2(configuration, str(path), exact)
-        raw_id = _optional(model, "MaterialIdName")
-        raw = _split_id(raw_id)
-        configured = _configured_material(model, configuration)
-        evidence = ([raw] if raw_id is not None else []) + ([configured] if configured else [])
-        if not evidence or any(
-            name != exact or (db and _database_key(db) != _database_key(path))
-            for name, db in evidence
-        ):
-            raise RuntimeError(f"材料回读校验失败，期望 {path.stem}|{exact}，实际 {raw}, {configured}")
-        _optional(model, "EditRebuild3")
-        result = collect_mass_properties(model)
-        if result["material_name"] != exact:
-            raise RuntimeError(f"重建后材料回读校验失败，期望 {exact}，实际 {result['material_name']}")
+        _verify_material(model, configuration, exact, path)
+        if not model.EditRebuild3():
+            raise RuntimeError("材料设置后重建失败")
+        verified = _verify_material(model, configuration, exact, path)
+        result = collect_mass_properties(model, verified_material=verified)
         result["configuration"] = configuration
-        result["material_database"] = result["material_database"] or str(path)
         return result
     finally:
         if previous and previous != configuration and not model.ShowConfiguration2(previous):

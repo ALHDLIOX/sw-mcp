@@ -59,7 +59,7 @@ SW_MATERIAL_DENSITY_PREF = 7
 _DEFAULT_DENSITY_KG_M3 = 1000.0
 
 
-def collect_mass_properties(model, density_kg_m3=None):
+def collect_mass_properties(model, density_kg_m3=None, *, verified_material=None):
     """
     读取零件或装配体的质量属性。
 
@@ -98,9 +98,13 @@ def collect_mass_properties(model, density_kg_m3=None):
         "errors": [],
     }
 
-    material = _safe_member(model, "MaterialIdName")
+    if verified_material is None:
+        material = _safe_member(model, "MaterialIdName")
+        name, database = read_material(model, raw=material)
+    else:
+        # 使用重建后已核验的配置数据，避免再次查询时退回默认配置。
+        material, name, database = verified_material
     result["material"] = material
-    name, database = read_material(model, raw=material)
     result["material_name"] = name
     result["material_database"] = database
     result["material_assigned"] = bool(material or name)

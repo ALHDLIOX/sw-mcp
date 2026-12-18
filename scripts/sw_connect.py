@@ -173,23 +173,35 @@ def get_com_member(obj, attr_name, *args, default=_MEMBER_UNSET):
         raise
 
 
-def read_com_outputs(obj, method, inputs, *outputs):
+def _signature_mismatch(exc):
+    """只对参数类型、个数和必填参数错误尝试 makepy 签名。"""
+    if isinstance(exc, TypeError):
+        return True
+    code = getattr(exc, "hresult", None)
+    return isinstance(code, int) and (code & 0xFFFFFFFF) in {
+        0x80020005,  # DISP_E_TYPEMISMATCH
+        0x8002000E,  # DISP_E_BADPARAMCOUNT
+        0x8002000F,  # DISP_E_PARAMNOTOPTIONAL
+    }
+
+
+def read_com_outputs(obj, method, inputs, *outputs, default=_MEMBER_UNSET):
     """读取只读 COM 方法的 BYREF 输出，兼容 makepy 的返回元组。"""
-    proxy = obj
+    ole = getattr(obj, "_oleobj_", None)
     try:
-        if getattr(obj, "_oleobj_", None) is not None:
-            proxy = win32com_client.dynamic.DumbDispatch(obj._oleobj_)
-    except Exception:
-        proxy = obj
-    try:
-        result = getattr(proxy, method)(*inputs, *outputs)
-    except Exception as original:
-        try:
-            result = getattr(obj, method)(*inputs)
-        except Exception:
-            raise original
+        proxy = win32com_client.dynamic.DumbDispatch(ole) if ole is not None else obj
+        member = getattr(proxy, method, _MEMBER_UNSET)
+        if member is _MEMBER_UNSET:
+            if default is _MEMBER_UNSET:
+                raise AttributeError(method)
+            return default
+        result = member(*inputs, *outputs)
+    except Exception as exc:
+        if not _signature_mismatch(exc):
+            raise
+        result = getattr(obj, method)(*inputs)
         if not isinstance(result, tuple):
-            raise original
+            raise
     if isinstance(result, tuple):
         if len(result) != len(outputs) + 1:
             raise ValueError(f"{method} 返回值数量异常")
