@@ -1,4 +1,5 @@
 """Offline tests for session rebuilds and opt-in disk writes."""
+import json
 from pathlib import Path
 from types import SimpleNamespace as Obj
 
@@ -17,6 +18,8 @@ def session(tmp_path, monkeypatch):
         docs.append(Obj(GetTitle=name, GetPathName=str(path), GetType=kind,
                         GetSaveFlag=False, Extension=Obj(NeedsRebuild2=True)))
     root, sub, part = docs
+    part.GetPartBox = lambda _: [0., 0., 0., 1., 1., 1.]
+    part.Extension.CreateMassProperty = lambda: Obj(Volume=1.)
     sub.Extension.NeedsRebuild2 = lambda: False
     matrix = Obj(ArrayData=[0.] * 16)
     child = Obj(Name2="sub-1/part-1", Transform2=matrix, GetPathName=part.GetPathName)
@@ -59,7 +62,7 @@ def test_diagnose(session):
 @pytest.mark.parametrize("names", [None, ["sub"], []])
 def test_save(session, names):
     sw, root = session
-    allowed = None if names is None else [d.GetPathName.upper() for d in sw.GetDocuments if d.GetTitle in names]
+    allowed = None if names is None else [d.GetPathName for d in sw.GetDocuments if d.GetTitle in names]
     result = rebuild_check(sw, root, save_dirty=True, only_paths=allowed)
     assert sw.saved == (["part", "sub", "root"] if names is None else names)
     assert [Path(b["backup"]).read_text() for b in result["backups"]] == sw.saved
@@ -122,7 +125,9 @@ def test_server_open_and_rebuild(session, monkeypatch):
     import server
 
     sw, root = session
-    monkeypatch.setattr(server, "_run_locked", lambda op, fmt: op())
+    monkeypatch.setattr(server, "_load_automation_modules", lambda: None)
+    monkeypatch.setattr(server, "_coinitialize", lambda: None)
+    monkeypatch.setattr(server, "_artifact_access", lambda: Obj(publish=lambda payload: []))
     monkeypatch.setattr(server, "connect_solidworks", lambda **kwargs: (sw, root), raising=False)
     monkeypatch.setattr(server, "get_com_member", sw_documents.get_com_member, raising=False)
 
@@ -132,9 +137,90 @@ def test_server_open_and_rebuild(session, monkeypatch):
         return root
 
     monkeypatch.setattr(server, "open_document", open_doc, raising=False)
-    opened = server.solidworks_open_document(Obj(path=root.GetPathName, read_only=False, silent=True,
-                                                 response_format="json"))
+    opened = json.loads(server.solidworks_open_document(Obj(path=root.GetPathName, read_only=False, silent=True,
+                                                 response_format=server.ResponseFormat.JSON)))
     assert opened["needs_rebuild_count"] == 2 and opened["load_warnings"]["code"] == 32
     assert [d["title"] for d in opened["needs_rebuild_documents"]] == ["root", "part"]
-    assert server.solidworks_rebuild_check()["geometry_changed"] is False
+    diagnostic = json.loads(server.solidworks_rebuild_check())
+    assert diagnostic["status"] == "ok", diagnostic
+    assert diagnostic["geometry_changed"] is False and diagnostic["saved_paths"] == []
     assert not sw.saved
+    saved = json.loads(server.solidworks_rebuild_check(server.SolidWorksRebuildCheckInput(save_dirty=True)))
+    assert saved["status"] == "ok", saved
+    assert saved["saved_paths"] == [d.GetPathName for d in reversed(sw.GetDocuments)]
+    for response in (diagnostic, saved):
+        assert "unverified_fields" not in response and "saved" not in response
+
+
+@pytest.mark.parametrize("change", ["volume", "bounds", "missing"])
+def test_stationary_component_shape_guard(session, change):
+    sw, root = session
+    part = sw.GetDocuments[2]
+    if change == "volume":
+        part.Extension.CreateMassProperty = lambda: Obj(Volume=1. + part.GetSaveFlag)
+    elif change == "bounds":
+        part.GetPartBox = lambda _: [0.] * 5 + [1. + part.GetSaveFlag]
+    else:
+        part.GetPartBox = lambda _: None if part.GetSaveFlag else [0.] * 6
+    result = rebuild_check(sw, root, save_dirty=True)
+    assert result["geometry_changed"] and result["status"] == "blocked"
+    assert "this rebuild only" in result["message"]
+    assert not sw.saved and not result["backups"]
+    if change == "missing":
+        assert result["geometry_errors"]
+    else:
+        assert [d["path"] for d in result["geometry_diffs"]] == [part.GetPathName]
+
+
+@pytest.mark.parametrize("literal,other", [("$PROJECT", "shared"), ("straße", "strasse")])
+def test_only_paths_keeps_literal_names(session, tmp_path, monkeypatch, literal, other):
+    sw, root = session
+    monkeypatch.setenv("PROJECT", other)
+    part = sw.GetDocuments[2]
+    path = tmp_path / literal
+    path.write_text("original")
+    part.GetPathName = str(path)
+    result = rebuild_check(sw, root, save_dirty=True, only_paths=[str(tmp_path / other)])
+    assert not result["saved_paths"] and not sw.saved
+    assert path.read_text() == "original"
+
+
+def test_duplicate_document_path_blocks_save(session):
+    sw, root = session
+    sw.GetDocuments[1].GetPathName = root.GetPathName
+    result = rebuild_check(sw, root, save_dirty=True, only_paths=[root.GetPathName])
+    assert result["status"] == "blocked" and not sw.saved
+
+
+def test_assembly_order_across_configurations(session, tmp_path):
+    sw, root = session
+    _, sub, part = sw.GetDocuments
+    path = tmp_path / "z-child"
+    path.write_text("child")
+    child = Obj(GetTitle=path.name, GetPathName=str(path), GetType=2, GetSaveFlag=False,
+                Extension=Obj(NeedsRebuild2=False), GetComponents=lambda direct: [Obj(GetPathName=part.GetPathName)])
+    sw.GetDocuments.append(child)
+
+    # Root references a configuration of sub where z-child is suppressed.
+    # The open sub document's configuration nevertheless depends on z-child.
+    sub_instance = Obj(Name2="sub-1", GetPathName=sub.GetPathName, Transform2=Obj(ArrayData=[0.] * 16))
+    root.GetComponents = lambda direct: [sub_instance]
+    sub.GetComponents = lambda direct: [Obj(GetPathName=str(path))] if direct else []
+    result = rebuild_check(sw, root, save_dirty=True)
+    assert result["status"] == "ok"
+    assert sw.saved == ["part", "z-child", "sub", "root"]
+
+
+def test_cycle_blocks_before_backup(session):
+    sw, root = session
+    sw.GetDocuments[1].GetComponents = lambda direct: [Obj(GetPathName=root.GetPathName)]
+    result = rebuild_check(sw, root, save_dirty=True)
+    assert result["status"] == "blocked" and not result["backups"] and not sw.saved
+
+
+def test_missing_snapshot_for_excluded_part_does_not_block(session):
+    sw, root = session
+    sw.GetDocuments[2].GetPartBox = lambda _: None
+    result = rebuild_check(sw, root, save_dirty=True, only_paths=[root.GetPathName])
+    assert result["status"] == "ok"
+    assert result["saved_paths"] == [root.GetPathName]

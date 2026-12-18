@@ -1,17 +1,27 @@
 """Session diagnostics around EditRebuild3 and opt-in backed-up saves."""
 from datetime import datetime
+from graphlib import TopologicalSorter
 import math
+import os
 from pathlib import Path
 import shutil
 
-from .sw_documents import _describe, get_com_member, normalize_path, read_open_documents
+from .sw_documents import _describe, get_com_member, read_open_documents
+
+
+def _path_key(path):
+    # COM paths are literal. Never expand variables or fold distinct Unicode names.
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _snapshot(sw):
     rows = {}
     for doc in read_open_documents(sw):
         row = _describe(doc)
-        key = normalize_path(row["path"]) or ("unsaved", row["title"])
+        path = row["path"]
+        key = _path_key(path) if path else ("unsaved", row["title"])
+        if key in rows or (path and not os.path.isabs(path)):
+            raise ValueError(f"Ambiguous document path: {path or row['title']}")
         rows[key] = (doc, row)
     return rows
 
@@ -22,7 +32,12 @@ def _geometry(model):
     kind = get_com_member(model, "GetType")
     if kind == 1:
         box = collect_bounding_box(model)
-        return {"volume_mm3": [read_volume_mm3(model)],
+        if box["errors"]:
+            raise ValueError(f"Part bounds unavailable: {box['errors']}")
+        volume = read_volume_mm3(model)
+        if volume is None:
+            raise ValueError("Part volume unavailable")
+        return {"volume_mm3": [volume],
                 "bounds_mm": box["min_corner_mm"] + box["max_corner_mm"]}
     if kind != 2:
         raise ValueError("Geometry check requires a part or assembly")
@@ -46,16 +61,9 @@ def _compare(before, after):
             or any(abs(a - b) > 1e-6 for a, b in zip(before[key], after[key]))]
 
 
-def _ordered(rows, allowed, skipped):
-    # Name2 includes the full instance hierarchy. Use maximum depth for shared parts.
-    depths = {}
+def _candidates(rows, allowed, skipped):
     candidates = []
-    for key, (doc, row) in rows.items():
-        if row["type"] == 2:
-            for component in doc.GetComponents(False) or ():
-                path = normalize_path(get_com_member(component, "GetPathName"))
-                depth = get_com_member(component, "Name2").count("/") + 1
-                depths[path] = max(depths.get(path, 0), depth)
+    for key, (_, row) in rows.items():
         if not row["dirty"]:
             continue
         if not row["path"]:
@@ -70,7 +78,31 @@ def _ordered(rows, allowed, skipped):
             candidates.append(key)
             continue
         skipped.append({"path": row["path"], "title": row["title"], "reason": reason})
-    return sorted(candidates, key=lambda k: (rows[k][1]["type"], -depths.get(k, 0), k))
+    return candidates
+
+
+def _ordered(rows, candidates):
+    # Query each assembly in its own configuration, including clean intermediates.
+    # Instance depth in another assembly does not establish document dependencies.
+    graph = TopologicalSorter()
+    # Prefer parts when independent documents become ready together.
+    for key, (_, row) in rows.items():
+        if row["type"] == 1:
+            graph.add(key)
+    for key, (doc, row) in rows.items():
+        graph.add(key)
+        if row["type"] == 2:
+            for component in doc.GetComponents(True) or ():
+                path = get_com_member(component, "GetPathName")
+                if not path:
+                    continue
+                if not os.path.isabs(path):
+                    raise ValueError(f"Ambiguous component path: {path}")
+                child = _path_key(path)
+                if child in rows:
+                    graph.add(key, child)
+    selected = set(candidates)
+    return [key for key in graph.static_order() if key in selected]
 
 
 def _backup(source, root):
@@ -88,40 +120,69 @@ def _backup(source, root):
 
 def rebuild_check(sw, model, *, save_dirty=False, backup_dir=None, check_geometry=True,
                   only_paths=None, allow_save_on_geometry_change=False):
-    result = dict(status="ok", backups=[], saved=[], skipped=[], failed=[],
+    result = dict(status="ok", backups=[], saved_paths=[], skipped=[], failed=[],
                   geometry_changed=None, geometry_diffs=[], geometry_errors=[])
 
-    def geometry():
-        if check_geometry:
+    allowed = None if only_paths is None else {_path_key(p) for p in only_paths}
+    assembly = get_com_member(model, "GetType") == 2
+
+    def geometry(rows):
+        snapshots = {}
+        if not check_geometry:
+            return snapshots
+        targets = {None: model}
+        if assembly:
+            targets.update({key: doc for key, (doc, row) in rows.items() if row["type"] == 1})
+        for key, doc in targets.items():
             try:
-                values = _geometry(model)
+                values = _geometry(doc)
                 if not all(math.isfinite(x) for series in values.values() for x in series):
                     raise ValueError("Non-finite geometry")
-                return values
+                snapshots[key] = values
             except Exception as exc:
-                result["geometry_errors"].append(str(exc))
-        return None
+                snapshots[key] = str(exc)
+        return snapshots
 
-    before = _snapshot(sw)
-    initial = geometry()
-    rebuilt = get_com_member(model, "EditRebuild3")
-    after = _snapshot(sw)
-    final = geometry()
+    try:
+        before = _snapshot(sw)
+        initial = geometry(before)
+        rebuilt = get_com_member(model, "EditRebuild3")
+        after = _snapshot(sw)
+    except ValueError as exc:
+        return dict(result, status="blocked", message=str(exc))
+    final = geometry(after)
     for phase, rows in (("before", before), ("after", after)):
         for flag in ("dirty", "needs_rebuild"):
             result[f"{flag}_{phase}"] = [row["path"] or row["title"]
                                        for _, row in rows.values() if row[flag]]
     result["newly_dirty"] = [row["path"] or row["title"] for key, (_, row) in after.items()
                              if row["dirty"] and (key not in before or not before[key][1]["dirty"])]
-    if initial is not None and final is not None:
-        result["geometry_diffs"] = _compare(initial, final)
-        result["geometry_changed"] = bool(result["geometry_diffs"])
+    candidates = _candidates(after, allowed, result["skipped"]) if save_dirty else list(after)
+    if check_geometry:
+        targets = [None]
+        if assembly:
+            targets.extend(k for k in candidates if after[k][1]["type"] == 1)
+        for key in targets:
+            if key is None:
+                path = get_com_member(model, "GetPathName")
+            else:
+                row = after[key][1]
+                path = row["path"] or row["title"]
+            start, end = initial.get(key), final.get(key)
+            if not isinstance(start, dict) or not isinstance(end, dict):
+                error = start if not isinstance(start, dict) else end
+                result["geometry_errors"].append(f"{path}: {error or 'Missing geometry snapshot'}")
+                continue
+            result["geometry_diffs"].extend(dict(diff, path=path) for diff in _compare(start, end))
+        result["geometry_changed"] = bool(result["geometry_diffs"] or result["geometry_errors"])
     if not isinstance(rebuilt, int) or not rebuilt:
         return dict(result, status="failed", message="EditRebuild3 failed")
     if not save_dirty:
         return result
     if result["geometry_errors"] or (result["geometry_changed"] and not allow_save_on_geometry_change):
-        return dict(result, status="blocked", message="Geometry changed or unavailable. Review manually before saving.")
+        return dict(result, status="blocked", message=(
+            "Geometry changed or unavailable. Protection covers this rebuild only. "
+            "Review the model manually before saving. Do not retry blindly."))
 
     from .sw_connect import save_document
 
@@ -129,8 +190,10 @@ def rebuild_check(sw, model, *, save_dirty=False, backup_dir=None, check_geometr
     if not backup_dir and not active:
         return dict(result, status="blocked", message="Specify backup_dir for an unsaved active document")
     root = Path(backup_dir) if backup_dir else Path(active).parent / datetime.now().strftime("_rebuild_backup_%Y%m%d_%H%M%S")
-    allowed = None if only_paths is None else {normalize_path(p) for p in only_paths}
-    keys = _ordered(after, allowed, result["skipped"])
+    try:
+        keys = _ordered(after, candidates) if candidates else []
+    except Exception as exc:
+        return dict(result, status="blocked", message=f"Cannot determine save order: {exc}")
     # Finish every backup before writing the first document. Stop on child failures.
     for stage in ("backup", "save"):
         for index, key in enumerate(keys):
@@ -140,11 +203,12 @@ def rebuild_check(sw, model, *, save_dirty=False, backup_dir=None, check_geometr
                 if stage == "backup":
                     result["backups"].append({"path": path, "backup": _backup(Path(path), root)})
                 else:
-                    if normalize_path(get_com_member(doc, "GetPathName")) != key:
+                    current = get_com_member(doc, "GetPathName")
+                    if not current or not os.path.isabs(current) or _path_key(current) != key:
                         raise ValueError("Document path changed")
                     if not save_document(doc):
                         raise RuntimeError("Save3 failed")
-                    result["saved"].append(path)
+                    result["saved_paths"].append(path)
             except Exception as exc:
                 result["failed"].append(dict(path=path, stage=stage, error=str(exc)))
                 remaining = keys if stage == "backup" else keys[index + 1:]

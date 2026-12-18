@@ -1209,7 +1209,7 @@ class SolidWorksRebuildCheckInput(BaseInput):
 
     save_dirty: bool = Field(False, description="Back up and save matching dirty session documents including prior edits.")
     backup_dir: Optional[str] = Field(None, description="Defaults to _rebuild_backup_<timestamp> beside the active file.")
-    check_geometry: bool = Field(True, description="Compare active part volume and bounds or assembly instance transforms.")
+    check_geometry: bool = Field(True, description="Compare active part volume and bounds or assembly transforms and candidate part shapes. Protection covers this rebuild only.")
     allow_save_on_geometry_change: bool = False
     only_paths: Optional[list[str]] = Field(None, description="Exact paths allowed to save. Empty list saves nothing.")
     response_format: ResponseFormat = ResponseFormat.JSON

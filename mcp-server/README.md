@@ -342,7 +342,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_get_selection` | 读活动文档当前选择（只读）：类型、所属组件、选择点（mm）、面/边几何、所属特征；平面给 `outward_normal`（已按 FaceInSurfaceSense 校正），圆柱/圆锥给 `internal`；从特征树里选的项没有有效选择点，返回 null；某项读失败时该项带 `error` | 否 |
 | `solidworks_measure_clearance` | 量两组组件间最短距离（mm）和两端最近点（装配体坐标），说明落在哪两个组件/实体之间；可选 `poses`（≤500 个，4×4 或 rot3x3+平移）让 group_a 里的一个顶层组件逐个摆位姿批量测距，测完恢复原变换并回读（`restore`）；不保存，文档可能被标成已修改；底层先试 `ClosestDistance` 再试 `IMeasure`（真机待验证）；不给 poses 只读，给了按写操作审批 | 否 |
 | `solidworks_set_component_state` | 移动或旋转已有组件用这个工具：按精确名字改显隐、压缩或位置（绝对 `xyz_mm`，或在当前位置上平移的 `delta_mm`，二者不能同给）；固定组件按 `keep_fixed`（默认 true）自动 Unfix → 设变换并强制重建 → 回读核对 → 恢复 Fixed；位置没变（受配合约束）时报错并列出该组件的配合名；返回改前改后值；`rot3x3` 与列表返回同一约定（SolidWorks `ArrayData[0:9]`，第 i 行是组件第 i 根轴在装配体坐标系的方向，即常见列向量 R 的转置） | 是 |
-| `solidworks_rebuild_check` | EditRebuild3 重建活动文档并检查几何与未保存状态，默认不写盘。save_dirty=true 会备份并自底向上保存整个会话中符合 only_paths 的脏文档（含原有修改），省略白名单则不限路径。服务端审批模式暂不支持多文档身份校验 | 是 |
+| `solidworks_rebuild_check` | EditRebuild3 重建活动文档并检查几何与未保存状态，默认不写盘。总装同时比较组件位姿和待保存零件的体积与包围盒。保护仅覆盖本次重建，拦截后请人工核对，勿盲目重试。save_dirty=true 会备份并自底向上保存整个会话中符合 only_paths 的脏文档（含原有修改），省略白名单则不限路径。saved_paths 列出已保存的路径。服务端审批模式暂不支持多文档身份校验 | 是 |
 | `solidworks_save_document` | 保存或另存为活动文档 | 是 |
 | `solidworks_close_documents` | 按 `paths`（路径或文件名）只关指定文档并切回原活动文档；`pathless_titles` 按标题只关没有路径的文档（导入后未保存的），同名的有路径文档保留；不给目标时只关活动文档，`close_all` 关全部；`save_changes` 先保存再关 | 是，可能丢弃未保存修改 |
 | `solidworks_add_coincident_mate` | 在两个组件的指定基准面/特征之间添加重合 Mate | 是 |
