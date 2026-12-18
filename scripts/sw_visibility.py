@@ -32,7 +32,10 @@ def _documents(root, recursive):
             name = ""
             try:
                 name = _member(component, "Name2")
-                if _member(component, "IsSuppressed"):
+                state = _opt_member(component, "GetSuppression2")
+                if state in (1, 4):
+                    reason = "lightweight"
+                elif state == 0 or (state is None and _member(component, "IsSuppressed")):
                     reason = "suppressed"
                 else:
                     model = _member(component, "GetModelDoc2")
@@ -68,8 +71,10 @@ def _change(model, feature, kind, visible):
     if not feature.Select2(False, 0):
         raise RuntimeError("Select2 failed")
     try:
-        suffix = "Sketch" if kind in _SKETCH_TYPES else "RefGeom"
-        _member(model, ("Unblank" if visible else "Blank") + suffix)
+        if kind in _SKETCH_TYPES:
+            _member(model, "UnblankSketch" if visible else "BlankSketch")
+        else:
+            _member(model, "UnBlankRefGeom" if visible else "BlankRefGeom")
     finally:
         clear = getattr(model, "ClearSelection2", None)
         if clear:
@@ -113,4 +118,4 @@ def set_visibility(root, hide_all=False, targets=None, visible=False, types=None
             changed.append(row)
     failed.extend(dict(t, error="Document or supported feature not found") for t in pending.values())
     return dict(changed=changed, failed=failed, unchanged=unchanged, modified_documents=modified,
-                skipped_components=skipped, reminder=REMINDER)
+                skipped_components=skipped, reminder=REMINDER if modified else "")

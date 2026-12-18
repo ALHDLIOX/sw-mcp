@@ -473,32 +473,42 @@ def test_visibility_assembly_and_readback():
     root = FakeModel([], 2, "C:/root.SLDASM")
     root.Save3 = Mock()
     root.GetComponents = Mock(return_value=[
-        SimpleNamespace(Name2=name, IsSuppressed=name == "off", GetModelDoc2=None if name == "missing" else part)
-        for name in ("a", "sub/b", "off", "missing")])
+        SimpleNamespace(Name2=name, GetSuppression2=Mock(return_value=state), IsSuppressed=state in (0, 1, 4),
+                        GetModelDoc2=None if name == "missing" else part)
+        for name, state in [("a", 2), ("sub/b", 2), ("off", 0), ("missing", 2), ("light", 1), ("fully_light", 4)]])
     for feature in features:
         feature.Visible = 2
         feature.Select2 = lambda append, mark, f=feature: setattr(part, "selected", f) or True
     part.BlankSketch = Mock(side_effect=lambda: setattr(part.selected, "Visible", 1))
     part.BlankRefGeom = Mock(side_effect=lambda: setattr(part.selected, "Visible", 1))
-    part.UnblankSketch = part.UnblankRefGeom = lambda: setattr(part.selected, "Visible", 2)
+    part.UnblankSketch = Mock(side_effect=lambda: setattr(part.selected, "Visible", 2))
+    part.UnBlankRefGeom = Mock(side_effect=lambda: setattr(part.selected, "Visible", 2))
     result = vis.list_visible(root)
     root.GetComponents.assert_called_once_with(False)
     assert len(result["features"]) == 6
     assert result["features"][0]["component_names"] == ["a", "sub/b"]
-    assert [s["reason"] for s in result["skipped_components"]] == ["suppressed", "unloaded"]
+    assert {s["component_name"]: s["reason"] for s in result["skipped_components"]} == {
+        "off": "suppressed", "missing": "unloaded", "light": "lightweight", "fully_light": "lightweight",
+    }
     assert not vis.list_visible(root, recursive=False)["features"]
     result = vis.set_visibility(root, hide_all=True)
-    assert part.BlankSketch.call_count == 2 and part.BlankRefGeom.call_count == 4
+    assert part.BlankSketch.call_count == 2
+    assert part.BlankRefGeom.call_count == 4
     assert len(result["changed"]) == 6 and not result["failed"]
     assert result["modified_documents"] == [part.GetPathName]
     assert "未保存" in result["reminder"]
     assert not vis.list_visible(root)["features"]
+    assert not vis.set_visibility(root, hide_all=True)["reminder"]
     vis.set_visibility(root, targets=[dict(document_path=part.GetPathName, feature_name="ProfileFeature")], visible=True)
+    part.UnblankSketch.assert_called_once_with()
+    part.UnBlankRefGeom.assert_not_called()
     vis.set_visibility(part, targets=[dict(feature_name="RefAxis")], visible=True)
+    part.UnBlankRefGeom.assert_called_once_with()
     assert len(vis.list_visible(root)["features"]) == 2
     part.BlankSketch = lambda: None
     result = vis.set_visibility(root, hide_all=True, types=["ProfileFeature"])
     assert result["failed"][0]["visible"] == "shown"
     assert not result["modified_documents"]
+    assert not result["reminder"]
     root.Save3.assert_not_called()
     part.Save3.assert_not_called()
