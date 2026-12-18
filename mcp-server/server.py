@@ -4067,7 +4067,11 @@ def solidworks_bounding_box(params: SolidWorksBoundingBoxInput = SolidWorksBound
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_interference_check(params: SolidWorksInterferenceInput = SolidWorksInterferenceInput()) -> str:
-    """Run interference detection on the active assembly and report each interference volume.
+    """Run interference detection on the active assembly and report volumes and assembly-space bounds.
+
+    Each item includes bounds_mm (min, max, size, center) or null. bounds_source identifies
+    the interference body, an approximate component box intersection, or unavailable data.
+    Check marked_dirty and dirty_warning before closing. This tool never saves the assembly.
 
     Always requires human review: zero interferences does not prove the assembly is correct
     (suppressed components are skipped), and non-zero interferences are not always defects
