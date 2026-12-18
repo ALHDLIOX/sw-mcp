@@ -14,8 +14,10 @@ from __future__ import annotations
 import math
 
 try:
+    from .sw_material import read_material
     from .sw_connect import get_com_member
 except ImportError:
+    from sw_material import read_material
     from sw_connect import get_com_member
 
 
@@ -57,7 +59,7 @@ SW_MATERIAL_DENSITY_PREF = 7
 _DEFAULT_DENSITY_KG_M3 = 1000.0
 
 
-def collect_mass_properties(model, density_kg_m3=None):
+def collect_mass_properties(model, density_kg_m3=None, *, verified_material=None):
     """
     读取零件或装配体的质量属性。
 
@@ -84,6 +86,7 @@ def collect_mass_properties(model, density_kg_m3=None):
     """
     result = {
         "units": {"mass": "g", "length": "mm", "volume": "mm3", "area": "mm2", "inertia": "kg*mm2"},
+        "mass_kg": None,
         "mass_g": None,
         "volume_mm3": None,
         "surface_area_mm2": None,
@@ -95,10 +98,17 @@ def collect_mass_properties(model, density_kg_m3=None):
         "errors": [],
     }
 
-    material = _safe_member(model, "MaterialIdName")
+    if verified_material is None:
+        material = _safe_member(model, "MaterialIdName")
+        name, database = read_material(model, raw=material)
+    else:
+        # 使用重建后已核验的配置数据，避免再次查询时退回默认配置。
+        material, name, database = verified_material
     result["material"] = material
-    result["material_assigned"] = bool(material)
-    if not material:
+    result["material_name"] = name
+    result["material_database"] = database
+    result["material_assigned"] = bool(material or name)
+    if not result["material_assigned"]:
         # 这是工程提醒而非执行错误：质量数值本身算得出来，只是密度是默认值。
         result["warnings"] = [
             "文档未分配材料，SolidWorks 按默认密度（1000 kg/m³）计算；"
@@ -147,6 +157,7 @@ def collect_mass_properties(model, density_kg_m3=None):
 
     mass_kg = read("Mass")
     if mass_kg is not None:
+        result["mass_kg"] = float(mass_kg)
         result["mass_g"] = _round(float(mass_kg) * _KG_TO_G, 6)
 
     volume_m3 = read("Volume")

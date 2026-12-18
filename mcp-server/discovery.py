@@ -26,6 +26,7 @@ _CONCEPTS: tuple[tuple[str, ...], ...] = (
     ("孔检查", "检查孔", "孔位", "hole inspection", "inspect hole"),
     ("审视模型", "审视当前模型", "模型审视", "review active", "review the active"),
     # 查询与测量
+    ("material", "材料", "材质", "316l", "密度", "sldmat", "density"),
     ("质量属性", "质量特性", "质心", "质量", "mass properties", "centre of mass", "center of mass"),
     ("包围盒", "边界框", "外廓尺寸", "bounding box"),
     ("边线", "边缘", "edges", "list edges"),
