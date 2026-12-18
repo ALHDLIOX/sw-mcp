@@ -211,6 +211,7 @@ def _load_automation_modules_locked() -> None:
         "update_dimension_mm": document_data.update_dimension_mm,
         "list_dimensions": edit.list_dimensions,
         "list_feature_dimensions": edit.list_feature_dimensions,
+        "edit_sketch_points": edit.edit_sketch_points,
         "delete_feature": edit.delete_feature,
         "count_top_level_documents": connect.count_top_level_documents,
         "top_level_documents": connect.top_level_documents,
@@ -1441,6 +1442,20 @@ class SolidWorksExportInput(BaseInput):
     export_format: ExportFormat = Field(..., description="Export format.")
     stl_quality: str = Field(default="fine", description="STL quality: coarse or fine.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+class SketchPointMove(BaseInput):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+    source: list[float] = Field(alias="from", min_length=2, max_length=3)
+    to: list[float] = Field(min_length=2, max_length=3)
+
+
+class SolidWorksEditSketchPointsInput(BaseInput):
+    feature: str = Field(min_length=1, description="Existing 2D or 3D sketch feature name.")
+    moves: list[SketchPointMove] = Field(min_length=1, description="Sketch coordinates in mm, omitted Z defaults to zero.")
+    tolerance_mm: float = Field(default=0.05, gt=0, strict=True, allow_inf_nan=False,
+                                description="Start point matching only. Rebuild verification uses 0.001 mm.")
+    response_format: ResponseFormat = ResponseFormat.JSON
 
 
 class SolidWorksDimensionUpdateInput(BaseInput):
@@ -4902,6 +4917,25 @@ def solidworks_activate_configuration(params: SolidWorksConfigurationActivateInp
             rebuild=params.rebuild,
             save=params.save,
         )
+        result["document"] = _model_summary(model)
+        return result
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
+    name="solidworks_edit_sketch_points",
+    title="Move Existing SolidWorks Sketch Points",
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_edit_sketch_points(params: SolidWorksEditSketchPointsInput) -> str:
+    """Move existing sketch points in mm, rebuild and verify. Check for partial edits before retrying."""
+
+    def op():
+        _sw, model, scope = _active_edit_model(None)
+        result = edit_sketch_points(model, params.feature, [m.model_dump(by_alias=True) for m in params.moves],
+                                    tolerance_mm=params.tolerance_mm)
+        result["scope"] = scope
         result["document"] = _model_summary(model)
         return result
 

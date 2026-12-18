@@ -401,7 +401,7 @@ def test_full_mode_hides_discovery_entries_and_search_mode_hides_tools(tmp_path)
                          ledger=ApprovalLedger(tmp_path / "b"))
     names = {tool.name for tool in full_gate.list_tools()}
     assert names.isdisjoint(DISCOVERY_TOOLS)
-    assert len(names) == 87
+    assert len(names) == 88
 
 
 def test_describe_preserves_original_input_and_output_schema(tmp_path):
@@ -609,7 +609,7 @@ def test_stdio_full_mode_keeps_legacy_surface(tmp_path):
     async def handler(session):
         listed = await session.list_tools()
         names = {tool.name for tool in listed.tools}
-        assert len(names) == 87
+        assert len(names) == 88
         assert names.isdisjoint(DISCOVERY_TOOLS)
         assert "solidworks_save_document" in names
 
@@ -661,3 +661,20 @@ def test_sketch_visibility_search(query, expected):
     import server
 
     assert server._gate.search(query, limit=1)[0]["name"] == expected
+
+
+@pytest.mark.parametrize("field", ["from", "to", "tolerance_mm"])
+@pytest.mark.parametrize("invalid", [True, False, "1"])
+def test_edit_sketch_points_strict_numbers(field, invalid):
+    import server
+    from pydantic import ValidationError
+
+    move = {"from": [0, 0], "to": [1, 2]}
+    params = {"feature": "Sketch1", "moves": [move], "tolerance_mm": 1}
+    server.SolidWorksEditSketchPointsInput.model_validate(params)
+    if field == "tolerance_mm":
+        params[field] = invalid
+    else:
+        move[field][0] = invalid
+    with pytest.raises(ValidationError):
+        server.SolidWorksEditSketchPointsInput.model_validate(params)

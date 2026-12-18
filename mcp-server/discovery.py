@@ -10,6 +10,7 @@ from typing import Any
 # 每组代表一个概念；同组中多个词命中只加一次分，避免格式/同义词堆叠。
 _CONCEPTS: tuple[tuple[str, ...], ...] = (
     # 建模特征
+    ("sketch points", "sketch_points", "草图点", "移动点", "轮廓坐标"),
     ("干涉检查", "检查干涉", "干涉检测", "干涉", "interference"),
     ("外露草图", "外露参考几何", "参考平面", "参考点", "visible sketches", "ref geom", "reference geometry"),
     ("隐藏草图", "显示草图", "隐藏参考几何", "显示参考几何", "hide sketch", "show sketch", "set sketch ref visibility"),
