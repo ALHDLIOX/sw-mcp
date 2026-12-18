@@ -183,18 +183,28 @@ def _name_of(obj: Any) -> str:
     return str(_opt(obj, "Name") or _opt(obj, "Name2") or "")
 
 
-def _entities(comps: Sequence[Any], body_filter: Optional[Sequence[str]],
+@dataclass
+class _Group:
+    roots: Dict[str, Any]
+    leaves: Dict[str, Any]
+    expanded: Dict[str, set]
+
+
+def _entities(group: _Group, body_filter: Optional[Sequence[str]],
               ops: ClearanceOps) -> List[Tuple[str, str, Any]]:
     """取一组组件的实体：[(组件名, 实体名, 实体)]；body_filter 给了就只留名字在里面的实体。"""
     wanted = {str(n) for n in body_filter} if body_filter else None
     found: List[Tuple[str, str, Any]] = []
-    for comp in comps:
-        comp_name = str(cs._member(comp, "Name2"))
+    for comp_name, comp in group.leaves.items():
         for body in ops.get_bodies(comp):
             body_name = _name_of(body)
             if wanted is not None and body_name not in wanted:
                 continue
             found.append((comp_name, body_name, body))
+    measured = {name for name, _, _ in found}
+    for root, names in group.expanded.items():
+        if measured.isdisjoint(names):
+            raise RuntimeError(f"子装配体 {root} 展开后没有可测的实体，请检查压缩状态、实体和 bodies 过滤条件。")
     return found
 
 
@@ -217,7 +227,7 @@ def _mm(point: Optional[Sequence[float]]) -> Optional[List[float]]:
     return None if point is None else [round(float(v) * M_TO_MM, 6) for v in point]
 
 
-def measure_once(model: Any, comps_a: Sequence[Any], comps_b: Sequence[Any],
+def measure_once(model: Any, comps_a: _Group, comps_b: _Group,
                  bodies_a: Optional[Sequence[str]], bodies_b: Optional[Sequence[str]],
                  ops: ClearanceOps) -> Dict[str, Any]:
     """量一次：两组所有实体两两测距，取最小的那一对。"""
@@ -251,7 +261,43 @@ def measure_once(model: Any, comps_a: Sequence[Any], comps_b: Sequence[Any],
 
 # ---------------------------------------------------------------- 入口
 
-def _resolve_group(asm: Any, names: Sequence[str], label: str) -> List[Any]:
+def _expand_group(roots: Sequence[Any], components: Sequence[Any]) -> _Group:
+    # GetComponents 的返回顺序不保证父级先出现，先按完整实例路径建树。
+    children: Dict[str, list] = {}
+    indexed = {str(cs._member(comp, "Name2")): comp for comp in components}
+    for name, comp in indexed.items():
+        parent, _, _ = name.rpartition("/")
+        while parent and parent not in indexed:
+            parent = parent.rpartition("/")[0]
+        if parent:
+            children.setdefault(parent, []).append(comp)
+
+    group = _Group({}, {}, {})
+
+    def visit(comp: Any, names: set) -> None:
+        name = str(cs._member(comp, "Name2"))
+        descendants = children.get(name) or _opt(comp, "GetChildren")
+        if descendants:
+            for child in descendants:
+                if not cs._member(child, "IsSuppressed"):
+                    visit(child, names)
+        elif _opt(_opt(comp, "GetModelDoc2"), "GetType") != 2:
+            group.leaves.setdefault(name, comp)
+            names.add(name)
+
+    for root in roots:
+        name = str(cs._member(root, "Name2"))
+        group.roots[name] = root
+        names = set()
+        visit(root, names)
+        if name not in names:
+            if not names:
+                raise RuntimeError(f"子装配体 {name} 展开后没有未压缩的叶子零件，没有可测的实体。")
+            group.expanded[name] = names
+    return group
+
+
+def _resolve_roots(asm: Any, names: Sequence[str], label: str) -> List[Any]:
     if not names:
         raise ValueError(f"{label} 不能为空。")
     if len(set(names)) != len(names):
@@ -276,7 +322,7 @@ def measure_clearance(sw: Any, asm: Any, cops: "cs.ComponentOps", group_a: Seque
                       bodies_a: Optional[Sequence[str]] = None, bodies_b: Optional[Sequence[str]] = None,
                       pose_component: Optional[str] = None, poses: Optional[Sequence[Dict[str, Any]]] = None,
                       ops: Optional[ClearanceOps] = None) -> Dict[str, Any]:
-    """测两组组件的最短距离与最近点（装配体坐标，mm）；可选对 group_a 里的一个顶层组件批量摆位姿。
+    """测两组组件的最短距离与最近点（装配体坐标，mm）；可选对 group_a 的顶层组件或 group_b 的顶层子装配体批量摆位姿。
 
     只读：不保存文档。给了 poses 时会临时改 pose_component 的变换，测完（含中途出错）一律恢复，
     并回读核对；改变换可能把文档标成已修改（返回里的 note 提示），本函数不保存也不撤销该标记。
@@ -292,9 +338,9 @@ def measure_clearance(sw: Any, asm: Any, cops: "cs.ComponentOps", group_a: Seque
         if len(poses) > MAX_POSES:
             raise ValueError(f"位姿数 {len(poses)} 超过上限 {MAX_POSES}。")
         if not pose_component:
-            raise ValueError("给了 poses 就必须同时给 pose_component（group_a 里的一个顶层组件）。")
-        if pose_component not in group_a:
-            raise ValueError(f"pose_component {pose_component!r} 必须是 group_a 里的组件。")
+            raise ValueError("给了 poses 就必须同时给 pose_component（group_a 的顶层组件或 group_b 的顶层子装配体）。")
+        if pose_component not in group_a + group_b:
+            raise ValueError(f"pose_component {pose_component!r} 必须是 group_a 里的组件或 group_b 里的子装配体。")
         if cs.is_nested_component(pose_component):
             raise RuntimeError(
                 f"组件 {pose_component} 在子装配体里，改位置会连带移动顶层组件 {cs.top_level_name(pose_component)}；"
@@ -303,18 +349,30 @@ def measure_clearance(sw: Any, asm: Any, cops: "cs.ComponentOps", group_a: Seque
     elif pose_component:
         raise ValueError("给了 pose_component 却没给 poses。")
 
-    comps_a = _resolve_group(asm, group_a, "group_a")
-    comps_b = _resolve_group(asm, group_b, "group_b")
-    for comp in comps_a + comps_b:
+    roots_a = _resolve_roots(asm, group_a, "group_a")
+    roots_b = _resolve_roots(asm, group_b, "group_b")
+    for comp in roots_a + roots_b:
         if bool(cs._member(comp, "IsSuppressed")):
             raise RuntimeError(f"组件 {cs._member(comp, 'Name2')} 处于压缩状态，不能测距。")
+
+    components = cs._all_components(asm, True)
+    comps_a = _expand_group(roots_a, components)
+    comps_b = _expand_group(roots_b, components)
+    overlap = comps_a.leaves.keys() & comps_b.leaves.keys()
+    if overlap:
+        raise ValueError(f"group_a 与 group_b 展开后组件重合：{sorted(overlap)}。")
 
     out: Dict[str, Any] = {"unit": "mm", "group_a": group_a, "group_b": group_b}
     if not parsed:
         out.update(measure_once(asm, comps_a, comps_b, bodies_a, bodies_b, ops))
         return out
 
-    target = comps_a[group_a.index(pose_component)]
+    if pose_component in comps_a.roots:
+        target = comps_a.roots[pose_component]
+    elif pose_component in comps_b.expanded:
+        target = comps_b.roots[pose_component]
+    else:
+        raise ValueError("pose_component 必须是 group_a 里的组件或 group_b 里的子装配体。")
     original = cs._transform_array(target)
     was_fixed = False
     try:

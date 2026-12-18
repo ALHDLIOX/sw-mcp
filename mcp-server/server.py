@@ -1355,11 +1355,11 @@ class SolidWorksClearancePose(BaseModel):
 class SolidWorksMeasureClearanceInput(BaseInput):
     """Input for the shortest distance between two groups of assembly components."""
 
-    group_a: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names (as in list_components), group A.")
-    group_b: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names, group B. Must not share components with group A.")
+    group_a: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names (as in list_components), group A; subassemblies expand to unsuppressed parts.")
+    group_b: list[str] = Field(..., min_length=1, max_length=50, description="Exact component names, group B. Must not share components with group A; subassemblies expand to unsuppressed parts.")
     bodies_a: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: only measure group A bodies with these names (default all solid bodies).")
     bodies_b: Optional[list[str]] = Field(default=None, max_length=100, description="Optional: same for group B.")
-    pose_component: Optional[str] = Field(default=None, max_length=512, description="With poses: the TOP-LEVEL component (one of group_a) to move. Nested sub-assembly components are rejected.")
+    pose_component: Optional[str] = Field(default=None, max_length=512, description="With poses: the TOP-LEVEL component (a group_a component or a group_b subassembly) to move. Nested sub-assembly components are rejected.")
     poses: Optional[list[SolidWorksClearancePose]] = Field(
         default=None, min_length=1, max_length=500,
         description="Optional batch: set pose_component to each pose in turn and measure. The original transform is restored afterwards (read back). The document is never saved but may be marked modified.")
@@ -4387,7 +4387,7 @@ def solidworks_get_selection(params: SolidWorksGetSelectionInput = SolidWorksGet
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_measure_clearance(params: SolidWorksMeasureClearanceInput) -> str:
-    """Shortest distance (mm) and closest points (assembly coords, mm) between two groups of components, plus which pair it falls between. Optional poses temporarily move one top-level group_a component through a batch of transforms, then restore it (read back); nothing is saved."""
+    """Shortest distance (mm) and closest points (assembly coords, mm) between two groups of components, plus which pair it falls between. Optional poses temporarily move a top-level group_a component or group_b subassembly through a batch of transforms, then restore it (read back); nothing is saved."""
 
     def op():
         sw, asm = _component_state_target(params)
