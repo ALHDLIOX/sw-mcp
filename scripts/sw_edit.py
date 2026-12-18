@@ -1,5 +1,6 @@
 """Project-centric editing helpers: dimension discovery and local feature repair."""
 from __future__ import annotations
+import math
 
 try:
     from .sw_connect import create_empty_dispatch_variant, get_com_member
@@ -206,3 +207,81 @@ def delete_feature(model, name, *, allow_sketch=True):
         "bodies_before": bodies_before,
         "bodies_after": _body_count(model),
     }
+
+
+def _xyz_mm(value):
+    if not isinstance(value, (list, tuple)) or len(value) not in (2, 3):
+        raise ValueError("Expected [x, y] or [x, y, z] in mm")
+    if any(type(v) not in (float, int) or not math.isfinite(v) for v in value):
+        raise ValueError("Sketch coordinates must be finite numbers")
+    return list(value) if len(value) == 3 else [*value, 0.0]
+
+
+def _point_mm(point):
+    return _xyz_mm([float(get_com_member(point, axis)) * 1000 for axis in "XYZ"])
+
+
+def edit_sketch_points(model, feature_name, moves, *, tolerance_mm=0.05):
+    """Move existing points in sketch space and verify their positions after rebuild."""
+    if not isinstance(moves, list) or not moves:
+        raise ValueError("moves must be a non-empty list")
+    if not math.isfinite(tolerance_mm) or tolerance_mm <= 0:
+        raise ValueError("tolerance_mm must be finite and positive")
+    requests = []
+    for move in moves:
+        if not isinstance(move, dict) or set(move) != {"from", "to"}:
+            raise ValueError("Each move requires from and to coordinates")
+        requests.append((_xyz_mm(move["from"]), _xyz_mm(move["to"])))
+
+    feature = find_feature(model, feature_name)
+    if feature is None or _feature_type(feature) not in {"ProfileFeature", "3DProfileFeature"}:
+        raise ValueError(f"Missing or invalid sketch feature: {feature_name}")
+    mgr = model.SketchManager
+    if getattr(mgr, "ActiveSketch", None) is not None:
+        raise RuntimeError("Exit the current sketch before editing points")
+    model.ClearSelection2(True)
+    if not feature.Select2(False, 0):
+        raise RuntimeError(f"Cannot select sketch: {feature_name}")
+    model.EditSketch()
+    in_sketch = True
+    try:
+        previous = mgr.AddToDB
+        try:
+            mgr.AddToDB = True
+            sketch = getattr(mgr, "ActiveSketch", None)
+            if sketch is None:
+                sketch = get_com_member(feature, "GetSpecificFeature2")
+            points = list(get_com_member(sketch, "GetSketchPoints2") or ())
+            original = [_point_mm(pt) for pt in points]
+            matched = {}
+            for source, target in requests:
+                distances = [math.dist(source, xyz) for xyz in original]
+                hits = [i for i, d in enumerate(distances) if d <= tolerance_mm]
+                if len(hits) != 1 or hits[0] in matched:
+                    reason = f"{len(hits)} matches" if len(hits) != 1 else "duplicate point"
+                    nearest = sorted(range(len(points)), key=distances.__getitem__)[:3]
+                    raise ValueError(f"from {source}: {reason}, nearest mm: {[original[i] for i in nearest]}")
+                matched[hits[0]] = target
+
+            for i, target in matched.items():
+                if not points[i].SetCoords(*(v / 1000 for v in target)):
+                    raise RuntimeError(f"SetCoords failed for {original[i]} -> {target} mm")
+            mgr.InsertSketch(True)
+            in_sketch = False
+            rebuild_ok = bool(get_com_member(model, "EditRebuild3"))
+            results = []
+            # Keep point identity even if the solver reorders or swaps positions.
+            for i, target in matched.items():
+                actual = _point_mm(points[i])
+                if math.dist(actual, target) > tolerance_mm:
+                    raise RuntimeError(f"Sketch point {original[i]} requested {target}, actual {actual} mm "
+                                       "after rebuild. Check fixed points and constraints.")
+                results.append(dict(from_mm=original[i], requested_to_mm=target, actual_mm=actual,
+                                    max_error_mm=max(abs(a-b) for a, b in zip(actual, target))))
+            return dict(feature=feature_name, moved_count=len(results), points=results,
+                        rebuild_ok=rebuild_ok, exited_sketch=True)
+        finally:
+            mgr.AddToDB = previous
+    finally:
+        if in_sketch:
+            mgr.InsertSketch(True)
