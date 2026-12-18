@@ -5037,6 +5037,7 @@ def solidworks_set_material(params: SolidWorksMaterialInput) -> str:
     def op():
         sw, model = _active_model_required()
         result = set_material(sw, model, params.material, params.database, params.configuration)
+        result["status"] = "warn" if result.get("errors") else "ok"
         result["document"] = _model_summary(model)
         return result
 

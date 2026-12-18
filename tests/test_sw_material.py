@@ -257,3 +257,34 @@ def test_boolean_rebuild_property(library, monkeypatch, success):
         with pytest.raises(RuntimeError, match="重建失败"):
             sw_material.set_material(None, PropertyPart(), EXACT, str(library))
         assert events == ["read", "rebuild"]
+
+
+@pytest.mark.parametrize("errors,expected_status", [([], "ok"), (["Mass 读取失败"], "warn")])
+def test_mcp_set_material_normalizes_null_mass_status(monkeypatch, errors, expected_status):
+    import sys
+    from pathlib import Path
+
+    mcp_dir = str(Path(__file__).resolve().parents[1] / "mcp-server")
+    if mcp_dir not in sys.path:
+        sys.path.insert(0, mcp_dir)
+    import server
+
+    part = Part()
+    monkeypatch.setattr(server, "_run_locked", lambda op, fmt, *a, **k: op())
+    monkeypatch.setattr(server, "_active_model_required", lambda: (None, part))
+    monkeypatch.setattr(server, "_model_summary", lambda m: {"title": m.GetTitle})
+    monkeypatch.setattr(
+        server,
+        "set_material",
+        lambda sw, model, material, database, configuration: {
+            "status": None,
+            "material_name": EXACT,
+            "material_database": DB,
+            "errors": list(errors),
+        },
+        raising=False,
+    )
+    payload = server.solidworks_set_material(server.SolidWorksMaterialInput(material=EXACT))
+    assert payload["status"] == expected_status
+    assert payload["material_name"] == EXACT
+    assert payload["document"]["title"] == "sample"
