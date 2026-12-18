@@ -195,7 +195,13 @@ def add_component(asm_model, part_path, x=0, y=0, z=0, config_name="", sw=None, 
                         z,
                     )
                     if component is None:
-                        errors.append("AddComponent 重试: 返回 None")
+                        errors.append("AddComponent5 重试: 返回 None")
+                        try:
+                            component = _add_component4(asm_model, component_path, config_name, x, y, z)
+                            if component is None:
+                                errors.append("AddComponent4 重试: 返回 None")
+                        except Exception as exc:
+                            errors.append(f"AddComponent4 重试: {exc}")
                 else:
                     errors.append("切回装配体: 回读活动文档不是原装配体")
             except Exception as exc:

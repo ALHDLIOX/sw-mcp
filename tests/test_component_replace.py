@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -102,13 +104,44 @@ def test_four_instances_all_replaced_transforms_kept():
     assert all(c["fixed_component"] for c in news)
 
 
-def test_multiple_instances_rejected_without_flag():
-    asm = Asm([Comp("P-1", SRC, 1), Comp("P-2", SRC, 2)])
+def test_replace_one_at_a_time():
+    first, second = Comp("P-1", SRC, 1), Comp("P-2", SRC, 2)
+    asm = Asm([first, second])
     ops, rops, state = make_ops()
-    r = rep.replace_components(None, asm, "P-1", NEW, ops=ops, rops=rops)
-    assert r["status"] == "error" and r["error_code"] == "MULTIPLE_INSTANCES"
-    assert "2 个实例" in r["message"] and "all_instances" in r["message"]
+    calls = []
+
+    def replace(path, config, all_instances, match_type, use_config):
+        calls.append(all_instances)
+        return _do_replace(state, path, True)
+
+    asm.ReplaceComponents2 = replace
+    rops.replace = rep.ReplaceOps().replace
+    for comp, x in [(second, 2), (first, 1)]:
+        r = rep.replace_components(None, asm, comp.Name2, NEW, ops=ops, rops=rops)
+        assert r["status"] == "ok" and r["replaced_count"] == 1
+        assert state["selected"] == [comp]
+        assert comp.path == NEW and comp.fixed and comp.Transform2.ArrayData == _tf(x)
+        assert first.path == (SRC if comp is second else NEW)
+        assert first.Transform2.ArrayData == _tf(1) and second.Transform2.ArrayData == _tf(2)
+    assert calls == [False, False]
+    assert state["applied"] == ["P_v3-2", "P_v3-1"]
+
+
+def test_self_replacement_rejected():
+    asm = Asm([Comp("P-1", SRC, 1)])
+    ops, rops, state = make_ops()
+    r = rep.replace_components(None, asm, "P-1", SRC, ops=ops, rops=rops)
+    assert r["error_code"] == "SAME_COMPONENT_PATH"
     assert state["selected"] == []
+
+
+def test_nested_collateral_replacement():
+    asm = Asm([Comp("SUB-1/K-1", SRC, 1), Comp("SUB-2/K-1", SRC, 2)])
+    ops, rops, state = make_ops()
+    rops.replace = lambda *args: _do_replace({"selected": asm.comps}, NEW, True)
+    r = rep.replace_components(None, asm, "SUB-1/K-1", NEW, ops=ops, rops=rops)
+    assert r["error_code"] == "REPLACEMENT_COUNT_MISMATCH" and "子装配体" in r["message"]
+    assert r["manual_review_required"] and not state["applied"]
 
 
 def test_com_exception_is_short_structured_error():
@@ -120,8 +153,9 @@ def test_com_exception_is_short_structured_error():
     assert "\n" not in r["message"].split("：", 1)[0]
 
 
-def test_unrelated_component_change_detected():
-    other = Comp("Y-1", OTHER, 1)
+@pytest.mark.parametrize("path", [OTHER, NEW, SRC])
+def test_unrelated_component_change_detected(path):
+    other = Comp("Y-1", path, 1)
     asm = Asm([Comp("X-1", SRC, 1), other])
     ops, rops, _ = make_ops()
     orig = rops.replace
@@ -162,7 +196,6 @@ def test_reordered_components_after_replace_still_paired_by_transform():
 
 
 def test_pair_by_transform_rejects_far_pairs_and_modified_flag():
-    import pytest
     with pytest.raises(rep.ReplaceError) as e:
         rep.pair_by_transform([_tf(1)], [_tf(2)])
     assert e.value.code == "PAIRING_FAILED"
