@@ -2853,8 +2853,10 @@ def solidworks_restart(params: SolidWorksRestartInput = SolidWorksRestartInput()
         from scripts.sw_restart import restart_solidworks
 
         _lock_state["operation"] = f"solidworks_restart（重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+        cancelled = getattr(_tool_context, "cancelled", None)
         result = restart_solidworks(confirm=params.confirm, force=params.force, reason="solidworks_restart 调用",
-                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform())
+                                    timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+                                    on_progress=_report_progress, is_cancelled=cancelled.is_set if cancelled else None)
         if result.get("restarted"):
             _forget_restarted_instance()
         return result
@@ -2962,13 +2964,21 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
         return None
     window = float((params.start_timeout_seconds or 120) + 30 + params.release_wait_seconds)
 
+    def protect_new_instance(pid):
+        _preempt_state.update({"until": time.monotonic() + window, "pids": [pid]})
+
     def after_kill(killed):
-        if killed:
-            _preempt_state.update({"until": time.monotonic() + window, "pids": list(killed)})
-        if _acquire_sw_lock(params.release_wait_seconds):
-            held["value"] = True
-            _lock_state["operation"] = f"solidworks_restart（抢占后重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
-            return None
+        deadline = time.monotonic() + params.release_wait_seconds
+        while True:
+            if cancelled and cancelled.is_set():
+                return {"error_code": "SW_RESTART_CANCELLED", "message": "抢占已取消，未启动新实例。"}
+            remaining = max(0.0, deadline - time.monotonic())
+            if _acquire_sw_lock(min(0.25, remaining)):
+                held["value"] = True
+                _lock_state["operation"] = f"solidworks_restart（抢占后重启中，最长约 {int((params.start_timeout_seconds or 120) + 30)} 秒）"
+                return None
+            if time.monotonic() >= deadline:
+                break
         now_holder = dict(_lock_state)
         if now_holder.get("acquired_at") != holder.get("acquired_at"):
             return {"error_code": "SW_RESTART_HOLDER_CHANGED",
@@ -2986,11 +2996,13 @@ def _preempt_restart(params: "SolidWorksRestartInput", holder: Dict[str, Any]) -
     pid = getattr(connect_module, "last_connected_pid", None)
     rebuild_dirty = holder.get("review_clean_paths") if holder.get("tool") == "solidworks_review_active" else None
     try:
+        cancelled = getattr(_tool_context, "cancelled", None)
         result = restart_solidworks(
             confirm=params.confirm, force=True, reason="solidworks_restart 抢占（锁被占用）",
             timeout_seconds=params.start_timeout_seconds, platform=_restart_platform(),
+            on_progress=_report_progress, is_cancelled=cancelled.is_set if cancelled else None,
             only_pids=[pid] if pid else None, preempt=True, rebuild_dirty_paths=rebuild_dirty, before_kill=before_kill,
-            after_kill=after_kill)
+            on_kill_requested=protect_new_instance, after_kill=after_kill)
         result.setdefault("holder", holder)
         if result.get("restarted"):
             _forget_restarted_instance()

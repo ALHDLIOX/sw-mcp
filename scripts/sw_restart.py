@@ -384,8 +384,8 @@ def _timeout_seconds(value: float | None = None, environ: Mapping[str, str] | No
 start_timeout_seconds = _timeout_seconds  # 公开别名：连接时拉起实例沿用同一个启动超时（SW_MCP_RESTART_TIMEOUT，默认 120 秒）
 
 
-def _wait_for_active_object(plat: Platform, prog_id: str, timeout: float) -> tuple[Any, str | None]:
-    """@brief 启动后轮询 ROT 直到 GetActiveObject 取到实例；超时返回 (None, 最后一次错误)。重启和连接时拉起共用。"""
+def _wait_for_launch(plat: Platform, prog_id: str, timeout: float) -> tuple[Any, str | None]:
+    """@brief 启动后轮询 ROT 直到 GetActiveObject 取到实例；超时返回 (None, 最后一次错误)。仅用于连接时拉起。"""
     launched_at = plat.clock()
     last_error = None
     while True:
@@ -416,7 +416,7 @@ def launch_solidworks(prog_id: str = PROG_ID, *, timeout_seconds: float | None =
         raise RestartError("SW_RESTART_EXE_INVALID", f"SLDWORKS.exe 路径含引号，拒绝启动: {executable!r}")
     timeout = _timeout_seconds(timeout_seconds, environ)
     plat.launch(executable)
-    sw, last_error = _wait_for_active_object(plat, prog_id, timeout)
+    sw, last_error = _wait_for_launch(plat, prog_id, timeout)
     if sw is None:
         raise RestartError("SW_LAUNCH_TIMEOUT",
                            f"已启动 {executable}，但 {timeout:.0f} 秒内仍未在 COM 注册表（ROT）里取到 {prog_id}"
@@ -427,12 +427,101 @@ def launch_solidworks(prog_id: str = PROG_ID, *, timeout_seconds: float | None =
 
 # ---------------------------------------------------------------- 重启主流程
 
+Progress = Callable[[int, int, str], None]
+Cancelled = Callable[[], bool]
+
+
+def _ready_pid(sw: Any) -> int | None:
+    # 在带超时的探活线程内完成所有 COM 调用，只把 PID 传回持锁线程。
+    if not _member(sw, "RevisionNumber"):
+        raise RuntimeError("RevisionNumber 尚不可用")
+    try:
+        return int(_member(sw, "GetProcessID")) or None
+    except Exception:
+        return None
+
+
+def _wait_for_active_object(plat: Platform, timeout: float, old_pids: list[int], *,
+                            on_progress: Progress | None = None,
+                            is_cancelled: Cancelled | None = None) -> int | None:
+    """重启后等待 ROT 和 COM 就绪。异步启动时，首次看到新进程前不能断言它已退出。"""
+    deadline = plat.clock() + timeout
+    confirmed_pids: set[int] = set()
+    attempt = 0
+    last_error = None
+    new = None
+
+    def candidates():
+        listed = plat.list_pids()
+        if listed is None:
+            return None
+        # 已确认同会话的进程仍在表中时，无需依赖后续会话查询成功。
+        confirmed_pids.update(pid for pid in listed if pid not in old_pids
+                              and pid not in confirmed_pids and plat.same_session(pid) is True)
+        return [pid for pid in listed if pid in confirmed_pids]
+
+    def check_cancelled():
+        if is_cancelled and is_cancelled():
+            raise RestartError("SW_RESTART_CANCELLED", "已取消等待，启动请求已发出，未再次杀进程。"
+                               "请稍后调用 solidworks_health_check 确认，勿重复重启。")
+
+    def heartbeat():
+        nonlocal attempt, new
+        check_cancelled()
+        attempt += 1
+        if on_progress:
+            on_progress(3 + attempt, 4 + attempt, f"等待 SolidWorks 注册到 ROT 并就绪（第 {attempt} 次）")
+        check_cancelled()
+        new = candidates()
+        if confirmed_pids and new == [] and deadline > plat.clock():
+            # 进程交接时可能短暂为空，枚举失败也不能作为退出证据。
+            plat.sleep(min(0.25, max(0, deadline - plat.clock())))
+            check_cancelled()
+            new = candidates()
+            if new == []:
+                raise RestartError("SW_RESTART_PROCESS_EXITED", "新启动的 SLDWORKS.exe 在 COM 就绪前已退出。",
+                                   {"new_pids": []})
+
+    def wait_for(done: threading.Event, seconds: float):
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if done.wait(min(POLL_INTERVAL_SECONDS, left)):
+                break
+            heartbeat()
+        check_cancelled()
+
+    while True:
+        heartbeat()
+        remaining = deadline - plat.clock()
+        if remaining > 0:
+            result = shared_probe().run(PROG_ID, _ready_pid, remaining, plat.get_active_object, wait_for=wait_for)
+            if result.status == "ok":
+                return result.value or (new[0] if new and len(new) == 1 else None)
+            last_error = result.error or result.status
+        remaining = deadline - plat.clock()
+        if remaining <= 0:
+            message = f"启动后 {timeout:.0f} 秒内 SolidWorks COM 尚未就绪（最后一次错误: {last_error}）。"
+            if new:
+                message += f"进程 {new} 仍在运行，可能仍在启动中，请稍后调用 solidworks_health_check 确认，勿重复重启。"
+            raise RestartError("SW_RESTART_TIMEOUT", message,
+                               {"new_pids": new, "timeout_seconds": timeout, "still_starting": bool(new),
+                                "next_action": "solidworks_health_check"})
+        # 最后一轮留出时间给探查，避免一觉睡到截止时间。
+        interval = POLL_INTERVAL_SECONDS
+        if remaining > interval / 2:
+            interval = min(interval, max(remaining / 2, remaining - interval / 2))
+        plat.sleep(min(interval, remaining))
+
+
 def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: str = "手动调用",
                        auto: bool = False, timeout_seconds: float | None = None,
                        only_pids: list[int] | None = None, unresponsive: bool = False,
                        preempt: bool = False,
+                       on_progress: Progress | None = None,
+                       is_cancelled: Cancelled | None = None,
                        rebuild_dirty_paths: list[str] | None = None,
                        before_kill: Callable[[list[int]], Mapping[str, Any] | None] | None = None,
+                       on_kill_requested: Callable[[int], None] | None = None,
                        after_kill: Callable[[list[int]], Mapping[str, Any] | None] | None = None,
                        platform: Platform | None = None,
                        environ: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -484,6 +573,10 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
 
     started = plat.clock()
     timeout = _timeout_seconds(timeout_seconds, environ)
+    if is_cancelled and is_cancelled():
+        return blocked("SW_RESTART_CANCELLED", "重启已取消，未结束进程。")
+    if on_progress:
+        on_progress(1, 5, "探活 SolidWorks 并检查未存盘文档")
     all_pids = plat.list_pids()
     if all_pids is None:
         return failed("SW_PROCESS_STATE_UNAVAILABLE", "无法枚举 SolidWorks 进程（非 Windows 或枚举失败），已放弃重启。")
@@ -566,18 +659,33 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     note(logging.WARNING, f"重启 SolidWorks（{'自动' if auto else '手动'}）：原因={reason}；"
          f"进程 PID={pids}；exe={executable}；force={force}")
 
-    if before_kill is not None and pids:  # 杀进程前一刻的最后核对：返回字典就放弃，什么都没杀
-        stop = before_kill(list(pids))
-        if stop:
-            extra = dict(stop)
-            return blocked(str(extra.pop("error_code", "SW_RESTART_BEFORE_KILL_REFUSED")),
-                           str(extra.pop("message", "杀进程前的核对未通过，未结束进程")),
-                           documents_before=documents, **extra)
-    for pid in pids:
+    def cancelled_before_launch():
+        return failed("SW_RESTART_CANCELLED", "重启已取消，未启动新实例。", documents_before=documents)
+
+    for index, pid in enumerate(pids):
+        if on_progress:
+            on_progress(2, 5, f"正在停止 SolidWorks 进程 {pid}")
+        if is_cancelled and is_cancelled():
+            return cancelled_before_launch()
+        # 通知期间持锁者可能换人，最后核对通过后直接登记保护并终止进程。
+        if index == 0 and before_kill is not None:
+            stop = before_kill(list(pids))
+            if stop:
+                extra = dict(stop)
+                return blocked(str(extra.pop("error_code", "SW_RESTART_BEFORE_KILL_REFUSED")),
+                               str(extra.pop("message", "杀进程前的核对未通过，未结束进程")),
+                               documents_before=documents, **extra)
+        # 在 taskkill 前登记保护，覆盖系统调用尚未返回时其他请求接手的窗口。
+        if on_kill_requested:
+            on_kill_requested(pid)
         plat.kill(pid)
     deadline = plat.clock() + KILL_WAIT_SECONDS
     remaining = list(pids)
     while remaining and plat.clock() < deadline:
+        if is_cancelled and is_cancelled():
+            return cancelled_before_launch()
+        if on_progress:
+            on_progress(2, 5, f"等待旧进程 {remaining} 退出")
         listed = plat.list_pids()
         if listed is not None:  # 枚举失败不能当成“都退出了”
             remaining = [pid for pid in pids if pid in set(listed)]
@@ -589,6 +697,8 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
     note(logging.INFO, f"已结束进程 {pids}，启动新实例")
     if shared_probe().abandon():  # 卡在旧实例上的探活线程不再有意义，换新线程服务新实例
         note(logging.INFO, "已丢弃卡在旧实例上的探活线程")
+    if is_cancelled and is_cancelled():
+        return cancelled_before_launch()
     if after_kill is not None:  # 没有进程可杀时也调：抢占方要先拿到锁才能拉起，避免和排队的请求各起一个实例
         stop = after_kill(list(pids))
         if stop:
@@ -597,6 +707,10 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
                           str(extra.pop("message", "结束进程后的收尾步骤失败")),
                           killed_pids=pids, documents_before=documents, **extra)
 
+    if on_progress:
+        on_progress(3, 5, "正在启动 SolidWorks")
+    if is_cancelled and is_cancelled():
+        return cancelled_before_launch()
     already = [pid for pid in (plat.list_pids() or []) if pid not in all_pids] if preempt else []
     try:
         if already:
@@ -607,21 +721,12 @@ def restart_solidworks(*, confirm: bool = False, force: bool = False, reason: st
         code = exc.code if isinstance(exc, RestartError) else "SW_RESTART_LAUNCH_FAILED"
         return failed(code, f"旧进程 {pids} 已结束，但启动新实例失败: {exc}；需要手动启动 SolidWorks。",
                       killed_pids=pids, documents_before=documents)
-    sw, last_error = _wait_for_active_object(plat, PROG_ID, timeout)
-    if sw is None:
-        return failed("SW_RESTART_TIMEOUT",
-                      f"启动后 {timeout:.0f} 秒内 SolidWorks 仍未注册到 COM（最后一次错误: {last_error}）；"
-                      "新进程可能仍在加载，未再次杀进程。",
-                      killed_pids=pids, new_pids=plat.list_pids(), timeout_seconds=timeout,
-                      elapsed_seconds=round(plat.clock() - started, 1), documents_before=documents)
-
-    new_pid = None
     try:
-        new_pid = int(_member(sw, "GetProcessID")) or None
-    except Exception:
-        found = [pid for pid in (plat.list_pids() or []) if pid not in all_pids]
-        new_pid = found[0] if len(found) == 1 else None
-    del sw
+        new_pid = _wait_for_active_object(plat, timeout, all_pids, on_progress=on_progress,
+                                          is_cancelled=is_cancelled)
+    except RestartError as exc:
+        return failed(exc.code, exc.message, killed_pids=pids, documents_before=documents,
+                      elapsed_seconds=round(plat.clock() - started, 1), **exc.details)
     memory = plat.memory_mb(new_pid) if new_pid else None
     elapsed = round(plat.clock() - started, 1)
     note(logging.WARNING, f"SolidWorks 已重启并注册到 COM：新 PID={new_pid}，内存={memory} MB，耗时 {elapsed} 秒")
