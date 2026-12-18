@@ -213,6 +213,7 @@ def test_close_all_preserves_unsaved(monkeypatch):
     good = FakeDoc("Good", "/good", dirty=True)
     bad = FakeDoc("Bad", "/bad", dirty=True)
     new = FakeDoc("New", "", dirty=True)
+    bad.Visible = new.Visible = True
     sw = CloseSW([good, bad, new])
     saved = []
 
@@ -304,3 +305,41 @@ def test_duplicate_pathless_titles_are_independent(monkeypatch, dirty):
     result = _close_all(monkeypatch, sw, save=lambda m: True)
     assert not sw.close_names and result["status"] == "partial"
     assert len(result["failed"]) == len(result["still_open"]) == 2
+
+
+@pytest.mark.parametrize("visible", [False, None])
+def test_hidden_pathless_dirty_part_stops_all_closes(monkeypatch, visible):
+    hidden = FakeDoc("New", "", dirty=True)
+    hidden.Visible = visible
+    front = FakeDoc("Front", "/front")
+    front.Visible = True
+    sw = CloseSW([front, hidden], active=front, unload_with={"Front": [hidden]})
+    result = _close_all(monkeypatch, sw, save=lambda m: True)
+    assert not sw.close_names and result["status"] == "partial"
+    assert [d["title"] for d in result["still_open"]] == ["Front", "New"]
+    assert any(d["title"] == "New" and "无路径" in d["reason"] for d in result["failed"])
+
+
+def test_unexpected_unload_preserves_pathless_failure(monkeypatch):
+    new = FakeDoc("New", "", dirty=True)
+    new.Visible = True
+    sw = CloseSW([FakeDoc("Front", "/front"), new], unload_with={"Front": [new]})
+    result = _close_all(monkeypatch, sw, save=lambda m: True)
+    assert result["status"] == "partial" and not result["still_open"]
+    assert result["failed"][0]["title"] == "New"
+
+
+def test_recheck_each_close_skips_newly_dirty_and_unloaded(monkeypatch):
+    first, second, third = [FakeDoc(name, "/" + name) for name in "ABC"]
+    second.Visible = True
+    sw = CloseSW([first, second, third], unload_with={"A": [third]})
+    close = sw.CloseDoc
+
+    def close_and_dirty(name):
+        close(name)
+        second.GetSaveFlag = lambda: True
+
+    sw.CloseDoc = close_and_dirty
+    result = _close_all(monkeypatch, sw, save=lambda m: True)
+    assert sw.close_names == ["/A"] and result["status"] == "partial"
+    assert result["still_open"][0]["title"] == "B" and result["failed"][0]["dirty"]

@@ -701,6 +701,35 @@ def _save_dirty_documents(sw, models, save_doc):
     return models, failures
 
 
+def _indexed_documents(models):
+    """无路径同名文档按出现次数区分，保留意外卸载前记录的每项失败。"""
+    counts = {}
+    for model in models:
+        key = _doc_key(model)
+        if not get_com_member(model, "GetPathName"):
+            counts[key] = counts.get(key, 0) + 1
+            key = (key, counts[key])
+        yield key, model
+
+
+def _check_close_safety(models, failures):
+    """即使关闭普通零件也可能卸载隐藏文档。只有确认可见才允许继续。"""
+    safe = True
+    for key, model in _indexed_documents(models):
+        if key not in failures:
+            if not read_save_flag(model):
+                continue
+            info = _describe(model)
+            reason = "保存后仍有未保存修改" if info["path"] else "无路径，无法原位保存"
+            failures[key] = {**info, "reason": reason}
+        try:
+            if not get_com_member(model, "Visible", None):
+                safe = False
+        except Exception:
+            safe = False
+    return safe
+
+
 def close_all_documents(sw, *, save_changes=False, save_doc=None):
     """严格回读，枚举失败时让异常传到工具层，不能推断文档已全部关闭。"""
     from scripts.sw_step_bodies import title_close_is_safe  # 避免循环导入
@@ -720,36 +749,39 @@ def close_all_documents(sw, *, save_changes=False, save_doc=None):
 
     for _ in range(3):
         targets = []
-        # 工程图和装配体都可能连带卸载隐藏模型，无法确认安全时保留容器。
-        protect = save_changes and (failures or any(read_save_flag(m) for m in models))
-        for model in models:
-            key = _doc_key(model)
-            info = _describe(model)
-            name = info["path"] or info["title"]
-            if key in failures or not name or (save_changes and info["dirty"]):
+        for key, model in _indexed_documents(models):
+            name = get_com_member(model, "GetPathName") or get_com_member(model, "GetTitle")
+            if name:
+                targets.append((get_com_member(model, "GetType") != 2, not read_visible(model), name, key))
+        attempted = False
+        for _, _, name, key in sorted(targets, key=lambda target: target[:3]):
+            if save_changes and not _check_close_safety(models, failures):
+                errors["bulk"] = "未保存文档隐藏或可见性未知，已停止关闭"
+                break
+            model = dict(_indexed_documents(models)).get(key)
+            if model is None or key in failures:
                 continue
-            if protect and info["type"] in (2, 3):
+            if failures and get_com_member(model, "GetType") in (2, 3):
                 errors[key] = "可能卸载未保存的模型"
                 continue
-            if not info["path"] and not title_close_is_safe(sw, name, ""):
+            if not get_com_member(model, "GetPathName") and not title_close_is_safe(sw, name, ""):
                 errors[key] = "标题不唯一，无法安全关闭"
                 continue
-            targets.append((info["type"] != 2, not read_visible(model), key, name))
-        if not targets:
-            break
-        for _, _, key, name in sorted(targets):
+            attempted = True
             try:
                 close_by_name(sw, name)
             except Exception as exc:
                 errors[key] = str(exc)
-        models = read_open_documents(sw, strict=True)
+            # 前一次关闭可能卸载或弄脏队列中其他文档。
+            models = read_open_documents(sw, strict=True)
+        if not attempted or (save_changes and "bulk" in errors):
+            break
 
     still_open = []
     failed = []
-    for model in read_open_documents(sw, strict=True):
+    for key, model in _indexed_documents(read_open_documents(sw, strict=True)):
         info = _describe(model)
         still_open.append(info)
-        key = _doc_key(model)
         failure = failures.pop(key, None)
         if failure:
             reason = failure["reason"]
