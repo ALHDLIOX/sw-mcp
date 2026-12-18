@@ -19,10 +19,11 @@ def session(tmp_path, monkeypatch):
                         GetSaveFlag=False, Extension=Obj(NeedsRebuild2=True)))
     root, sub, part = docs
     part.GetPartBox = lambda _: [0., 0., 0., 1., 1., 1.]
+    part.ConfigurationManager = Obj(ActiveConfiguration=Obj(Name="Short"))
     part.Extension.CreateMassProperty = lambda: Obj(Volume=1.)
     sub.Extension.NeedsRebuild2 = lambda: False
     matrix = Obj(ArrayData=[0.] * 16)
-    child = Obj(Name2="sub-1/part-1", Transform2=matrix, GetPathName=part.GetPathName)
+    child = Obj(Name2="sub-1/part-1", ReferencedConfiguration="Short", Transform2=matrix, GetPathName=part.GetPathName)
     root.GetComponents = lambda _: [child, Obj(Name2="sub-1", Transform2=Obj(ArrayData=[0.] * 16),
                                              GetPathName=sub.GetPathName)]
     sub.GetComponents = lambda _: [child]
@@ -224,3 +225,37 @@ def test_missing_snapshot_for_excluded_part_does_not_block(session):
     result = rebuild_check(sw, root, save_dirty=True, only_paths=[root.GetPathName])
     assert result["status"] == "ok"
     assert result["saved_paths"] == [root.GetPathName]
+
+
+@pytest.mark.parametrize("multiple", [False, True], ids=["long-vs-short", "long-and-short"])
+def test_uncovered_part_configuration_blocks_save(session, multiple):
+    sw, root = session
+    part = sw.GetDocuments[2]
+    instances = root.GetComponents(False)
+    if multiple:
+        instances.append(Obj(Name2="part-2", GetPathName=part.GetPathName,
+                             ReferencedConfiguration="Long", Transform2=Obj(ArrayData=[0.] * 16)))
+    else:
+        instances[0].ReferencedConfiguration = "Long"
+    root.GetComponents = lambda _: instances
+
+    result = rebuild_check(sw, root, save_dirty=True)
+    assert result["status"] == "blocked" and not sw.saved and not result["backups"]
+    assert any(part.GetPathName in error and "Long" in error for error in result["geometry_errors"])
+    override = rebuild_check(sw, root, save_dirty=True, allow_save_on_geometry_change=True)
+    assert override["status"] == "ok" and part.GetPathName in override["saved_paths"]
+    assert override["geometry_errors"] == result["geometry_errors"]
+
+
+def test_diagnosis_ignores_unrelated_unmeasurable_part(session, tmp_path):
+    sw, root = session
+    other = Obj(GetTitle="other", GetPathName=str(tmp_path / "other"), GetType=1,
+                GetSaveFlag=False, Extension=Obj(NeedsRebuild2=False))
+    sw.GetDocuments.append(other)
+    result = rebuild_check(sw, root)
+    assert result["geometry_changed"] is False and not result["geometry_errors"]
+    sw.GetDocuments[2].GetPartBox = lambda _: None
+    result = rebuild_check(sw, root)
+    assert result["geometry_changed"] is True
+    assert len(result["geometry_errors"]) == 1
+    assert sw.GetDocuments[2].GetPathName in result["geometry_errors"][0]

@@ -54,6 +54,46 @@ def _geometry(model):
     return result
 
 
+def _part_references(model, rows, *, configurations):
+    """Group all nested instances by literal part path in the active assembly."""
+    references = {}
+    components = model.GetComponents(False)
+    if components is None:
+        raise ValueError("Component list unavailable")
+    for component in components:
+        path = get_com_member(component, "GetPathName")
+        if not path:
+            continue
+        key = _path_key(path)
+        if key not in rows or rows[key][1]["type"] != 1:
+            continue
+        names = references.setdefault(key, set())
+        if configurations:
+            try:
+                name = get_com_member(component, "ReferencedConfiguration")
+            except Exception:
+                name = None
+            names.add(name or "<unknown>")
+    return references
+
+
+def _configuration_errors(model, rows, candidates):
+    references = _part_references(model, rows, configurations=True)
+    for key in candidates:
+        if key not in references:
+            continue
+        doc, row = rows[key]
+        try:
+            manager = get_com_member(doc, "ConfigurationManager")
+            active = get_com_member(get_com_member(manager, "ActiveConfiguration"), "Name")
+        except Exception:
+            active = None
+        uncovered = references[key] - {active}
+        if uncovered:
+            yield (f"{row['path']}: active configuration {active or '<unknown>'}, "
+                   f"uncovered configurations: {', '.join(sorted(uncovered))}")
+
+
 def _compare(before, after):
     return [{"item": key, "before": before.get(key), "after": after.get(key)}
             for key in sorted(before.keys() | after.keys())
@@ -132,7 +172,12 @@ def rebuild_check(sw, model, *, save_dirty=False, backup_dir=None, check_geometr
             return snapshots
         targets = {None: model}
         if assembly:
-            targets.update({key: doc for key, (doc, row) in rows.items() if row["type"] == 1})
+            # Any session part may become a save candidate. Diagnostics only need referenced parts.
+            try:
+                keys = rows if save_dirty else _part_references(model, rows, configurations=False)
+            except Exception as exc:
+                return {None: str(exc)}
+            targets.update({key: rows[key][0] for key in keys if rows[key][1]["type"] == 1})
         for key, doc in targets.items():
             try:
                 values = _geometry(doc)
@@ -157,11 +202,11 @@ def rebuild_check(sw, model, *, save_dirty=False, backup_dir=None, check_geometr
                                        for _, row in rows.values() if row[flag]]
     result["newly_dirty"] = [row["path"] or row["title"] for key, (_, row) in after.items()
                              if row["dirty"] and (key not in before or not before[key][1]["dirty"])]
-    candidates = _candidates(after, allowed, result["skipped"]) if save_dirty else list(after)
+    candidates = _candidates(after, allowed, result["skipped"]) if save_dirty else final.keys()
     if check_geometry:
         targets = [None]
         if assembly:
-            targets.extend(k for k in candidates if after[k][1]["type"] == 1)
+            targets.extend(k for k in candidates if k is not None and after[k][1]["type"] == 1)
         for key in targets:
             if key is None:
                 path = get_com_member(model, "GetPathName")
@@ -179,7 +224,15 @@ def rebuild_check(sw, model, *, save_dirty=False, backup_dir=None, check_geometr
         return dict(result, status="failed", message="EditRebuild3 failed")
     if not save_dirty:
         return result
-    if result["geometry_errors"] or (result["geometry_changed"] and not allow_save_on_geometry_change):
+    snapshot_failed = bool(result["geometry_errors"])
+    if assembly and any(after[k][1]["type"] == 1 for k in candidates):
+        try:
+            result["geometry_errors"].extend(_configuration_errors(model, after, candidates))
+        except Exception as exc:
+            result["geometry_errors"].append(f"Cannot verify referenced configurations: {exc}")
+        if result["geometry_errors"]:
+            result["geometry_changed"] = True
+    if snapshot_failed or (result["geometry_changed"] and not allow_save_on_geometry_change):
         return dict(result, status="blocked", message=(
             "Geometry changed or unavailable. Protection covers this rebuild only. "
             "Review the model manually before saving. Do not retry blindly."))
