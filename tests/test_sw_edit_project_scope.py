@@ -143,9 +143,12 @@ class DeleteModel:
     def __init__(self):
         self.Extension = self
         self.sketch = FakeFeature("S", "3DProfileFeature")
+        self.sketch.GetChildren = lambda: ()
+        self.fillet = FakeFeature("Round", "Fillet")
+        self.leave_sketch = False
         self.cut = FakeFeature("Cut1", "RevCut")
         self.cut.GetFirstSubFeature = lambda: self.sketch
-        self.items = [self.sketch, self.cut, FakeFeature("Other", "ProfileFeature")]
+        self.items = [self.sketch, self.cut, self.fillet, FakeFeature("Other", "ProfileFeature")]
         self.calls = []
         for item in self.items:
             item.Select2 = lambda *args, target=item: self.select(target)
@@ -169,6 +172,8 @@ class DeleteModel:
         self.calls.append(flags)
         self.items.remove(self.selected)
         if flags & 1:
+            self.items.remove(self.fillet)
+        if flags & 2 and not self.leave_sketch:
             self.items.remove(self.sketch)
         return True
 
@@ -178,20 +183,55 @@ class DeleteModel:
         return True
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_delete_revcut_absorbed(fallback):
+@pytest.mark.parametrize("absorbed,children,call", [
+    (False, False, "Cut1"),
+    (False, True, 1),
+    (True, False, 2),
+    (True, True, 3),
+])
+def test_delete_revcut_options(absorbed, children, call):
     model = DeleteModel()
-    if fallback:
-        def leave_sketch(flags):
-            model.calls.append(flags)
-            model.items.remove(model.selected)
-            return True
-        model.DeleteSelection2 = leave_sketch
+    result = delete_feature(model, "Cut1", delete_absorbed=absorbed, delete_children=children)
+    assert result["success"] and model.calls == [call]
+    assert (model.fillet not in model.items) == children
+    assert (model.sketch not in model.items) == absorbed
+    assert result["deleted_sketches"] == (["S"] if absorbed else [])
+    assert result["deleted_features"] == ["Cut1"] + (["S"] if absorbed else []) + (["Round"] if children else [])
+
+
+@pytest.mark.parametrize("sharing", ["none", "absorbed", "reference"])
+def test_residual_sketch(sharing):
+    model = DeleteModel()
+    model.leave_sketch = True
+    if sharing == "absorbed":
+        model.fillet.GetFirstSubFeature = lambda: model.sketch
+    elif sharing == "reference":
+        model.sketch.GetChildren = lambda: (model.fillet,)
     result = delete_feature(model, "Cut1", delete_absorbed=True)
-    assert result["success"] and not result["sketch_kept"]
-    assert result["deleted_features"] == ["Cut1", "S"]
-    assert result["deleted_sketches"] == ["S"]
-    assert model.calls == ([1, "S"] if fallback else [1])
+    shared = sharing != "none"
+    assert result["success"] and result["sketch_kept"] == shared
+    assert result["retained_shared_sketches"] == (["S"] if shared else [])
+    assert result["deleted_sketches"] == ([] if shared else ["S"])
+    assert result["failed_sketches"] == []
+    assert model.calls == ([2] if shared else [2, "S"])
+
+
+def test_unverified_references_prevent_cleanup():
+    model = DeleteModel()
+    model.leave_sketch = True
+    del model.sketch.GetChildren
+    result = delete_feature(model, "Cut1", delete_absorbed=True)
+    assert not result["success"] and result["failed_sketches"] == ["S"]
+    assert model.calls == [2]
+
+
+@pytest.mark.parametrize("kind", ["Blend", "BlendCut", "ProfileFeature", "3DProfileFeature"])
+def test_direct_delete_classification(kind):
+    model = DeleteModel()
+    model.items[-1]._type = kind
+    result = delete_feature(model, "Other")
+    assert result["success"] and result["deleted_features"] == ["Other"]
+    assert result["deleted_sketches"] == (["Other"] if kind.endswith("ProfileFeature") else [])
 
 
 def test_rollback_keeps_sketch():

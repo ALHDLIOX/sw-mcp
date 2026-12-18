@@ -27,6 +27,10 @@ _FOLDER_TYPES = {
     "Tables",
 }
 
+# swDeleteSelectionOptions_e
+SW_DELETE_CHILDREN = 1
+SW_DELETE_ABSORBED = 2
+
 _SKETCH_TYPES = {"ProfileFeature", "3DProfileFeature"}
 
 _DELETABLE_TYPES = {
@@ -34,6 +38,8 @@ _DELETABLE_TYPES = {
     "RevCut",
     "Sweep",
     "SweepCut",
+    "Blend",
+    "BlendCut",
     "Loft",
     "LoftCut",
     "Rib",
@@ -229,28 +235,41 @@ def delete_feature(model, name, *, allow_sketch=True, delete_absorbed=False, del
     features_before = _feature_count(model)
     before, owners = _snapshot(model)
     sketches = [key for key, parents in owners.items() if name in parents]
-    flags = (1 if delete_absorbed else 0) | (2 if delete_children else 0)
+    flags = (SW_DELETE_ABSORBED if delete_absorbed else 0) | (SW_DELETE_CHILDREN if delete_children else 0)
     rebuild = _delete_selected(model, feature, name, feature_type, flags)
     after, remaining_owners = _snapshot(model)
+    shared = set()
     if delete_absorbed and name not in after:
         for sketch in sketches:
             # 不强制删除共享草图或仍被其他特征吸收的草图。
-            if owners[sketch] != {name} or sketch in remaining_owners or sketch not in after:
+            if sketch not in after:
+                continue
+            if owners[sketch] != {name} or sketch in remaining_owners:
+                shared.add(sketch)
                 continue
             residual = find_feature(model, sketch)
             if residual is not None and _feature_type(residual) == before[sketch]:
+                try:
+                    children = get_com_member(residual, "GetChildren")
+                except Exception:
+                    # 无法确认引用关系时，保留草图并报告清理失败。
+                    continue
+                if children:
+                    shared.add(sketch)
+                    continue
                 rebuild = _delete_selected(model, residual, sketch, before[sketch])
                 after, remaining_owners = _snapshot(model)
 
     features_after = _feature_count(model)
     gone = name not in after
     kept = [key for key in sketches if key in after]
+    failed = [key for key in kept if delete_absorbed and gone and key not in shared]
     removed = [key for key in dict.fromkeys([name, *before]) if key not in after]
     error = None
     if not gone:
         error = f"删除失败，特征仍存在: {name}"
-    elif delete_absorbed and kept:
-        error = f"特征已删除，但吸收草图仍存在: {kept}"
+    elif failed:
+        error = f"特征已删除，但吸收草图仍存在: {failed}"
     return {
         "success": error is None,
         **({"error": error} if error else {}),
@@ -259,8 +278,10 @@ def delete_feature(model, name, *, allow_sketch=True, delete_absorbed=False, del
         "delete_absorbed": delete_absorbed,
         "delete_children": delete_children,
         "sketch_kept": bool(kept),
+        "retained_shared_sketches": [key for key in kept if key in shared],
+        "failed_sketches": failed,
         "deleted_features": removed,
-        "deleted_sketches": [key for key in removed if key in owners],
+        "deleted_sketches": [key for key in removed if before.get(key) in _SKETCH_TYPES],
         "feature_name": name,
         "feature_type": feature_type,
         "deleted": gone,
