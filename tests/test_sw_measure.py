@@ -431,3 +431,51 @@ def test_fit_requested_but_not_satisfied():
     result = sw_measure.check_tolerance_fit(shaft_mm=10.05, hole_mm=10.0, fit="clearance")
 
     assert result["fit_satisfied"] is False
+
+
+@pytest.mark.parametrize("before,after", [(False, True), (True, True), (False, False)])
+def test_interference_body_and_save_flag(before, after):
+    assembly = FakeAssembly(1)
+    manager = assembly.InterferenceDetectionManager
+    assembly.GetSaveFlag = lambda: after if manager.done_called else before
+
+    def body():
+        assert not manager.done_called
+        return types.SimpleNamespace(GetBodyBox=lambda: (-.001, .002, .003, .005, .006, .009))
+
+    item = types.SimpleNamespace(Volume=0, Components=[], GetInterferenceBody=body)
+    manager.GetInterferences = lambda: [item]
+    result = sw_measure.inspect_interference(assembly)
+    entry = result["items"][0]
+    assert entry["bounds_source"] == "interference_body"
+    assert entry["bounds_mm"] == {
+        "min": [-1, 2, 3], "max": [5, 6, 9], "size": [6, 4, 6], "center": [2, 4, 6],
+    }
+    assert result["dirty_before"] is before
+    assert result["dirty_after"] is after
+    assert result["marked_dirty"] is (not before and after)
+    assert ("save_changes=false" in result.get("dirty_warning", "")) == result["marked_dirty"]
+
+
+def test_interference_component_bounds_fallback():
+    assembly = FakeAssembly(2)
+
+    def component(box):
+        def get_box(planes, sketches):
+            assert planes is sketches is False
+            return box
+        return types.SimpleNamespace(Name2="A", GetPathName="", GetBox=get_box)
+
+    first = component((0, 0, 0, .01, .02, .03))
+    second = component((.005, .01, .03, .02, .04, .06))
+    assembly.InterferenceDetectionManager.GetInterferences = lambda: [
+        types.SimpleNamespace(Volume=0, Components=[first, other], GetInterferenceBody=lambda: None)
+        for other in (second, component((0, 1)))
+    ]
+    overlap, missing = sw_measure.inspect_interference(assembly)["items"]
+    assert overlap["bounds_source"] == "component_box_intersection"
+    assert overlap["bounds_mm"] == {
+        "min": [5, 10, 30], "max": [10, 20, 30], "size": [5, 10, 0], "center": [7.5, 15, 30],
+    }
+    assert missing["bounds_source"] == "unavailable"
+    assert missing["bounds_mm"] is None

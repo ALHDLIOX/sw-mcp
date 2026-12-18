@@ -308,6 +308,57 @@ def collect_exact_part_bounding_box(model):
         return _bounding_box_result(error=f"精确外形回读失败: {exc}")
 
 
+def _save_flag(model):
+    try:
+        return bool(get_com_member(model, "GetSaveFlag"))
+    except Exception:
+        return False
+
+
+def _read_box(obj, method, *args):
+    try:
+        box = [float(v) * _MM_PER_M for v in get_com_member(obj, method, *args)]
+    except Exception:
+        return None
+    if len(box) != 6 or not all(map(math.isfinite, box)):
+        return None
+    if any(a > b for a, b in zip(box[:3], box[3:])):
+        return None
+    return box
+
+
+def _interference_bounds(item, components):
+    # 临时干涉体仅在 Done 前有效。组件框交集只用于粗略定位。
+    source = "interference_body"
+    for name in ("GetInterferenceBody", "InterferenceBody"):
+        try:
+            body = get_com_member(item, name)
+        except Exception:
+            continue
+        box = _read_box(body, "GetBodyBox")
+        if box is not None:
+            low, high = box[:3], box[3:]
+            break
+    else:
+        if len(components) != 2:
+            return None, "unavailable"
+        first, second = [_read_box(c, "GetBox", False, False) for c in components]
+        if first is None or second is None:
+            return None, "unavailable"
+        low = list(map(max, first[:3], second[:3]))
+        high = list(map(min, first[3:], second[3:]))
+        if any(a > b for a, b in zip(low, high)):
+            return None, "unavailable"
+        source = "component_box_intersection"
+
+    return {
+        "min": [round(v, 3) for v in low],
+        "max": [round(v, 3) for v in high],
+        "size": [round(b - a, 3) for a, b in zip(low, high)],
+        "center": [round((a + b) / 2, 3) for a, b in zip(low, high)],
+    }, source
+
+
 def inspect_interference(asm_model, treat_subassemblies_as_components=False,
                          treat_coincidence_as_interference=False, include_volume=True):
     """
@@ -341,6 +392,8 @@ def inspect_interference(asm_model, treat_subassemblies_as_components=False,
         "errors": [],
     }
 
+    dirty_before = _save_flag(asm_model)
+    result.update(dirty_before=dirty_before, dirty_after=dirty_before, marked_dirty=False)
     try:
         asm_model.ClearSelection2(True)
         interference = get_com_member(asm_model, "InterferenceDetectionManager")
@@ -353,11 +406,17 @@ def inspect_interference(asm_model, treat_subassemblies_as_components=False,
         return result
 
     try:
-        interference.TreatSubAssembliesAsComponents = bool(treat_subassemblies_as_components)
-        interference.TreatCoincidenceAsInterference = bool(treat_coincidence_as_interference)
-        interference.IgnoreHiddenBodies = False
-        interference.ShowIgnoredInterferences = True
-        interference.IncludeMultibodyPartInterferences = False
+        settings = {
+            "TreatSubAssembliesAsComponents": bool(treat_subassemblies_as_components),
+            "TreatCoincidenceAsInterference": bool(treat_coincidence_as_interference),
+            "IgnoreHiddenBodies": False,
+            "ShowIgnoredInterferences": True,
+            "IncludeMultibodyPartInterferences": False,
+        }
+        for name, value in settings.items():
+            current = _safe_member(interference, name)
+            if current is None or bool(current) != value:
+                setattr(interference, name, value)
         result["options"].update(ignore_hidden_bodies=False,
                                  show_ignored_interferences=True,
                                  include_multibody_part_interferences=False)
@@ -375,11 +434,13 @@ def inspect_interference(asm_model, treat_subassemblies_as_components=False,
                 if not math.isfinite(volume_m3) or volume_m3 < 0:
                     raise RuntimeError(f"无效干涉体积: {volume_m3}")
                 entry["volume_mm3"] = _round(volume_m3 * (_MM_PER_M**3), 6)
-            components = get_com_member(item, "Components")
+            raw_components = get_com_member(item, "Components")
+            components = list(raw_components) if raw_components is not None else []
+            entry["bounds_mm"], entry["bounds_source"] = _interference_bounds(item, components)
             entry["components"] = [
                 {"name": get_com_member(component, "Name2"),
                  "path": get_com_member(component, "GetPathName")}
-                for component in (components if components is not None else [])
+                for component in components
             ]
             items.append(entry)
     except Exception as exc:
@@ -390,6 +451,12 @@ def inspect_interference(asm_model, treat_subassemblies_as_components=False,
             interference.Done()
         except Exception as exc:
             result["errors"].append(f"结束干涉检查失败: {exc}")
+        dirty_after = _save_flag(asm_model)
+        result.update(dirty_after=dirty_after, marked_dirty=not dirty_before and dirty_after)
+        if result["marked_dirty"]:
+            result["dirty_warning"] = (
+                "干涉检查已将装配体标为未保存（dirty），如未修改模型，关闭时请传 save_changes=false。"
+            )
 
     if result["errors"]:
         return result
