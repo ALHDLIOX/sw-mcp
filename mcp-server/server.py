@@ -5704,11 +5704,11 @@ class SetVisibilityInput(VisibilityScope):
 
 
 @mcp.tool(
-    name="solidworks_list_visible_sketches_and_ref_geom",
+    name="solidworks_list_visible_sketch_ref",
     title="List Visible Sketches and Reference Geometry",
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
-def solidworks_list_visible_sketches_and_ref_geom(params: VisibilityScope = VisibilityScope()) -> str:
+def solidworks_list_visible_sketch_ref(params: VisibilityScope = VisibilityScope()) -> str:
     """List visible sketches and reference geometry in the active part or assembly, grouping instances by document path."""
 
     def op():

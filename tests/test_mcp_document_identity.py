@@ -68,7 +68,7 @@ def test_global_document_or_subprocess_operations_remain_blocked():
                  "solidworks_close_documents", "solidworks_document_units",
                  "solidworks_add_component", "solidworks_review_active", "solidworks_pack_and_go",
                  "solidworks_build_round_sweeps", "solidworks_import_step_part",
-                 "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies"):
+                 "solidworks_replace_component", "solidworks_exclude_reviewed_bodies"):
         assert policy.needs_active_document_identity(name)
         assert not policy.supports_document_identity(name)
 

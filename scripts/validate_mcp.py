@@ -24,13 +24,14 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_PATH = ROOT / "mcp-server" / "server.py"
 DISCOVERY_TOOLS = {"sw_search_tools", "sw_describe_tool", "sw_call_tool"}
+MAX_TOOL_NAME_LENGTH = 40
 
 REQUIRED_TOOLS = {
     "solidworks_generate_drawing_from_recipe",
     "solidworks_inspect_native_geometry",
     "solidworks_build_round_sweeps",
     "solidworks_import_step_part",
-    "solidworks_replace_component_preserving_transform",
+    "solidworks_replace_component",
     "solidworks_exclude_reviewed_bodies",
     "cadstudio_read_artifact",
     "cadstudio_resolve_backend",
@@ -142,6 +143,10 @@ async def _check_full(session: ClientSession) -> str:
     missing = sorted(REQUIRED_TOOLS - names)
     if missing:
         raise AssertionError("完整模式缺少工具: " + ", ".join(missing))
+    too_long = sorted((name, len(name)) for name in names if len(name) > MAX_TOOL_NAME_LENGTH)
+    if too_long:
+        details = ", ".join(f"{name} ({length})" for name, length in too_long)
+        raise AssertionError(f"完整模式存在超过 {MAX_TOOL_NAME_LENGTH} 字符上限的工具名: {details}")
     return f"完整模式 {len(names)} 个工具可见。"
 
 

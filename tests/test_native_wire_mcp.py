@@ -19,7 +19,7 @@ NATIVE_TOOLS = {
     "solidworks_inspect_native_geometry",
     "solidworks_build_round_sweeps",
     "solidworks_import_step_part",
-    "solidworks_replace_component_preserving_transform",
+    "solidworks_replace_component",
     "solidworks_exclude_reviewed_bodies",
 }
 
@@ -93,7 +93,7 @@ def test_native_results_preserve_success_and_save_facts(operation, monkeypatch, 
         "dry_run": ("solidworks_build_round_sweeps", native.BuildInput(expected_document_path=target, spec_path=str(spec))),
         "build": ("solidworks_build_round_sweeps", native.BuildInput(expected_document_path=target, spec_path=str(spec), dry_run=False)),
         "exclude": ("solidworks_exclude_reviewed_bodies", native.DeleteInput(expected_document_path=target, body_names=["Body1"])),
-        "replace": ("solidworks_replace_component_preserving_transform", native.ReplaceInput(expected_document_path=target, component_name="Part-1", replacement_path=str(component))),
+        "replace": ("solidworks_replace_component", native.ReplaceInput(expected_document_path=target, component_name="Part-1", replacement_path=str(component))),
         "import": ("solidworks_import_step_part", native.ImportInput(expected_document_path=target, step_path=str(step), output_path=str(tmp_path / "imported.sldprt"))),
     }
     backend_result = {"status": "ready" if operation == "dry_run" else "ok", "save_requested": operation == "import", "manual_review_required": True}
