@@ -67,7 +67,7 @@
     {"id": "native-geometry", "query": "读取原生几何实体名称", "expect": "solidworks_inspect_native_geometry", "top1": true},
     {"id": "round-sweep", "query": "创建圆截面扫描", "expect": "solidworks_build_round_sweeps", "top1": true},
     {"id": "import-step", "query": "导入 STEP 零件", "expect": "solidworks_import_step_part", "top1": true},
-    {"id": "replace-component", "query": "替换组件并保持变换", "expect": "solidworks_replace_component_preserving_transform", "top1": true},
+    {"id": "replace-component", "query": "替换组件并保持变换", "expect": "solidworks_replace_component", "top1": true},
     {"id": "exclude-bodies", "query": "排除已审视的实体", "expect": "solidworks_exclude_reviewed_bodies", "top1": true},
     {"id": "en-interference", "query": "interference check", "expect": "solidworks_interference_check", "top1": true},
     {"id": "en-bom", "query": "export assembly bom", "expect": "solidworks_export_assembly_bom", "top1": true},

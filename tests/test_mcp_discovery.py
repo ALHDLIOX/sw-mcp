@@ -64,12 +64,35 @@ def _save(gate: ToolGate, path: str = "D:/work/part.SLDPRT", **extra):
     return asyncio.run(gate.call_tool("solidworks_create_basic_part", arguments))
 
 
+MAX_TOOL_NAME_LENGTH = 40
+
+
+def _assert_tool_names_within_limit(names, source: str) -> None:
+    too_long = sorted((name, len(name)) for name in set(names) if len(name) > MAX_TOOL_NAME_LENGTH)
+    assert not too_long, (
+        f"{source} 存在超过 {MAX_TOOL_NAME_LENGTH} 字符上限的工具名: "
+        + ", ".join(f"{name} ({length} chars)" for name, length in too_long)
+    )
+
+
 def test_policy_covers_every_registered_tool():
     """新增工具若没登记副作用，必须在这里失败，而不是发布后默认放行。"""
     import server
 
     registered = set(server._gate._tools) - set(DISCOVERY_TOOLS)
     assert registered == set(policy.registered_names())
+
+
+def test_all_registered_tool_names_within_length_limit():
+    """客户端会附加 24 字符 MCP 前缀并受 64 字符上限约束，所有工具名不得超过 40 字符。"""
+    import server
+
+    full_gate = ToolGate(server._gate._manager, mode="full", approval_mode="auto")
+    full_names = [tool.name for tool in full_gate.list_tools()]
+    assert full_names
+    _assert_tool_names_within_limit(full_names, "MCP server full mode")
+    _assert_tool_names_within_limit(server._gate._tools.keys(), "MCP server registry")
+    _assert_tool_names_within_limit(policy.registered_names(), "policy.py")
 
 
 def test_read_tool_runs_without_approval(tmp_path):
@@ -612,6 +635,9 @@ def test_stdio_full_mode_keeps_legacy_surface(tmp_path):
         assert len(names) == 89
         assert names.isdisjoint(DISCOVERY_TOOLS)
         assert "solidworks_save_document" in names
+        assert "solidworks_list_visible_sketch_ref" in names
+        assert "solidworks_replace_component" in names
+        _assert_tool_names_within_limit(names, "stdio full mode")
 
     asyncio.run(_with_session(_stdio_env(tmp_path, "full"), handler))
 
@@ -653,7 +679,7 @@ def test_flat_arguments_get_params_wrapper_hint():
 
 
 @pytest.mark.parametrize("query,expected", [
-    ("外露草图", "solidworks_list_visible_sketches_and_ref_geom"),
+    ("外露草图", "solidworks_list_visible_sketch_ref"),
     ("隐藏草图", "solidworks_set_sketch_ref_visibility"),
     ("显示参考几何", "solidworks_set_sketch_ref_visibility"),
 ])

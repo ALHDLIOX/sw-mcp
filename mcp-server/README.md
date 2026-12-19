@@ -373,7 +373,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_replace_imported_body` | 原地替换零件里唯一的导入实体（STEP → `CreateFeatureFromBody3`），保留的是零件文件和内部 ID（装配体里组件不丢、不会变成 ID 不匹配）；**引用旧导入实体面/边的配合和尺寸会断（错误码 51），替换后需要重新配合**。先备份（默认零件旁带时间戳子目录），特征树里还有别的建模特征就拒绝且不改动；回读体积、面数、包围盒与 STEP 对比。给 `parent_assembly_path` 时替换前后各读一遍父装配体（含子装配体）所有配合的错误码，返回新断掉的配合清单（名字、类型、错误码），重建并干涉检查（不保存父装配体）；配合断了不算失败、照常保存（顶层 `mates_newly_broken` 给计数；不给父装配体时固定在 `warnings` 里提示配合未检查），`revert_if_mates_break=true` 才恢复零件、不保存（有新断、配合消失或读不到的变多都算）。失败时报停在哪一步、备份在哪、零件是否被改，并用 `ReloadOrReplace` 从磁盘重载恢复、回读特征树和实体数核对后如实报 `reverted`；临时 STEP 文档有路径按路径关，没有路径时先改成一次性的唯一标题再按它关（与零件同名也能关掉）；改不了才退回“标题唯一且与零件不同名才按标题关”，关不掉如实提示 | 是，覆盖保存零件 |
 | `solidworks_inspect_hole_features` | 读取 B-Rep 孔段、复合孔、槽端圆弧并验证孔位 | 否 |
 | `solidworks_inspect_features` | 只读：特征树（名字、类型、压缩状态、visible（shown/hidden/unknown）、父子，按树的顺序，顶层不进组件）、草图（基准面名或面所属特征 + 法向、线段数、是否完全定义）、文件依赖（名字、路径、缺失标记）；`include` 选读哪些，`document_path` 可指已打开文档（不打开、不激活），`max_features` 超了截断并标明 | 否 |
-| `solidworks_list_visible_sketches_and_ref_geom` | 列出活动文档外露草图与参考几何，默认递归已加载组件，按路径合并实例，报告压缩和未加载项。types 可选 ProfileFeature、3DProfileFeature、RefPlane、RefAxis、RefPoint、CoordSys | 否 |
+| `solidworks_list_visible_sketch_ref` | 列出活动文档外露草图与参考几何，默认递归已加载组件，按路径合并实例，报告压缩和未加载项。types 可选 ProfileFeature、3DProfileFeature、RefPlane、RefAxis、RefPoint、CoordSys | 否 |
 | `solidworks_set_sketch_ref_visibility` | targets 按 feature_name 和可选 document_path 指定目标，visible 默认隐藏，true 显示。hide_all=true 批量隐藏，可用 types 限定，recursive=false 仅活动文档。逐项回读，检查 failed 和 modified_documents，不自动保存。多文档写入暂不支持服务端文档身份审批 | 是 |
 | `solidworks_add_rotary_motor` | 在活动装配体中新建 Motion Study 并添加匀速旋转马达 | 是 |
 | `solidworks_inspect_motion_studies` | 读取算例、马达/外力数量和结果新鲜度 | 否 |

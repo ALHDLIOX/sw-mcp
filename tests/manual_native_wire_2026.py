@@ -196,7 +196,7 @@ try:
     old_name = str(get(first, "Name2"))
     old_row = next(c for c in state["components"] if c["name"] == old_name)
     asm_hash = hashlib.sha256(asm_path.read_bytes()).hexdigest()
-    result = call("solidworks_replace_component_preserving_transform", native.ReplaceInput(expected_document_path=str(asm_path), component_name=old_name, replacement_path=str(imported_path)))
+    result = call("solidworks_replace_component", native.ReplaceInput(expected_document_path=str(asm_path), component_name=old_name, replacement_path=str(imported_path)))
     current = next(c for c in result["components"] if c["path"].lower() == str(imported_path).lower())
     assert result["transform_preserved"] is True and current["fixed_component"] is True
     assert max(abs(a-b) for a,b in zip(current["transform"], old_row["transform"])) < 1e-10

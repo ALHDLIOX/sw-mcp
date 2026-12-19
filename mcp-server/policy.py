@@ -48,7 +48,7 @@ _READ: frozenset[str] = frozenset({
     "solidworks_get_selection",
     "solidworks_measure_clearance",
     "solidworks_inspect_features",
-    "solidworks_list_visible_sketches_and_ref_geom",
+    "solidworks_list_visible_sketch_ref",
 })
 
 _WRITE: frozenset[str] = frozenset({
@@ -105,7 +105,7 @@ _WRITE: frozenset[str] = frozenset({
     "solidworks_add_rotary_motor",
     "solidworks_build_round_sweeps",
     "solidworks_import_step_part",
-    "solidworks_replace_component_preserving_transform",
+    "solidworks_replace_component",
     "solidworks_exclude_reviewed_bodies",
     "solidworks_activate_document",
     "solidworks_set_component_state",
@@ -173,7 +173,7 @@ _ACTIVE_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_set_custom_properties", "solidworks_export_assembly_bom",
     "solidworks_pack_and_go", "solidworks_review_active", "solidworks_create_hole_feature",
     "solidworks_add_rotary_motor", "solidworks_build_round_sweeps", "solidworks_import_step_part",
-    "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",
+    "solidworks_replace_component", "solidworks_exclude_reviewed_bodies",
     "solidworks_set_component_state", "solidworks_create_ref_plane",
     "solidworks_import_step_into_active",
     "solidworks_replace_imported_body",
@@ -189,7 +189,7 @@ _UNSUPPORTED_DOCUMENT_WRITES: frozenset[str] = frozenset({
     "solidworks_set_sketch_ref_visibility",  # 活动文档身份无法覆盖所有子文档
     # 关闭全部文档需要绑定完整文档集合。原生子进程还需独立绑定 PID 与输入文件状态。
     "solidworks_close_documents", "solidworks_build_round_sweeps", "solidworks_import_step_part",
-    "solidworks_replace_component_preserving_transform", "solidworks_exclude_reviewed_bodies",
+    "solidworks_replace_component", "solidworks_exclude_reviewed_bodies",
     "solidworks_document_units", "solidworks_add_component", "solidworks_review_active",
     "solidworks_pack_and_go", "solidworks_import_step_into_active", "solidworks_replace_imported_body",
 })
