@@ -1,372 +1,174 @@
 # sw-mcp
 
-Personal fork of [wzyn20051216/solidworks-automation-skill](https://github.com/wzyn20051216/solidworks-automation-skill), maintained at [ALHDLIOX/sw-mcp](https://github.com/ALHDLIOX/sw-mcp). Original MIT license and attribution are preserved.
+面向 SolidWorks 桌面自动化的 MCP Server，兼含上游继承的 Skill、无 CAD 开放格式工具与桌面端源码。
 
-### Reusable native engineering drawings
+本仓库（[ALHDLIOX/sw-mcp](https://github.com/ALHDLIOX/sw-mcp)）是 [wzyn20051216/solidworks-automation-skill](https://github.com/wzyn20051216/solidworks-automation-skill) 的个人维护 Fork，保留原有 MIT 许可与作者版权。
 
-Use a checked-in JSON recipe instead of generating another one-off COM script:
-
-```powershell
-python scripts/draw_from_recipe.py --recipe examples/peek_bracket_drawing.json --model output/peek_bracket/model/PEEK_CONNECTING_BRACKET.SLDPRT --out-dir output/peek_bracket/delivery --version 2024
-```
-
-The recipe defines model entities, associative dimensions, view positions and literal title fields, and optional `section_views` (section views from a model-coordinate cut line), and notes with a leader and dimensions that pick model points or edges by model coordinates (projected into the view, nearest entity, tolerance-checked; horizontal, vertical, aligned). The runner uses one SolidWorks session, a simple six-field A3 title block, saved-file dimension readback, final PDF text checks and a PNG preview. Existing outputs are protected. MCP clients can call `solidworks_generate_drawing_from_recipe` with the same JSON. See [the maintained workflow](subskills/solidworks-engineering-drawing/references/recipe-workflow.md).
-
-Local products belong under `output/<part-or-task>/`: `model/` for native models and exchange formats, `delivery/` for the current drawing/PDF/preview, `history/` for older runs, and `verification/` or `debug/` for evidence. The entire `output/` tree is Git-ignored; repository commits contain source, skills and reusable recipes only. Choose a new delivery subdirectory for a new revision rather than overwriting an accepted run.
-
-**AI Skill + MCP toolkit for reliable desktop CAD automation.**
-
-让 Codex、Claude、Cursor 等 Agent 通过自然语言调用真实 CAD 软件，并对执行结果进行验证与追踪。
-
-> Tool success is not treated as task success.
-
-工具调用成功，不代表任务真的完成；需要 Review 的任务会经过结果验证后再交付。
-
-当前发布版本为 **v2.2.0**。本版交付 SolidWorks 实时执行预览、AutoCAD 中文字体与 DXF 制图检查报告，以及 Codex 只读权限、筋特征、可选实例附着回退和孔失败诊断改进。工程阶段复核继续保留。技能 ZIP、MCPB、CAD Studio 安装版与便携版使用同版运行时。下载和升级见 [v2.2.0 发布说明](docs/releases/v2.2.0.md)。
-
-CAD Studio 会对各生产执行器统一检查交付文件是否为本轮新增或内容已变化；旧文件拒绝交付，证据不足转为待复核。扫描范围、兼容性与验证方法见[本轮交付门禁](references/delivery-freshness.md)。
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![GitHub Release](https://img.shields.io/github/v/release/wzyn20051216/solidworks-automation-skill)](https://github.com/wzyn20051216/solidworks-automation-skill/releases)
-[![GitHub Stars](https://img.shields.io/github/stars/wzyn20051216/solidworks-automation-skill?style=flat)](https://github.com/wzyn20051216/solidworks-automation-skill)
-[![MCP](https://img.shields.io/badge/MCP-stdio--server-blue)](mcp-server/README.md)
-[![CI](https://github.com/wzyn20051216/solidworks-automation-skill/actions/workflows/windows-release.yml/badge.svg)](https://github.com/wzyn20051216/solidworks-automation-skill/actions/workflows/windows-release.yml)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20streamable--http-blue)](mcp-server/README.md)
 
-```text
-User → Agent (Codex / Claude / Cursor) → Skill / MCP → Execution Core → CAD → Artifacts + Evidence
-```
+## 核心能力与架构
 
-AI 负责理解意图、查证 API、规划步骤；Execution Core 保证执行过程可追踪、可验证、失败可恢复。
+本 Fork 以 `mcp-server/server.py` 为主入口，重点维护工具发现、跨机传输、防卡死恢复和可复用工程图配方。
 
----
+### MCP 工具面与暴露模式
 
-## See It In Action
+服务端在 `mcp-server/policy.py` 与 `mcp-server/server.py` 中登记了 89 个命名工具（25 个只读、58 个写操作、6 个破坏性操作），所有工具名均控制在 40 字符以内（当前最长 39 字符，由 `scripts/validate_mcp.py` 校验）。
 
-<p align="center">
-  <img src="assets/showcase/solidworks-engineering-drawing-demo.gif" alt="代码驱动 SolidWorks 生成复杂测试件与 GB/T 工程图" width="900">
-</p>
+- **默认发现模式（`SW_MCP_DISCOVERY=search`）**：`tools/list` 只返回 3 个入口（`sw_search_tools`、`sw_describe_tool`、`sw_call_tool`），客户端按需检索并调用全部 89 个工具，减少初始上下文占用。
+- **完整模式（`SW_MCP_DISCOVERY=full`）**：直接暴露全部 89 个命名工具，适合需要客户端逐工具展示权限提示的场景。
+- **策略与审批（`SW_MCP_APPROVAL`）**：默认 `auto`（发现模式走 `task`，完整模式走 `client`），也可设为 `server`（本地逐次审批账本）、`elicit` 或 `off`。写操作与破坏性操作经过同一套策略分级。
 
-一个真实流程：自然语言需求 → Agent 调用 Skill → SolidWorks 生成原生 `SLDPRT + SLDDRW` → 导出 PDF → 自动复核尺寸与证据。
+### 本地与跨机传输
 
-| 案例 | 能力 | 状态 |
+服务端同时支持 `stdio` 与 `--transport streamable-http` 两种传输，共用同一套工具注册表和执行检查。
+
+- **本机模式（`stdio`，默认）**：由本机 MCP 客户端作为子进程启动，适合客户端与 SolidWorks 位于同一台 Windows 主机。
+- **跨机模式（`--transport streamable-http`）**：通过 HTTP 端点 `/mcp` 暴露工具（需安装可选依赖 `uvicorn`），适合 Mac 或 Linux 客户端经 SSH 隧道或内网调用 Windows 宿主上的 SolidWorks。非回环监听强制要求 `SW_MCP_TOKEN` 和显式 `--allow-host`。
+
+### 并发隔离与防卡死机制
+
+SolidWorks 是单实例桌面 COM 应用，不支持多客户端并发调用。服务端从线程池、串行锁、探活和抢占重启四个环节控制稳定性：
+
+- **专用线程池**：同步工具在 16 线程的 SW 工具池执行，`solidworks_recover` 与 `solidworks_health_check` 走独立的 2 线程诊断池，单个卡住的调用不会阻塞事件循环。
+- **全局串行锁**：所有 SolidWorks COM 操作串行排队，锁被占用时后续请求最多等待 300 秒，超时返回 `SolidWorksBusyTimeout`。
+- **连接前探活与卡死自动重启**：每次连接先在独立后台探活线程读取实例响应（超时由 `SW_MCP_PROBE_TIMEOUT` 控制，默认 12 秒）；已注册实例连续满足卡死证据达 `SW_MCP_HUNG_RESTART_SECONDS`（默认 300 秒）时才自动重启，可设 `SW_MCP_AUTO_RESTART=0` 关闭。
+- **手动恢复与抢占重启**：`solidworks_recover` 不拿锁即可读取锁状态并枚举或关闭阻塞对话框；`solidworks_restart` 支持强杀重连（需 `confirm=true`，存在未存盘文档或读不到文档时需 `force=true`）。当只读工具或白名单只写预览工具卡死占锁时，`solidworks_restart(confirm=true, force=true)` 会在等待 `lock_timeout_seconds`（默认 60 秒）后执行抢占重启，正在写入或保存文档的持锁操作不会被抢占。
+
+### 可复用工程图配方
+
+给已有 `SLDPRT` 出图时，本 Fork 用 JSON 配方代替一次性 COM 脚本，提供 CLI（`scripts/draw_from_recipe.py`）和 MCP（`solidworks_generate_drawing_from_recipe`）两个入口。
+
+- 配方定义视图位置与比例、基于模型实体或模型坐标选点/选边的关联尺寸（水平、竖直、对齐、直径）、可选剖视图（`section_views`）、带指引线注释和六字段 A3 标题栏。
+- 执行器在单次 SolidWorks 会话内完成出图、保存重开尺寸回读、最终 PDF 文字校验与 PNG 预览渲染，并保护已有输出文件不被覆盖。
+- 本地运行产物统一放在 `output/<part-or-task>/`（已在 `.gitignore` 中忽略，不入库）：`model/` 放原生模型与交换格式，`delivery/` 放当前工程图、PDF 和预览，`history/` 放旧版，`verification/` 或 `debug/` 放核对证据。
+
+## 主要工具分组
+
+服务端暴露的 89 个工具按用途分为六组，完整工具清单、参数与副作用分级见 [`mcp-server/README.md`](mcp-server/README.md) 与 [`capabilities.yaml`](capabilities.yaml)。
+
+| 分组 | 代表工具 | 用途 |
 |---|---|---|
-| [M6×1 真实螺纹孔](subskills/solidworks-threaded-holes/README.md) | Metric Tap Thread，重建后回读 | `verified` |
-| [CNC 多圆角/倒角安装座](subskills/solidworks-fillet-chamfer-cnc/README.md) | 语义选边、可变半径、face/full-round/setback | `stable` |
-| [标准渐开线直齿轮](references/gears.md) | 模数/齿数/压力角驱动实体 | `pilot` |
+| 建模与草图 | `solidworks_create_basic_part`、`solidworks_sketch_and_extrude`、`solidworks_revolve`、`solidworks_create_hole_feature`、`solidworks_create_ref_plane`、`solidworks_fillet`、`solidworks_chamfer`、`solidworks_shell`、`solidworks_pattern`、`solidworks_mirror_feature`、`solidworks_edit_sketch_points`、`solidworks_update_dimension`、`solidworks_extrude_sketch`、`solidworks_delete_feature`、`solidworks_build_round_sweeps` | 零件建模、草图编辑、参考面、孔槽、局部返修与尺寸修改 |
+| 装配与配合 | `solidworks_add_component`、`solidworks_set_component_fixed`、`solidworks_set_component_state`、`solidworks_add_coincident_mate`、`solidworks_add_distance_mate`、`solidworks_add_concentric_mate`、`solidworks_import_step_into_active`、`solidworks_import_step_part`、`solidworks_replace_imported_body`、`solidworks_replace_component`、`solidworks_add_rotary_motor` | 插入/定位组件、添加配合、STEP 导入替换与旋转马达算例 |
+| 检查、测量与清理 | `solidworks_inspect_features`、`solidworks_list_visible_sketch_ref`、`solidworks_set_sketch_ref_visibility`、`solidworks_rebuild_check`、`solidworks_interference_check`、`solidworks_measure_clearance`、`solidworks_mass_properties`、`solidworks_bounding_box`、`solidworks_get_selection`、`solidworks_list_dimensions`、`solidworks_set_material`、`solidworks_set_custom_properties`、`solidworks_inspect_configurations`、`solidworks_review_active` | 特征树检查、外露草图/参考几何清理、重建核对、干涉与间隙测量、材质属性与多视角预览 |
+| 工程图与导出 | `solidworks_generate_drawing_from_recipe`、`solidworks_generate_drawing`、`solidworks_review_drawing`、`solidworks_inspect_drawing`、`solidworks_export_active`、`solidworks_batch_export_files`、`solidworks_export_assembly_bom`、`solidworks_pack_and_go` | 配方或 DrawingSpec 出图、图纸审查、多格式导出、BOM 与 Pack and Go |
+| 连接、文档与恢复 | `solidworks_health_check`、`solidworks_connect`、`solidworks_recover`、`solidworks_restart`、`solidworks_lookup_api`、`solidworks_list_documents`、`solidworks_open_document`、`solidworks_new_document`、`solidworks_activate_document`、`solidworks_save_document`、`solidworks_close_documents` | 环境诊断、连接/重启、卡死恢复、API 查证与文档生命周期管理 |
+| 无 CAD 开放格式与复核 | `cadstudio_write_open_format`、`cadstudio_create_ocp_loft`、`cadstudio_create_ocp_surface`、`cadstudio_build_dxf_preview_scene`、`cadstudio_read_artifact`、`cadstudio_check_dfm`、`cadstudio_check_drc`、`cadstudio_check_routing`、`cadstudio_prepare_fea`、`cadstudio_run_fea`、`design_spec_validate`、`design_spec_build` | OCCT 无头几何写入、DXF 预览、产物取回与 DFM/DRC/Routing/FEA 复核 |
 
----
+## 快速开始
 
-## Prerequisites
+### 环境要求
 
-| 项 | 要求 | 检查方法 |
-|---|---|---|
-| 操作系统 | Windows 10/11 x64 | 原生 `SLDPRT` / `SLDASM` / `SLDDRW` 依赖 SolidWorks COM，其他系统仅可用开放格式能力 |
-| Python | 3.10+（本机真机验收使用 3.12） | `python -V` |
-| Node.js | 20+（工作台、MCP 注册与 Skill 安装器） | `node -v` |
-| Git | 任意较新版本（安装器通过 `git clone` / `git pull` 获取与更新仓库） | `git --version` |
-| SolidWorks | 原生建模需本机安装并许可；按能力查看 [已验证版本](capabilities.yaml) | `python scripts/cad_doctor.py` |
-| AutoCAD | 可选，仅 DWG/DXF 子技能需要 | — |
+- **操作系统与 CAD**：原生 SolidWorks COM 工具需要 Windows 10/11 和本机已安装并获得许可的 SolidWorks（安装后至少手动启动一次完成 COM 注册）。仅调用无 CAD 开放格式工具时不要求安装 SolidWorks。
+- **Python**：3.10 及以上。
+- **Node.js**：可选，20 及以上，仅在使用 MCP 多客户端自动注册脚本、Skill 安装器或前端构建时需要。
 
-安装 Python 依赖：
-
-```powershell
-python -m pip install -r requirements.txt
-# 只有开放格式（OCCT）能力才需要：
-python -m pip install -r requirements-occt.txt
-```
-
-只读环境自检（不会打开或关闭 CAD）：
-
-```powershell
-python scripts/cad_doctor.py           # 发现的安装路径、版本、COM 注册状态
-python scripts/sw_capability_probe.py  # 类型库与能力清单
-```
-
-模板与材料库**默认自动探测**，不需要写死路径。只有非标准安装位置才需要
-[`config/runtime.example.json`](config/runtime.example.json) 与 `SOLIDWORKS_TYPELIB_DIRS`，
-见 [`config/README.md`](config/README.md)。
-
----
-
-## Quick Start
-
-三种入口**任选其一**即可，不需要同时启动。
-
-### Option 1 — Skill
-
-```powershell
-npx github:ALHDLIOX/sw-mcp --target claude
-```
-
-该命令获取本仓库并执行根目录的 `install.js`（`package.json` 的 `bin` 入口）。
-
-**默认行为（安全优先，2026-10-28 起）**：
-
-- 只装到**已经存在** skills 目录的客户端（`.agents` / `.claude` / `.codex` / `.cursor` / `.openclaw`）；
-  一个都没检测到时**不会替你创建目录**，而是提示改用 `--target` 显式指定。
-- 目标目录已存在但**不是本仓库的 git 检出**（手动放置、解压、或其他来源）时，
-  **拒绝安装且不删除任何文件**。
-- 由本仓库安装的目录用 `git pull --ff-only` 更新；无法快进时**只报告，不删除**。
-- 默认自动安装 Python 依赖；Windows 上没有 Python 3.10+ 时尝试使用 winget 为当前用户安装 Python 3.12。失败时给出提示；`--no-install-deps` 可关闭此行为。
-- 非 Windows 平台默认拒绝（SolidWorks COM 不可用）；确需使用开放格式能力加 `--allow-non-windows`。
-
-| 参数 | 作用 |
-|---|---|
-| `--target claude,codex` | 装到指定客户端；`all` 表示全部支持项 |
-| `--dry-run` | 只打印将要执行的动作，不写盘 |
-| `--install-deps` | 安装 `requirements.txt` + `mcp-server/requirements.txt`（默认） |
-| `--no-install-deps` | 不自动安装 Python 和 Python 依赖 |
-| `--no-register-mcp` | 跳过 MCP 配置注册（默认注册，覆盖前自动备份 `.bak-<时间戳>`） |
-| `--force-reinstall` | 旧目录先改名为 `.bak-<时间戳>` 再重装（**不删除**） |
-
-安装使用 `git clone --depth 1`，只取工作树、不拉完整历史。仓库完整工作树约 13 MB，
-其中 `apps/`（桌面端源码，约 6 MB）与 Skill 运行无关。
-若 `npx` 在当前网络环境不可用，改用下方 Option 2 的克隆方式，再执行 `node install.js`。
-
-### Option 2 — MCP
-
-支持 MCPB 的 Windows 桌面客户端可导入发布页的标准 `.mcpb` 扩展。若当前发行尚未附带该文件，也可从 Git 检出构建。首次安装、`uv` 准备和构建方法见 [MCPB 扩展说明](mcp-server/README.md#windows-mcpb-扩展)。
+### 克隆、安装依赖与只读自检
 
 ```powershell
 git clone https://github.com/ALHDLIOX/sw-mcp.git
 cd sw-mcp
 python -m pip install -r requirements.txt -r mcp-server/requirements.txt
-node mcp-server/register_all_ai_mcp.js --help          # 查看全部参数
+
+# 仅在使用无 CAD 开放格式（OCCT）工具时安装：
+python -m pip install -r requirements-occt.txt
+```
+
+运行只读环境自检（不会启动或关闭 SolidWorks）：
+
+```powershell
+python scripts/cad_doctor.py
+python scripts/sw_capability_probe.py
+```
+
+模板与材料库默认自动探测；非标准安装路径配置见 [`config/README.md`](config/README.md) 与 [`config/runtime.example.json`](config/runtime.example.json)。
+
+### 接入 MCP：本机 stdio
+
+自动注册到 Codex、Claude Code、Claude Desktop、Cursor 或 Windsurf（写入前会生成 `.bak` 备份）：
+
+```powershell
 node mcp-server/register_all_ai_mcp.js --clients codex,claude-code,cursor
 ```
 
-注册脚本会写入对应客户端的 MCP 配置，并在写入前生成 `.bak` 备份；加 `--strict` 可让任一客户端失败时非零退出。
+或在客户端配置中直接以 stdio 方式拉起服务端：
 
-### Option 3 — CAD Studio 桌面版
-
-本 Fork 的新出图功能目前通过源码使用；桌面版可按 [`apps/workbench-ui/README.md`](apps/workbench-ui/README.md) 构建。上游安装包不包含本 Fork 的新增配方入口。
-
-桌面端启动本地执行器时，如果 Windows 没有可用的 Python 3.10+，会尝试通过 winget 为当前用户安装 Python 3.12；无法安装时显示错误。环境诊断仍只读。SolidWorks 必须由用户另行安装并具备许可；API 查证所需的 7-Zip、Python 包和可验证的本地 API Help 按需自动配置，详情见 [`references/api-lookup.md`](references/api-lookup.md)。
-
-> **Choose one entry point. You do not need to run all three.**
-
-| 入口 | 适合谁 | 需要 GUI | 典型用法 |
-|---|---|---|---|
-| **Skill** | 支持 skill 导入的 Agent 客户端 | 否 | 自然语言驱动 SolidWorks |
-| **MCP** | Codex / Claude / Cursor / Windsurf 等 MCP 客户端 | 否 | Agent 自动 Tool Calling |
-| **CAD Studio** | 需要图形界面管理项目/任务/预览/交付 | 是 | 桌面端提交任务 |
-
-三者是**平级入口**，共用同一套能力清单（`capabilities.yaml`）、脚本与证据系统。安装后可用 `python scripts/cad_doctor.py` 做环境诊断；详细安装与 CLI 见 [`docs/CAD_STUDIO_USER_MANUAL.md`](docs/CAD_STUDIO_USER_MANUAL.md)。
-
----
-
-## Why This Project
-
-LLM 会规划，但常见的 AI CAD 自动化有几个真实问题：
-
-- LLM 会规划，但不会真正操作桌面 CAD 软件
-- Tool 返回 `success` 不代表任务真的完成
-- CAD API 版本、环境、Backend 差异复杂
-- 固定 Tool 集合覆盖不完所有工程需求
-- Agent 执行过程通常不可追踪、不可审计
-
-本项目的解法：
-
-| 问题 | 方案 |
-|---|---|
-| 自然语言 → 真实操作 | Skill / MCP 接入真实 COM 与后端 |
-| Tool success ≠ Task success | Verification-first completion |
-| Backend 失败 | Backend Router + Recovery Decision |
-| 能力缺失 | Capability Gap → 交还 Agent 查证 |
-| 执行不可追踪 | 结构化 Trace |
-| 是否可靠 | Golden Workflow Eval |
-
----
-
-## Architecture
-
-```text
-User / Agent
-  ↓
-Skill / MCP
-  ↓
-Execution Core（Capability · Verification · Recovery Decision · Trace）
-  ↓
-Backend Router
-  ↓
-Python COM / C# / OCCT
-  ↓
-CAD Software
-  ↓
-Artifacts + Evidence
+```powershell
+python mcp-server/server.py
 ```
 
-- **Root Skill** = 通用能力、规则与执行基础设施（连接、建模、审查、MCP）。
-- **Subskills** = 专项领域工作流（工程图、螺纹孔、CNC 圆角、VibeCAD、AutoCAD），由 Root Skill 按需调用，不需要用户手动启动。
-- **Execution Core** = 内部可靠执行层：统一状态、结果验证、失败恢复决策与执行追踪。它是内部实现，**不是独立服务、不需要用户启动**。
-- **Capability Gap** = 找不到能力时结构化返回 `CAPABILITY_GAP`，交还 Agent 查证，而不是「做不了」：
+### 接入 MCP：跨机 streamable-http
 
-  ```text
-  Existing Tools → Tool Composition → Backend Fallback → Capability Gap
-    → Agent 查 references / 官方 API / SDK → 最小实现 → Verification
-  ```
+在运行 SolidWorks 的 Windows 主机上安装 `uvicorn` 并启动 HTTP 传输：
 
-  Execution Core 自身**不会自动联网执行未知代码**。
+```powershell
+python -m pip install uvicorn
+$env:SW_MCP_TOKEN = "<替换为随机共享密钥>"
+python mcp-server/server.py --transport streamable-http --host 127.0.0.1 --port 8000 --output-root "C:\cad-output"
+```
 
-详细：[`docs/architecture/execution-core.md`](docs/architecture/execution-core.md)
+在 Mac 或 Linux 客户端通过 SSH 端口转发访问 `http://127.0.0.1:8000/mcp`，并在请求头附带 `Authorization: Bearer <共享密钥>`。如果需要直接监听非回环地址（如 `--host 0.0.0.0`），必须同时设置 `SW_MCP_TOKEN` 并通过 `--allow-host` 指定允许的 Host。完整参数、审批账本与远端产物取回见 [`mcp-server/README.md`](mcp-server/README.md)。
 
----
+### 运行可复用工程图配方
 
-## Reliability
+```powershell
+# 离线校验配方格式
+python scripts/draw_from_recipe.py --recipe examples/peek_bracket_drawing.json --validate-only
 
-当前附带 **43 个 deterministic reliability scenarios**（12 nominal + 31 robustness），
-覆盖正常执行、故障注入、后端回退、能力缺口与策略门禁；由 `golden-workflows.yaml` 的 12 个 workflow 派生。
+# 在 Windows 真机调用 SolidWorks 生成工程图、PDF 和 PNG 预览
+python scripts/draw_from_recipe.py --recipe examples/peek_bracket_drawing.json --model output/peek_bracket/model/PEEK_CONNECTING_BRACKET.SLDPRT --out-dir output/peek_bracket/delivery --version 2024
+```
 
-| Metric | Current baseline |
+配方字段、剖视图与模型坐标选边规则见 [`subskills/solidworks-engineering-drawing/references/recipe-workflow.md`](subskills/solidworks-engineering-drawing/references/recipe-workflow.md)。
+
+## 验证与运行边界
+
+离线测试和真机验收不能互相替代：
+
+- **离线测试与托管 CI**：`.github/workflows/windows-release.yml` 运行在 GitHub 托管的 `windows-2022` 环境中，包含 `governance-gate`、`python-tests`（`pytest`、`scripts/validate_skill.py`、`scripts/validate_mcp.py`、`scripts/release_check.py`）、`frontend-tests`、`rust-tests`、`package-build`，并汇总为必需检查 `test-and-build`。托管 CI 不安装也不启动真实 SolidWorks 或 AutoCAD。
+- **Windows 真机验收**：原生 COM 建模、装配、干涉检查、工程图与运动算例必须在装有许可 SolidWorks 的 Windows 主机上执行验收。各项能力已记录的验证版本（含 2024、2026 等不同条目）、状态等级（`verified` / `stable` / `pilot` / `blocked`）与具体限制以 [`capabilities.yaml`](capabilities.yaml) 为准。换机器或换版本前应先跑自检，并按实际目标任务复核产物。
+
+本地离线基础检查命令：
+
+```powershell
+python scripts/validate_skill.py
+python scripts/validate_mcp.py
+python -m pytest -q
+```
+
+## 继承自上游的其余组件
+
+仓库保留了上游的配套组件，按需取用即可：
+
+- **Skill 与子技能**：根目录 [`SKILL.md`](SKILL.md) 与 [`subskills/`](subskills/) 组织了工程图、螺纹孔、CNC 圆角、VibeCAD 等专项工作流；可通过 `npx github:ALHDLIOX/sw-mcp --target claude` 或克隆后执行 `node install.js` 安装，索引见 [`SUBSKILLS.md`](SUBSKILLS.md)。
+- **CAD Studio 桌面端源码**：[`apps/workbench-ui/`](apps/workbench-ui/README.md) 为 React + Tauri 桌面工作台源码。本 Fork 目前直接从源码维护，不分发预编译安装包；构建与使用见 [`apps/workbench-ui/README.md`](apps/workbench-ui/README.md) 和 [`docs/CAD_STUDIO_USER_MANUAL.md`](docs/CAD_STUDIO_USER_MANUAL.md)。
+- **无 SolidWorks 开放格式能力**：通过 OCCT/OCP 隔离进程无头读写 `STEP`、`IGES`、`BREP`、`STL`、`OBJ`、`GLB`、`DXF`、`SVG`、`PDF`、`PNG` 并输出几何与 SHA-256 证据，不生成原生 `SLDPRT` / `SLDASM` / `SLDDRW`，详情见 [`capabilities.yaml`](capabilities.yaml)。
+- **AutoCAD 子技能**：位于 [`subskills/autocad-automation/README.md`](subskills/autocad-automation/README.md)，提供无头 DXF 预览以及受限的 AutoCAD 2024 脚本和 .NET 桥接能力（ActiveX COM 路径当前仍受限，具体边界见 [`capabilities.yaml`](capabilities.yaml)）。
+
+## 文档导航
+
+| 主题 | 文档 |
 |---|---|
-| Nominal workflow | 12/12 first-pass（baseline v4，warning 归 guardrail，等待人工复核） |
-| Injected false-completion cases | all detected |
-| Escaped false completion | 0 in current deterministic benchmark |
-| Regression suite | 当前方案 B 验证记录见 [可靠性修复与验收](docs/architecture/scheme-b-reliability.md) |
+| MCP 配置、审批、防卡死与全部 89 个工具 | [`mcp-server/README.md`](mcp-server/README.md) |
+| 可复用工程图配方工作流 | [`subskills/solidworks-engineering-drawing/references/recipe-workflow.md`](subskills/solidworks-engineering-drawing/references/recipe-workflow.md) |
+| 能力矩阵与版本限制 | [`capabilities.yaml`](capabilities.yaml) |
+| 原生圆截面路径与 STEP 替换工具 | [`docs/native-wire-tools.md`](docs/native-wire-tools.md) |
+| 子技能索引 | [`SUBSKILLS.md`](SUBSKILLS.md) |
+| 执行层架构与可靠性评估 | [`docs/architecture/execution-core.md`](docs/architecture/execution-core.md) · [`docs/architecture/v2-evaluation.md`](docs/architecture/v2-evaluation.md) |
+| API 查证与排障 | [`references/api-lookup.md`](references/api-lookup.md) · [`references/troubleshooting.md`](references/troubleshooting.md) |
+| 模板与非标准路径配置 | [`config/README.md`](config/README.md) |
+| CAD Studio 桌面端源码与手册 | [`apps/workbench-ui/README.md`](apps/workbench-ui/README.md) · [`docs/CAD_STUDIO_USER_MANUAL.md`](docs/CAD_STUDIO_USER_MANUAL.md) |
+| 示例与配方样例 | [`examples/`](examples/) · [`examples/peek_bracket_drawing.json`](examples/peek_bracket_drawing.json) |
+| 贡献说明 | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
-> 这是 **deterministic engineering benchmark**（Fake Handler/Reviewer + 故障注入），
-> 不是生产 SLA 或真实用户成功率。详见 [`docs/architecture/v2-evaluation.md`](docs/architecture/v2-evaluation.md)。
+## License & Attribution
 
-### 验证边界（Verification Boundary）
-
-本项目的验证分三层，**结论不能跨层套用**：
-
-| 层 | 在哪里跑 | 覆盖什么 | 不覆盖什么 |
-|---|---|---|---|
-| L1 离线回归 | 任意机器 | `pytest`（全量，当前 1045 项）、`evals/runner.py`（12 workflow / 43 scenario）、治理单测（当前 93 项） | 需要 SolidWorks / AutoCAD 进程的一切 |
-| L2 托管 CI | GitHub 托管 `windows-2022` | 与 L1 相同，外加前端/ Rust 构建与发布契约检查；作业名 `test-and-build`，是 `main` 的**唯一必需状态检查** | 真实 CAD 执行 |
-| L3 真实 CAD 验收 | **仅维护者本机**（Windows 11 + SolidWorks 2026 SP01.1） | Golden 五轮真机、装配/工程图/运动算例等真机回归 | 其它机器、其它版本 |
-
-必须明确的三点：
-
-1. **远端不存在 CAD 真机执行证据。** 仓库没有自托管 Runner，`Windows CAD Regression` 工作流为手动触发、
-   **不是必需检查**，当前无法执行。任何"远程 CAD CI 已通过"的表述都是错的。
-2. **本机通过 ≠ 跨机器通过。** 换一台机器请按 `Prerequisites` 与 `docs/CAD_STUDIO_USER_MANUAL.md` 重新自检，
-   不要直接引用维护者的验收结论。
-3. **L2 通过 ≠ 治理闭环。** 必需检查只保护 `main`；指向特性分支的 PR（含 stacked PR）不受该规则约束。
-
-近期原生 SolidWorks 回归以 **2026 SP1.1** 为基线，部分能力另有 **2024** 真机记录。以 [能力清单](capabilities.yaml) 中对应能力的 `verified_versions`、等级和限制为准；未列出的版本需单独验证。环境诊断只检查安装和运行条件，工程功能按实际任务验收。
-
-**完整模式暴露 89 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
-`sw_describe_tool` / `sw_call_tool`）。原有命名工具保持兼容；发现模式
-按需检索；写操作经过策略检查，审批行为与信任边界取决于配置。模式切换、审批与回滚见
-[`mcp-server/README.md`](mcp-server/README.md)。
-
----
-
-## Capabilities & Status
-
-| Category | 你能做什么 | 状态 |
-|---|---|---|
-| Modeling | 零件建模、草图/拉伸/旋转、齿轮、钣金、焊件 | `verified` + `pilot` |
-| Assembly | 装配、Mate、干涉检查、爆炸视图 | `verified` |
-| Drawing | GB/T 工程图、尺寸链、孔表、BOM | `verified` + `pilot` |
-| Export | STEP / STL / IGES / PDF / DXF / DWG | `verified` |
-| Motion | 运动算例、旋转马达、结果门禁 | `pilot` |
-| Design Audit | 中性文档设计规则、基线对比、丝杠/皮带电机扭矩初筛 | `pilot` |
-| Drilling Panel | 面板孔位识别、基准及图纸规格候选 | `pilot` |
-| Tolerances | 已显示尺寸公差只读提取，CSV 输出 | `pilot` |
-| Rename Preview / Copy | 属性改名预览；受限独立零件和单配置嵌套装配复制到新名称 | `pilot` |
-| Sprocket | 近似链轮几何演示实体，非生产齿形 | `pilot` |
-| Spring | 开放端等螺距圆线弹簧实体 | `pilot` |
-| FEA | CalculiX 线性/非线性求解编排与审计 | `pilot` |
-| DFM / Routing | 制造复核、路由复核 | `pilot` |
-| Surface / Mold | 受限 Loft/Sweep/Thicken、模具计划 | `pilot` |
-| AutoCAD | DWG/DXF 二维绘图、图层/标注/预览 | `verified` / `pilot` / `blocked` |
-| Open-format | OCCT 无头写入 STEP/BREP/STL/OBJ/GLB 等 | `verified` |
-
-状态等级（`capabilities.yaml` 定义）：
-
-| Status | 含义 |
-|---|---|
-| `verified` | 真机验证完成，可按已知范围使用 |
-| `stable` | 长期回归覆盖 |
-| `pilot` | 已实现但仍需人工复核 |
-| `blocked` | 当前环境或能力不允许自动交付 |
-
-SolidWorks 按上述能力清单核对。AutoCAD 真机证据覆盖对应的 2024 能力；试点功能保留人工复核。
-
-- 完整能力矩阵（每个能力的精确等级/版本/限制）→ [`capabilities.yaml`](capabilities.yaml)
-- 领域工作流 → [`subskills/`](subskills/) · [`SUBSKILLS.md`](SUBSKILLS.md)
-
----
-
-## No SolidWorks Installed?
-
-没有 SolidWorks 时，部分开放格式任务仍可完成：
-
-`STEP · IGES · BREP · STL · OBJ · GLB · DXF · SVG · PDF · PNG`
-
-（通过 OCCT/OCP 隔离进程真实写入。）
-
-但原生 `SLDPRT / SLDASM / SLDDRW` 仍需要合法 SolidWorks 环境。
-
----
-
-## Examples
-
-[`examples/`](examples/) 目录包含从基础零件到装配、工程图、Motion、FEA 的可运行示例。
-
----
-
-## Documentation
-
-| Topic | Link |
-|---|---|
-| MCP Setup | [`mcp-server/README.md`](mcp-server/README.md) |
-| CAD Studio | [`docs/CAD_STUDIO_USER_MANUAL.md`](docs/CAD_STUDIO_USER_MANUAL.md) |
-| Architecture | [`docs/architecture/execution-core.md`](docs/architecture/execution-core.md) |
-| Reliability Eval | [`docs/architecture/v2-evaluation.md`](docs/architecture/v2-evaluation.md) |
-| Capability Matrix | [`capabilities.yaml`](capabilities.yaml) |
-| Subskills | [`SUBSKILLS.md`](SUBSKILLS.md) |
-| API / Backend | [`references/`](references/) |
-| Design audit / drive sizing | [`references/design-rule-check.md`](references/design-rule-check.md) · [`references/drive-sizing.md`](references/drive-sizing.md) |
-| Drilling panel analysis | [`subskills/solidworks-engineering-drawing/references/drilling-panel-gdt.md`](subskills/solidworks-engineering-drawing/references/drilling-panel-gdt.md) |
-| Native GD&T / structured drawing generation (SW2026 pilot) | [`subskills/solidworks-engineering-drawing/references/native-gdt.md`](subskills/solidworks-engineering-drawing/references/native-gdt.md) |
-| Common datums / projected zones / extended GD&T (SW2026 pilot) | [`subskills/solidworks-engineering-drawing/references/gdt-extended-options.md`](subskills/solidworks-engineering-drawing/references/gdt-extended-options.md) |
-| Tolerance extraction | [`references/tolerance-extraction.md`](references/tolerance-extraction.md) |
-| Rename preview | [`references/rename-preview.md`](references/rename-preview.md) |
-| Approximate sprocket | [`references/sprocket.md`](references/sprocket.md) |
-| Open helical spring | [`references/spring.md`](references/spring.md) |
-| Troubleshooting | [`references/troubleshooting.md`](references/troubleshooting.md) |
-
----
-
-## Roadmap & Contributing
-
-**Roadmap**：更广的真机验证 · 更可靠的能力路由 · 更好的 CAD Studio 可观测性 · 更多 verified 子技能 · 社区贡献工作流。
-
-**Contributing**：新增能力时，先查 `capabilities.yaml`，优先复用现有 backend，新增 tests + evidence，不要把未验证 capability 标为 `verified`。详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
-
----
-
-## License & Community
-
-[MIT](LICENSE) · [GitHub Issues](https://github.com/wzyn20051216/solidworks-automation-skill/issues) · [Star History](https://star-history.com/#wzyn20051216/solidworks-automation-skill&Date)
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=wzyn20051216/solidworks-automation-skill&amp;type=Date&amp;theme=dark">
-  <img src="https://api.star-history.com/svg?repos=wzyn20051216/solidworks-automation-skill&amp;type=Date" alt="SolidWorks Automation Skill 星标趋势" width="960">
-</picture>
-
----
+- 许可证：[MIT](LICENSE)
+- 问题反馈：[ALHDLIOX/sw-mcp Issues](https://github.com/ALHDLIOX/sw-mcp/issues)
+- 上游致谢：本项目 Fork 自 [wzyn20051216/solidworks-automation-skill](https://github.com/wzyn20051216/solidworks-automation-skill)，保留原有 MIT 许可与贡献者版权。
 
 ## English
 
-**SolidWorks Automation Skill** is an AI Skill + MCP toolkit for reliable desktop CAD automation. Codex, Claude, Cursor, and other agents drive real SolidWorks / CAD workflows through natural language, with verification, deterministic recovery decisions, and execution tracing. Three peer entry points — Skill, MCP, and CAD Studio — share one capability registry (`capabilities.yaml`). **Choose one; no extra runtime service is required.** See Quick Start above.
-
----
-
-<sub>关注抖音 @balance. · 嵌入式开发、SolidWorks 自动化和 AI 辅助工程实践持续更新</sub>
-
-### 装配干涉检查 API
-
-`solidworks_interference_check` 使用 `IAssemblyDoc.InterferenceDetectionManager`，
-通过 `GetInterferences()` 计算并读取 `IInterference.Components` 和体积，最后调用
-`Done()`。隐藏实体和已忽略结果参与检查；同一个多实体零件内部的相交不计入。
-计算失败、计数读取失败、数组数量不一致或结束检查失败均返回 `blocked`，不会误报零干涉。
-抑制组件不参与计算；零结果仍需核对组件解析状态和设计意图。
-离线回归覆盖调用顺序、失败处理和 SI 体积换算（26 项通过）。
-SOLIDWORKS 2026 SP4.1（34.4.1）、Python 3.10 上已通过 MCP 实测正常返回；
-该真机样例为零干涉，非零结果读取仍以离线回归为证据。
+`sw-mcp` is a personal fork of [wzyn20051216/solidworks-automation-skill](https://github.com/wzyn20051216/solidworks-automation-skill), maintained at [ALHDLIOX/sw-mcp](https://github.com/ALHDLIOX/sw-mcp) with a primary focus on the SolidWorks MCP Server. It exposes 89 named tools (all within the 40-character limit) for part modeling, assembly mates, inspection and cleanup, engineering drawings, export, and headless open-format workflows, offering a default 3-tool discovery mode (`SW_MCP_DISCOVERY=search`) and an optional full tool surface (`SW_MCP_DISCOVERY=full`). The server supports both local `stdio` and remote `--transport streamable-http`, serializes SolidWorks COM calls behind a global lock on dedicated worker threads, and adds pre-connect hang probing plus preemptive restart recovery (`solidworks_recover`, `solidworks_restart`). Reusable JSON drawing recipes (`scripts/draw_from_recipe.py` and `solidworks_generate_drawing_from_recipe`) drive native associative dimensions, optional section views, leader notes, PDF checks, and PNG previews while writing local outputs under Git-ignored `output/<part-or-task>/`. Upstream skills, CAD Studio desktop source, headless OCCT tools, and the AutoCAD subskill remain available in the repository under the MIT License.
